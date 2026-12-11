@@ -48,6 +48,17 @@ def test_executor_result_uses_the_same_pending_cache_entry(tmp_path):
     assert gate.ask(_ask("python3 -m pytest tests -q", "cached-call"), wt).startswith("cached: ")
 
 
+def test_executor_result_for_dwg2look_python_command_is_cached(tmp_path):
+    wt = _repo(tmp_path / "wt")
+    gate = TestCacheGate(tmp_path / "c.jsonl", agent="a")
+    command = ('export DWG2LOOK_PYTHON=/local/venv/bin/python; '
+               '"$DWG2LOOK_PYTHON" -m pytest tests -q')
+    props = _ask(command, "remote-variable-call")
+    assert gate.ask(props, wt) is None
+    assert gate.record_result(props, "4 passed in 0.30s", wall_s=0.35)
+    assert gate.ask(_ask(command, "cached-variable-call"), wt).startswith("cached: ")
+
+
 def test_executor_result_without_a_pytest_summary_is_not_cached(tmp_path):
     wt = _repo(tmp_path / "wt")
     gate = TestCacheGate(tmp_path / "c.jsonl", agent="a")

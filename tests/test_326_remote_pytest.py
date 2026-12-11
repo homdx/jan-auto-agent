@@ -271,6 +271,18 @@ def test_remote_command_replaces_local_dwg2look_python_with_remote_ini_python(tm
     assert "/remote/venv/bin/python -m pytest" in shell
 
 
+def test_remote_command_recognizes_quoted_dwg2look_python_variable(tmp_path):
+    repo = _repo(tmp_path)
+    ex = make_executor(repo, pytest_remote=True, pytest_remote_host="hp8.local",
+                       pytest_remote_python="/remote/venv/bin/python")
+    _argv, shell = ex._remote_pytest_command(
+        "/tmp/run_abc",
+        'export DWG2LOOK_PYTHON=/local/venv/bin/python; '
+        '"$DWG2LOOK_PYTHON" -m pytest tests -q')
+    assert "/remote/venv/bin/python -m pytest" in shell
+    assert "/local/venv/bin/python" not in shell
+
+
 def test_remote_preserves_serial_flag_and_args(tmp_path):
     repo = _repo(tmp_path)
     ex = make_executor(repo, pytest_remote=True, pytest_remote_host="ssh@hp",

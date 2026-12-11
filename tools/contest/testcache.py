@@ -656,7 +656,7 @@ def _runs_in_segment(words: list, depth: int, cwd: str, env: dict,
     rest = words[start + 1:]
     if head in ("pytest", "py.test"):
         return [_pytest_run(rest, cwd, merged)]
-    if _PYTHON.fullmatch(head):
+    if _PYTHON.fullmatch(head) or head in ("$DWG2LOOK_PYTHON", "${DWG2LOOK_PYTHON}"):
         if rest[:2] == ["-m", "pytest"]:
             return [_pytest_run(rest[2:], cwd, merged)]
         return []

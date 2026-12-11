@@ -208,6 +208,7 @@ def test_short_output_arrives_whole():
 @pytest.mark.parametrize("cmd", [
     "pytest", "pytest -q tests/test_x.py", PYTEST_CMD, "python -m pytest",
     "/venv/bin/python3.11 -m pytest tests -k foo", "py.test -q",
+    '"$DWG2LOOK_PYTHON" -m pytest -q', "${DWG2LOOK_PYTHON} -m pytest tests",
     "cd sub && pytest -q", r"C:\venv\Scripts\python.exe -m pytest x",
 ])
 def test_pytest_commands_are_recognised(cmd):
@@ -350,7 +351,9 @@ def test_p_no_xdist_would_have_broken_every_workspace_run(tmp_path):
 # ── 172: env prefixes, wrappers, runners and glued separators ────────────────
 @pytest.mark.parametrize("command", [
     "FOO=1 pytest -q", "cd sub&&pytest", "ls;pytest -q", "timeout 600 pytest",
-    "python -X dev -m pytest", "python3 -u -m pytest tests", "uv run pytest",
+    "python -X dev -m pytest", "python3 -u -m pytest tests",
+    'DWG2LOOK_PYTHON=/local/bin/python "$DWG2LOOK_PYTHON" -m pytest tests',
+    "uv run pytest",
     "poetry run pytest -q", "env PYTHONPATH=. python -m pytest",
 ])
 def test_pytest_behind_a_prefix_wrapper_or_glued_separator_is_a_pytest_run(command):

@@ -531,6 +531,7 @@ WRAPPER_VALUE_FLAGS = ("-n", "-s", "-k", "--signal", "--kill-after", "-o", "-e",
 
 #: Project runners: ``uv run pytest``, ``poetry run pytest`` — ``run`` is theirs.
 _RUNNERS = frozenset({"uv", "poetry", "pipenv", "pdm", "hatch", "rye"})
+_PYTHON_COMMAND_VARIABLES = frozenset({"$DWG2LOOK_PYTHON", "${DWG2LOOK_PYTHON}"})
 
 # Xdist flags in every spelling; anchored, so long options that only begin with -n do not match.
 _XDIST_FLAG_RE = re.compile(r"^(?:-n(?:\d+|auto|logical)?|--numprocesses(?:=.*)?|--dist(?:=.*)?)$")
@@ -558,7 +559,7 @@ def _command_word(seg: list[str]) -> int:
         if ENV_ASSIGN_RE.fullmatch(word):
             i += 1
             continue
-        name = _basename(word)
+        name = _basename(word.strip("\"'"))
         if name in _RUNNERS and i + 1 < len(seg) and seg[i + 1] == "run":
             i += 2
             continue
@@ -587,11 +588,11 @@ def pytest_argv_start(seg: list[str]) -> int | None:
     i = _command_word(seg)
     if i >= len(seg):
         return None
-    base = _basename(seg[i])
+    base = _basename(seg[i].strip("\"'"))
     if base in PYTEST_TOKENS or base in ("pytest.exe", "py.test.exe"):
         return i + 1
     # python -m pytest is recognised across interpreter names and options before -m (RUN-3).
-    if base == "py" or base.startswith("python"):
+    if base in _PYTHON_COMMAND_VARIABLES or base == "py" or base.startswith("python"):
         k = i + 1
         while k < len(seg):
             tok = seg[k]

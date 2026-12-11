@@ -37,6 +37,7 @@ def test_missing_or_disabled_ini_keeps_local_default(tmp_path):
 def test_only_pytest_bash_permission_is_intercepted():
     settings = RemotePytestSettings(enabled=True, host="hp8.local")
     assert is_remote_pytest_request(_props("python3 -m pytest tests -q"), settings)
+    assert is_remote_pytest_request(_props('"$DWG2LOOK_PYTHON" -m pytest tests -q'), settings)
     assert is_remote_pytest_request(_props("pytest tests -q"), settings)
     assert not is_remote_pytest_request(_props("python3 scripts/check.py"), settings)
     assert not is_remote_pytest_request(

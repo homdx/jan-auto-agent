@@ -1459,7 +1459,7 @@ class Executor:
         if cmd_idx >= len(spans):
             return piece
         token, start, end = spans[cmd_idx]
-        base = _basename(token)
+        base = _basename(token.strip("\"'"))
         if base in PYTEST_TOKENS or base in ("pytest.exe", "py.test.exe"):
             # bare `pytest` — insert `<remote> -m ` before it, keep the args.
             return f"{piece[:start]}{remote} -m {piece[start:]}"
@@ -1485,20 +1485,12 @@ class Executor:
         # Rewrite the assignment only in pytest command pieces, leaving any
         # unrelated shell commands byte-for-byte unchanged.
         assignment = re.compile(
-            r"(?<![A-Za-z0-9_])DWG2LOOK_PYTHON=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"
+            r"(?<![A-Za-z0-9_])(?P<export>export\s+)?DWG2LOOK_PYTHON="
+            r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"
         )
-        for start, end in reversed(pytest_piece_spans(rewritten)):
-            piece = rewritten[start:end]
-            spans = _word_spans(piece)
-            if not spans:
-                continue
-            tokens = [token for token, _lo, _hi in spans]
-            command_index = _command_word(tokens)
-            prefix_end = spans[command_index][1] if command_index < len(spans) else len(piece)
-            prefix = piece[:prefix_end]
-            prefix = assignment.sub(
-                "DWG2LOOK_PYTHON=" + shlex.quote(self._pytest_remote_python), prefix)
-            rewritten = rewritten[:start] + prefix + piece[prefix_end:] + rewritten[end:]
+        rewritten = assignment.sub(
+            lambda match: (match.group("export") or "") + "DWG2LOOK_PYTHON="
+            + shlex.quote(self._pytest_remote_python), rewritten)
         cd = f"cd {shlex.quote(remote_dir)}"
         pyenv = f"PYTHONPATH={shlex.quote(remote_dir)}"
         if self._pytest_remote_activate:
