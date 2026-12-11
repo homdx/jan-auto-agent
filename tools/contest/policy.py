@@ -87,6 +87,7 @@ __all__ = [
     "HARD_DENYLIST",
     "LAYERS",
     "MAX_REASON_CHARS",
+    "MAX_REMOTE_PYTEST_REASON_CHARS",
     "NULL_DEVICES",
     "REPLIES",
     "Decision",
@@ -167,6 +168,9 @@ LAYERS: tuple[str, ...] = (
 
 #: A reason goes to the agent and to decisions.jsonl, so it is kept to one line.
 MAX_REASON_CHARS = 200
+# Remote pytest replies need their line breaks and useful stdout/stderr so an
+# agent can act on the test result instead of seeing only the first 200 chars.
+MAX_REMOTE_PYTEST_REASON_CHARS = 12_000
 
 #: The keys ``Policy.record`` writes, in order, to decisions.jsonl.
 DECISION_KEYS: tuple[str, ...] = (
@@ -405,8 +409,16 @@ class Decision:
     gate_added_sec: float = 0.0
 
     def __post_init__(self) -> None:
-        one_line = " ".join(str(self.reason or "").split())
-        object.__setattr__(self, "reason", one_line[:MAX_REASON_CHARS])
+        raw_reason = str(self.reason or "")
+        if self.layer == "remote-pytest":
+            notice = "\n[remote pytest output truncated]"
+            if len(raw_reason) > MAX_REMOTE_PYTEST_REASON_CHARS:
+                raw_reason = (raw_reason[:MAX_REMOTE_PYTEST_REASON_CHARS - len(notice)]
+                              + notice)
+            object.__setattr__(self, "reason", raw_reason.strip())
+        else:
+            one_line = " ".join(raw_reason.split())
+            object.__setattr__(self, "reason", one_line[:MAX_REASON_CHARS])
         object.__setattr__(self, "gate_added_sec", gate_time_back_sec(self.gate_attempts))
         if self.reply not in REPLIES:
             raise ValueError(

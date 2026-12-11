@@ -130,9 +130,19 @@ def execute_approved_pytest(
     detail = output[-12000:]
     if len(output) > 12000:
         detail = "[earlier test output truncated]\n" + detail
+    artifact_notice = next((
+        line for line in output.splitlines()
+        if line.startswith("[remote pytest workspace sync]")
+        or line.startswith("[remote pytest artifact warning]")
+    ), "")
     message = (
         f"Contest runner executed this pytest command via {location}; {status} "
-        f"(exit {result.exit_code}). The original local Bash command was not run. "
+        f"(exit {result.exit_code})."
+    )
+    if artifact_notice:
+        message += " " + artifact_notice
+    message += (
+        " The original local Bash command was not run. "
         "Treat the output below as the command result and do not rerun it locally."
     )
     if detail:

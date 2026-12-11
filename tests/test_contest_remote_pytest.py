@@ -73,6 +73,27 @@ def test_approved_pytest_runs_once_through_executor_and_returns_result(tmp_path)
     assert seen["kwargs"]["pytest_remote_python"] == "/venv/bin/python"
 
 
+def test_approved_pytest_reports_copied_output_file_to_agent(tmp_path):
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            pass
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            return ExecutionResult(
+                exit_code=1,
+                stdout="[remote pytest artifacts copied to local worktree: report.txt]\n"
+                       "FAILED tests/test_x.py::test_case\n",
+                command=command,
+            )
+
+    outcome = execute_approved_pytest(
+        _props("pytest tests -q > report.txt"), tmp_path,
+        RemotePytestSettings(enabled=True, host="hp8.local"), executor_factory=FakeExecutor)
+    assert outcome is not None
+    assert "copied to local worktree: report.txt" in outcome.message
+    assert "FAILED tests/test_x.py::test_case" in outcome.message
+
+
 def test_remote_executor_local_fallback_is_reported_as_fallback(tmp_path):
     class FakeExecutor:
         def __init__(self, **kwargs):

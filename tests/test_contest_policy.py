@@ -1434,6 +1434,17 @@ def test_decision_reason_is_one_line_and_clamped():
     assert decision.reason.startswith("line one line two spaced")
 
 
+def test_remote_pytest_decision_preserves_multiline_output_and_bounds_it():
+    output = "Remote pytest FAILED (exit 1).\nFAILED tests/test_x.py::test_case\n"
+    output += "AssertionError: expected\nactual\n"
+    decision = Decision("reject", "remote-pytest", output)
+    assert decision.reason == output.strip()
+    assert "\n" in decision.reason
+    oversized = Decision("reject", "remote-pytest", "x" * 20_000)
+    assert len(oversized.reason) <= policy_mod.MAX_REMOTE_PYTEST_REASON_CHARS
+    assert oversized.reason.endswith("[remote pytest output truncated]")
+
+
 def test_records_are_frozen():
     with pytest.raises(FrozenInstanceError):
         PolicyContext(worktree=Path("/tmp")).gate_budget_left = 0

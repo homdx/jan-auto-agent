@@ -82,6 +82,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
@@ -137,6 +138,62 @@ _REMOTE_RC_MARKER = "__JAN_REMOTE_RC__"
 #: Best-effort remote cleanup gets its own small budget (seconds); the
 #: configured timeout applies once to preflight + transfer + test.
 _REMOTE_CLEANUP_TIMEOUT = 30.0
+_REMOTE_ARTIFACT_BASELINE = ".jan_remote_pytest_baseline.json"
+_REMOTE_ARTIFACT_RESULT = ".jan_remote_pytest_result.json"
+_REMOTE_ARTIFACT_BASELINE_SCRIPT = r"""
+import json, os, stat, sys
+ignored = {".git", ".agent", ".pytest_cache", "__pycache__", ".mypy_cache", ".tox", ".venv", "venv", "node_modules"}
+manifest = sys.argv[1]
+files = {}
+for root, dirs, names in os.walk(".", followlinks=False):
+    dirs[:] = [name for name in dirs if name not in ignored and not os.path.islink(os.path.join(root, name))]
+    for name in names:
+        path = os.path.join(root, name)
+        rel = os.path.relpath(path, ".").replace(os.sep, "/")
+        if rel == manifest or name.endswith((".pyc", ".pyo")) or os.path.islink(path):
+            continue
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            files[rel] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+with open(manifest, "w", encoding="utf-8") as stream:
+    json.dump(files, stream, separators=(",", ":"))
+"""
+_REMOTE_ARTIFACT_SYNC_SCRIPT = r"""
+import io, json, os, stat, sys, tarfile
+baseline_name, result_name = sys.argv[1:3]
+ignored = {".git", ".agent", ".pytest_cache", "__pycache__", ".mypy_cache", ".tox", ".venv", "venv", "node_modules"}
+def inventory():
+    files = {}
+    for root, dirs, names in os.walk(".", followlinks=False):
+        dirs[:] = [name for name in dirs if name not in ignored and not os.path.islink(os.path.join(root, name))]
+        for name in names:
+            path = os.path.join(root, name)
+            rel = os.path.relpath(path, ".").replace(os.sep, "/")
+            if rel in {baseline_name, result_name} or name.endswith((".pyc", ".pyo")) or os.path.islink(path):
+                continue
+            try:
+                info = os.stat(path, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                files[rel] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return files
+with open(baseline_name, encoding="utf-8") as stream:
+    before = json.load(stream)
+after = inventory()
+changed = sorted(path for path, state in after.items() if before.get(path) != state)
+deleted = sorted(set(before) - set(after))
+manifest = json.dumps({"changed": changed, "deleted": deleted}, separators=(",", ":")).encode("utf-8")
+with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
+    for path in changed:
+        archive.add(path, arcname=path, recursive=False)
+    info = tarfile.TarInfo(result_name)
+    info.size = len(manifest)
+    archive.addfile(info, io.BytesIO(manifest))
+"""
 
 
 class _RemoteInfraError(Exception):
@@ -1402,6 +1459,109 @@ class Executor:
         except BaseException:  # noqa: BLE001 — best effort, never changes the outcome
             logger.debug("_remote_cleanup: could not remove %s on %s", remote_dir, self._pytest_remote_host)
 
+    def _remote_copy_back_outputs(self, remote_dir: str, workspace: Path,
+                                  task_id: str) -> "tuple[list[str], list[str], str]":
+        """Return the remote worktree diff and artifacts before cleanup.
+
+        A small pre-test manifest lets this collect any changed or newly created
+        regular file, including reports under nested folders, without parsing
+        pytest arguments or shell redirections. Python and pytest caches are
+        excluded. Removed files are also removed locally, matching a local run.
+        """
+        remote_cmd = (
+            f"cd {shlex.quote(remote_dir)} && "
+            f"{shlex.quote(self._pytest_remote_python)} -c "
+            f"{shlex.quote(_REMOTE_ARTIFACT_SYNC_SCRIPT)} "
+            f"{shlex.quote(_REMOTE_ARTIFACT_BASELINE)} "
+            f"{shlex.quote(_REMOTE_ARTIFACT_RESULT)}"
+        )
+        archive_file = tempfile.TemporaryFile()
+        try:
+            proc = subprocess.run(
+                ["ssh", "-T", self._pytest_remote_host, remote_cmd],
+                stdout=archive_file, stderr=subprocess.PIPE, text=False,
+                timeout=_REMOTE_CLEANUP_TIMEOUT,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                return [], [], f"could not return remote pytest worktree diff: {detail[:300]}"
+            archive_file.seek(0)
+            root = workspace.resolve()
+            copied: list[str] = []
+            deleted: list[str] = []
+            with tarfile.open(fileobj=archive_file, mode="r:gz") as archive:
+                members = archive.getmembers()
+                result_member = next((member for member in members
+                                      if member.name == _REMOTE_ARTIFACT_RESULT), None)
+                if result_member is None or not result_member.isfile():
+                    raise _RemoteInfraError("remote worktree diff has no result manifest")
+                result_stream = archive.extractfile(result_member)
+                if result_stream is None:
+                    raise _RemoteInfraError("remote worktree diff manifest could not be read")
+                with result_stream:
+                    manifest = json.load(result_stream)
+                changed_paths = set(manifest.get("changed", []))
+                deleted_paths = set(manifest.get("deleted", []))
+                for member in members:
+                    if member is result_member:
+                        continue
+                    normalized = Path(os.path.normpath(member.name))
+                    if (normalized.is_absolute()
+                            or any(part in {"..", ""} for part in normalized.parts)
+                            or not member.isfile()):
+                        raise _RemoteInfraError(
+                            f"unsafe changed-file archive entry: {member.name!r}")
+                    rel = normalized.as_posix()
+                    if rel not in changed_paths:
+                        raise _RemoteInfraError(
+                            f"unexpected changed-file archive entry: {member.name!r}")
+                    destination = workspace / normalized
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    if destination.is_symlink():
+                        raise _RemoteInfraError(f"refusing to overwrite symlink: {rel}")
+                    try:
+                        destination.parent.resolve().relative_to(root)
+                    except ValueError:
+                        raise _RemoteInfraError(
+                            f"changed file escapes the worktree: {rel}") from None
+                    source = archive.extractfile(member)
+                    if source is None:
+                        raise _RemoteInfraError(f"missing archived file: {rel}")
+                    with source, destination.open("wb") as output:
+                        shutil.copyfileobj(source, output)
+                    destination.chmod(member.mode & 0o777)
+                    copied.append(rel)
+                if set(copied) != changed_paths:
+                    raise _RemoteInfraError("changed-file manifest does not match archive")
+            for rel in sorted(deleted_paths):
+                normalized = Path(os.path.normpath(rel))
+                if (normalized.is_absolute()
+                        or any(part in {"..", ""} for part in normalized.parts)):
+                    raise _RemoteInfraError(f"unsafe deleted-file path: {rel!r}")
+                destination = workspace / normalized
+                try:
+                    destination.parent.resolve().relative_to(root)
+                except ValueError:
+                    raise _RemoteInfraError(f"deleted path escapes the worktree: {rel}") from None
+                if destination.is_file() or destination.is_symlink():
+                    destination.unlink()
+                    parent = destination.parent
+                    while parent != workspace:
+                        try:
+                            parent.rmdir()
+                        except OSError:
+                            break
+                        parent = parent.parent
+                deleted.append(rel)
+            logger.info("_remote_copy_back_outputs: task=%s copied %d file(s), removed %d",
+                        task_id, len(copied), len(deleted))
+            return sorted(copied), sorted(deleted), ""
+        except (OSError, ValueError, subprocess.TimeoutExpired, tarfile.TarError,
+                _RemoteInfraError) as exc:
+            return [], [], f"could not return remote pytest worktree diff: {exc}"
+        finally:
+            archive_file.close()
+
     def _rewrite_remote_python(self, command: str) -> str:
         """Rewrite the interpreter token of every pytest invocation to the remote Python.
 
@@ -1497,7 +1657,13 @@ class Executor:
             body = f"{pyenv} {self._pytest_remote_activate} && {rewritten}"
         else:
             body = f"{pyenv} {rewritten}"
-        remote_cmd = f"{cd} && {{ {body}; echo {_REMOTE_RC_MARKER}=$?; }}"
+        baseline = (
+            f"{shlex.quote(self._pytest_remote_python)} -c "
+            f"{shlex.quote(_REMOTE_ARTIFACT_BASELINE_SCRIPT)} "
+            f"{shlex.quote(_REMOTE_ARTIFACT_BASELINE)}"
+        )
+        remote_cmd = (f"{cd} && {baseline} && "
+                      f"{{ {body}; echo {_REMOTE_RC_MARKER}=$?; }}")
         return (["ssh", "-T", host, remote_cmd], f"ssh -T {shlex.quote(host)} {shlex.quote(remote_cmd)}")
 
     def _remote_run_process(self, argv: list, shell_cmd: str, *,
@@ -1611,6 +1777,8 @@ class Executor:
 
         # 2. Unique per-invocation remote staging directory.
         remote_dir = self._remote_unique_dir(task_id)
+        local_worktree = str(Path(workspace).resolve())
+        remote_command = command.replace(local_worktree, remote_dir)
 
         # 3. Archive / transfer / extract the prepared workspace.
         try:
@@ -1627,8 +1795,6 @@ class Executor:
         # command. The staged remote tree has a unique /tmp path; rewrite only
         # this exact worktree prefix so the command still runs from the copied
         # candidate tree instead of a nonexistent local path on the remote.
-        local_worktree = str(Path(workspace).resolve())
-        remote_command = command.replace(local_worktree, remote_dir)
         argv, shell_cmd = self._remote_pytest_command(remote_dir, remote_command)
         try:
             result = self._remote_run_process(argv, shell_cmd, cwd=workspace,
@@ -1660,6 +1826,19 @@ class Executor:
                 local, f"remote pytest failed before a valid result (rc={result.exit_code}); "
                        "pytest retried locally", remote=result)
         # A valid completed pytest result (pass or fail) — cleanup, no local retry.
+        copied, deleted, copy_error = self._remote_copy_back_outputs(
+            remote_dir, workspace, task_id)
+        if copied or deleted:
+            sync_note = (f"[remote pytest workspace sync] returned {len(copied)} changed/created "
+                         f"file(s) and removed {len(deleted)} deleted file(s)")
+            if copied:
+                sync_note += ": " + ", ".join(copied)
+            if deleted:
+                sync_note += "; deleted: " + ", ".join(deleted)
+            result.stdout = sync_note + "\n" + (result.stdout or "")
+        if copy_error:
+            result.stderr = ((result.stderr or "") + "\n[remote pytest artifact warning] "
+                             + copy_error).strip()
         self._remote_cleanup(remote_dir, workspace, task_id)
         result.exit_code = rc
         result.timed_out = False
