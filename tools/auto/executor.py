@@ -76,6 +76,7 @@ import json
 import logging
 import os
 import re
+import secrets
 from tools.llm_stream import _name_is_not_a_credential
 import shlex
 import shutil
@@ -131,12 +132,11 @@ _PYTEST_CONFIG_FILES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.in
 _REMOTE_PREFLIGHT_CMD = "cut -d' ' -f1 /proc/loadavg 2>/dev/null; nproc 2>/dev/null"
 #: A sentinel the remote shell prints after pytest, so a valid completed pytest
 #: result can be told apart from an SSH transport failure (which carries no
-#: sentinel).  The exit code it carries is pytest's own, and it is what the
-#: returned :class:`ExecutionResult` reports — ssh itself exits 0 because the
-#: sentinel echo succeeds even when pytest failed.
+#: sentinel). The final matching stdout line is authoritative; earlier matches
+#: are preserved as possible test output.
 _REMOTE_RC_MARKER = "__JAN_REMOTE_RC__"
-#: Best-effort remote cleanup gets its own small budget (seconds); the
-#: configured timeout applies once to preflight + transfer + test.
+#: Best-effort remote cleanup gets its own small budget. Worktree sync uses the
+#: remaining remote-operation budget instead.
 _REMOTE_CLEANUP_TIMEOUT = 30.0
 _REMOTE_ARTIFACT_BASELINE = ".jan_remote_pytest_baseline.json"
 _REMOTE_ARTIFACT_RESULT = ".jan_remote_pytest_result.json"
@@ -145,8 +145,12 @@ import json, os, stat, sys
 ignored = {".git", ".agent", ".pytest_cache", "__pycache__", ".mypy_cache", ".tox", ".venv", "venv", "node_modules"}
 manifest = sys.argv[1]
 files = {}
+dirs_seen = []
 for root, dirs, names in os.walk(".", followlinks=False):
     dirs[:] = [name for name in dirs if name not in ignored and not os.path.islink(os.path.join(root, name))]
+    for name in dirs:
+        path = os.path.join(root, name)
+        dirs_seen.append(os.path.relpath(path, ".").replace(os.sep, "/"))
     for name in names:
         path = os.path.join(root, name)
         rel = os.path.relpath(path, ".").replace(os.sep, "/")
@@ -159,7 +163,7 @@ for root, dirs, names in os.walk(".", followlinks=False):
         if stat.S_ISREG(info.st_mode):
             files[rel] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 with open(manifest, "w", encoding="utf-8") as stream:
-    json.dump(files, stream, separators=(",", ":"))
+    json.dump({"files": files, "dirs": sorted(dirs_seen)}, stream, separators=(",", ":"))
 """
 _REMOTE_ARTIFACT_SYNC_SCRIPT = r"""
 import io, json, os, stat, sys, tarfile
@@ -167,8 +171,12 @@ baseline_name, result_name = sys.argv[1:3]
 ignored = {".git", ".agent", ".pytest_cache", "__pycache__", ".mypy_cache", ".tox", ".venv", "venv", "node_modules"}
 def inventory():
     files = {}
+    dirs_found = []
     for root, dirs, names in os.walk(".", followlinks=False):
         dirs[:] = [name for name in dirs if name not in ignored and not os.path.islink(os.path.join(root, name))]
+        for name in dirs:
+            path = os.path.join(root, name)
+            dirs_found.append(os.path.relpath(path, ".").replace(os.sep, "/"))
         for name in names:
             path = os.path.join(root, name)
             rel = os.path.relpath(path, ".").replace(os.sep, "/")
@@ -180,13 +188,19 @@ def inventory():
                 continue
             if stat.S_ISREG(info.st_mode):
                 files[rel] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-    return files
+    return files, dirs_found
 with open(baseline_name, encoding="utf-8") as stream:
     before = json.load(stream)
-after = inventory()
-changed = sorted(path for path, state in after.items() if before.get(path) != state)
-deleted = sorted(set(before) - set(after))
-manifest = json.dumps({"changed": changed, "deleted": deleted}, separators=(",", ":")).encode("utf-8")
+after, after_dirs = inventory()
+before_files = before["files"]
+before_dirs = set(before["dirs"])
+changed = sorted(path for path, state in after.items() if before_files.get(path) != state)
+deleted = sorted(set(before_files) - set(after))
+created_dirs = sorted(set(after_dirs) - before_dirs)
+deleted_dirs = sorted(before_dirs - set(after_dirs))
+manifest = json.dumps({"changed": changed, "deleted": deleted,
+                       "created_dirs": created_dirs, "deleted_dirs": deleted_dirs},
+                      separators=(",", ":")).encode("utf-8")
 with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
     for path in changed:
         archive.add(path, arcname=path, recursive=False)
@@ -440,7 +454,10 @@ class Executor:
         )
 
         # Execute.
-        result = self._execute(command, cwd=workspace, task_id=task_id)
+        if is_pytest_command(command):
+            result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
+        else:
+            result = self._execute(command, cwd=workspace, task_id=task_id)
         logger.info("executor result: %s", result.summary())
         return result
 
@@ -478,7 +495,25 @@ class Executor:
         command = self._serialise_pytest(command)
         if self._pytest_remote:
             return self._run_remote_pytest(command, worktree, task_id)
-        return self._execute(command, cwd=worktree, task_id=task_id)
+        return self._execute_local_pytest(command, cwd=worktree, task_id=task_id)
+
+    def _execute_local_pytest(self, command: str, *, cwd: Path,
+                              task_id: str) -> ExecutionResult:
+        """Run local pytest through Bash with ``pipefail`` on POSIX hosts.
+
+        A common test command pipes pytest through ``tail`` for readable
+        output. Without pipefail the shell reports tail's zero status even
+        when pytest failed. Use the same pipeline status rule as the remote
+        runner, including for its infrastructure fallbacks; leave Windows
+        shell behavior unchanged.
+        """
+        if os.name == "nt":
+            shell_command = command
+        else:
+            shell_command = f"bash -o pipefail -c {shlex.quote(command)}"
+        result = self._execute(shell_command, cwd=cwd, task_id=task_id)
+        result.command = _redact_command(command)
+        return result
 
     # ── Workspace setup ───────────────────────────────────────────────────────
 
@@ -1094,6 +1129,7 @@ class Executor:
         _argv: Optional[list] = None,
         _shell: bool = True,
         _timeout: Optional[float] = None,
+        _tail_capture: bool = False,
     ) -> ExecutionResult:
         """Run *command* as a shell subprocess and return a structured result.
 
@@ -1121,6 +1157,9 @@ class Executor:
             ``None`` uses ``self._timeout_sec``.  The remote pytest flow uses it
             so the configured timeout applies once across preflight + transfer +
             test instead of restarting a fresh budget per step.
+        _tail_capture:
+            Keep the end of stdout as well as its head when truncating. Remote
+            pytest uses this so its final result marker survives noisy output.
 
         Returns
         -------
@@ -1238,7 +1277,8 @@ class Executor:
             # empty is a no-op. Before REL-RUNTIME the pipes kept such a command until the timeout,
             # which killed the group too.
             _kill_process_group(proc)
-            stdout = _read_capped(out_file)
+            stdout = (_read_capped_with_tail(out_file) if _tail_capture
+                      else _read_capped(out_file))
             stderr = _read_capped(err_file)
             if over_cap:
                 stderr += (f"\n... [command killed: its output passed "
@@ -1415,7 +1455,19 @@ class Executor:
         :class:`_RemoteInfraError` on any archive/transfer/extraction failure.
         """
         host = self._pytest_remote_host
-        stage_timeout = timeout if (timeout and timeout > 0) else None
+        stage_timeout = timeout
+        if stage_timeout is not None and stage_timeout <= 0:
+            raise _RemoteInfraError("remote pytest time budget expired before staging")
+        stage_deadline = time.monotonic() + stage_timeout if stage_timeout is not None else None
+
+        def remaining_stage_time() -> "float | None":
+            if stage_deadline is None:
+                return None
+            remaining = stage_deadline - time.monotonic()
+            if remaining <= 0:
+                raise _RemoteInfraError("remote pytest time budget expired during staging")
+            return remaining
+
         archive_dir = Path(tempfile.mkdtemp(prefix="jan_remote_"))
         archive = archive_dir / "workspace.tar.gz"
         try:
@@ -1423,7 +1475,7 @@ class Executor:
                 proc = subprocess.run(
                     ["tar", "czf", str(archive), "-C", str(workspace), "."],
                     capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                    timeout=stage_timeout,
+                    timeout=remaining_stage_time(),
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise _RemoteInfraError(f"archive failed: {exc}") from None
@@ -1435,7 +1487,8 @@ class Executor:
             # ssh reads the archive from its stdin and pipes it into remote tar.
             remote_cmd = f"mkdir -p {shlex.quote(remote_dir)} && tar xzf - -C {shlex.quote(remote_dir)}"
             ssh_cmd = f"ssh -T {shlex.quote(host)} {shlex.quote(remote_cmd)} < {shlex.quote(str(archive))}"
-            result = self._execute(ssh_cmd, cwd=workspace, task_id=task_id, _timeout=stage_timeout)
+            result = self._execute(ssh_cmd, cwd=workspace, task_id=task_id,
+                                   _timeout=remaining_stage_time())
             if result.timed_out or result.exit_code != 0:
                 raise _RemoteInfraError(
                     f"transfer/extract failed (rc={result.exit_code}): "
@@ -1453,14 +1506,17 @@ class Executor:
         """
         if not remote_dir or not self._pytest_remote_host:
             return
-        cmd = f"ssh -T {shlex.quote(self._pytest_remote_host)} 'rm -rf {shlex.quote(remote_dir)}'"
+        baseline_path = f"{remote_dir}{_REMOTE_ARTIFACT_BASELINE}"
+        remote_cmd = f"rm -rf {shlex.quote(remote_dir)} {shlex.quote(baseline_path)}"
+        cmd = f"ssh -T {shlex.quote(self._pytest_remote_host)} {shlex.quote(remote_cmd)}"
         try:
             self._execute(cmd, cwd=workspace, task_id=task_id, _timeout=_REMOTE_CLEANUP_TIMEOUT)
         except BaseException:  # noqa: BLE001 — best effort, never changes the outcome
             logger.debug("_remote_cleanup: could not remove %s on %s", remote_dir, self._pytest_remote_host)
 
     def _remote_copy_back_outputs(self, remote_dir: str, workspace: Path,
-                                  task_id: str) -> "tuple[list[str], list[str], str]":
+                                  task_id: str, timeout: "float | None" = None
+                                  ) -> "tuple[list[str], list[str], str]":
         """Return the remote worktree diff and artifacts before cleanup.
 
         A small pre-test manifest lets this collect any changed or newly created
@@ -1468,22 +1524,43 @@ class Executor:
         pytest arguments or shell redirections. Python and pytest caches are
         excluded. Removed files are also removed locally, matching a local run.
         """
+        baseline_path = f"{remote_dir}{_REMOTE_ARTIFACT_BASELINE}"
         remote_cmd = (
             f"cd {shlex.quote(remote_dir)} && "
             f"{shlex.quote(self._pytest_remote_python)} -c "
             f"{shlex.quote(_REMOTE_ARTIFACT_SYNC_SCRIPT)} "
-            f"{shlex.quote(_REMOTE_ARTIFACT_BASELINE)} "
+            f"{shlex.quote(baseline_path)} "
             f"{shlex.quote(_REMOTE_ARTIFACT_RESULT)}"
         )
         archive_file = tempfile.TemporaryFile()
+        error_file = tempfile.TemporaryFile()
+        proc = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 ["ssh", "-T", self._pytest_remote_host, remote_cmd],
-                stdout=archive_file, stderr=subprocess.PIPE, text=False,
-                timeout=_REMOTE_CLEANUP_TIMEOUT,
+                stdin=subprocess.DEVNULL, stdout=archive_file, stderr=error_file,
+                start_new_session=os.name != "nt",
             )
+            global _ACTIVE_PROC
+            _ACTIVE_PROC = proc
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(proc)
+                proc.wait()
+                error_file.seek(0)
+                detail = error_file.read(_MAX_OUTPUT_CHARS).decode("utf-8", errors="replace").strip()
+                return [], [], f"remote worktree sync exceeded its time budget: {detail[:300]}"
+            except BaseException:
+                _kill_process_group(proc)
+                proc.wait()
+                raise
+            finally:
+                if _ACTIVE_PROC is proc:
+                    _ACTIVE_PROC = None
             if proc.returncode != 0:
-                detail = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                error_file.seek(0)
+                detail = error_file.read(_MAX_OUTPUT_CHARS).decode("utf-8", errors="replace").strip()
                 return [], [], f"could not return remote pytest worktree diff: {detail[:300]}"
             archive_file.seek(0)
             root = workspace.resolve()
@@ -1502,6 +1579,8 @@ class Executor:
                     manifest = json.load(result_stream)
                 changed_paths = set(manifest.get("changed", []))
                 deleted_paths = set(manifest.get("deleted", []))
+                created_dirs = set(manifest.get("created_dirs", []))
+                deleted_dirs = set(manifest.get("deleted_dirs", []))
                 for member in members:
                     if member is result_member:
                         continue
@@ -1533,6 +1612,20 @@ class Executor:
                     copied.append(rel)
                 if set(copied) != changed_paths:
                     raise _RemoteInfraError("changed-file manifest does not match archive")
+            for rel in sorted(created_dirs, key=lambda value: (value.count("/"), value)):
+                normalized = Path(os.path.normpath(rel))
+                if (normalized.is_absolute()
+                        or any(part in {"..", ""} for part in normalized.parts)):
+                    raise _RemoteInfraError(f"unsafe created-directory path: {rel!r}")
+                destination = workspace / normalized
+                try:
+                    destination.parent.resolve().relative_to(root)
+                except ValueError:
+                    raise _RemoteInfraError(
+                        f"created directory escapes the worktree: {rel}") from None
+                if destination.is_symlink():
+                    raise _RemoteInfraError(f"refusing to create symlink directory: {rel}")
+                destination.mkdir(parents=True, exist_ok=True)
             for rel in sorted(deleted_paths):
                 normalized = Path(os.path.normpath(rel))
                 if (normalized.is_absolute()
@@ -1553,6 +1646,22 @@ class Executor:
                             break
                         parent = parent.parent
                 deleted.append(rel)
+            for rel in sorted(deleted_dirs, key=lambda value: (-value.count("/"), value)):
+                normalized = Path(os.path.normpath(rel))
+                if (normalized.is_absolute()
+                        or any(part in {"..", ""} for part in normalized.parts)):
+                    raise _RemoteInfraError(f"unsafe deleted-directory path: {rel!r}")
+                destination = workspace / normalized
+                try:
+                    destination.resolve().relative_to(root)
+                except ValueError:
+                    raise _RemoteInfraError(
+                        f"deleted directory escapes the worktree: {rel}") from None
+                if destination.is_dir() and not destination.is_symlink():
+                    try:
+                        destination.rmdir()
+                    except OSError:
+                        pass
             logger.info("_remote_copy_back_outputs: task=%s copied %d file(s), removed %d",
                         task_id, len(copied), len(deleted))
             return sorted(copied), sorted(deleted), ""
@@ -1560,7 +1669,10 @@ class Executor:
                 _RemoteInfraError) as exc:
             return [], [], f"could not return remote pytest worktree diff: {exc}"
         finally:
+            if proc is not None and _ACTIVE_PROC is proc:
+                _ACTIVE_PROC = None
             archive_file.close()
+            error_file.close()
 
     def _rewrite_remote_python(self, command: str) -> str:
         """Rewrite the interpreter token of every pytest invocation to the remote Python.
@@ -1627,15 +1739,18 @@ class Executor:
         # so `-m pytest`, interpreter flags and everything after stay byte-identical.
         return f"{piece[:start]}{remote}{piece[end:]}"
 
-    def _remote_pytest_command(self, remote_dir: str, command: str) -> "tuple[list[str], str]":
+    def _remote_pytest_command(self, remote_dir: str, command: str,
+                               marker: str = _REMOTE_RC_MARKER) -> "tuple[list[str], str]":
         """The SSH argv (and its human-readable shell string) for a remote pytest run.
 
         The remote command ``cd``s into the extracted workspace, puts the remote
         workspace first on ``PYTHONPATH`` (never a local path), optionally runs
         the activation command, then pytest with the selected remote interpreter.
         A sentinel is echoed afterwards so a valid completed pytest result can be
-        told apart from a transport failure; pytest's own exit code is carried in
-        the sentinel, not in ssh's (ssh exits 0 because the echo succeeds).
+        told apart from a transport failure. Run the test script under Bash
+        ``pipefail`` so ``pytest | tail`` carries pytest's failure in the
+        sentinel, not tail's success. The result is carried in the sentinel,
+        not ssh's (ssh exits 0 because the echo succeeds).
         """
         host = self._pytest_remote_host
         rewritten = self._rewrite_remote_python(command)
@@ -1644,30 +1759,110 @@ class Executor:
         # the remote test must use the separately configured remote Python.
         # Rewrite the assignment only in pytest command pieces, leaving any
         # unrelated shell commands byte-for-byte unchanged.
-        assignment = re.compile(
-            r"(?<![A-Za-z0-9_])(?P<export>export\s+)?DWG2LOOK_PYTHON="
-            r"(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"
-        )
-        rewritten = assignment.sub(
-            lambda match: (match.group("export") or "") + "DWG2LOOK_PYTHON="
-            + shlex.quote(self._pytest_remote_python), rewritten)
+        rewritten = self._rewrite_remote_python_assignments(command, rewritten)
         cd = f"cd {shlex.quote(remote_dir)}"
-        pyenv = f"PYTHONPATH={shlex.quote(remote_dir)}"
+        pyenv = f"export PYTHONPATH={shlex.quote(remote_dir)}"
+        baseline_path = f"{remote_dir}{_REMOTE_ARTIFACT_BASELINE}"
         if self._pytest_remote_activate:
-            body = f"{pyenv} {self._pytest_remote_activate} && {rewritten}"
+            body = f"{pyenv}; {self._pytest_remote_activate} && {rewritten}"
         else:
-            body = f"{pyenv} {rewritten}"
+            body = f"{pyenv}; {rewritten}"
         baseline = (
             f"{shlex.quote(self._pytest_remote_python)} -c "
             f"{shlex.quote(_REMOTE_ARTIFACT_BASELINE_SCRIPT)} "
-            f"{shlex.quote(_REMOTE_ARTIFACT_BASELINE)}"
+            f"{shlex.quote(baseline_path)}"
         )
+        run_script = f"{body}; echo {marker}=$?"
         remote_cmd = (f"{cd} && {baseline} && "
-                      f"{{ {body}; echo {_REMOTE_RC_MARKER}=$?; }}")
+                      f"bash -o pipefail -c {shlex.quote(run_script)}")
         return (["ssh", "-T", host, remote_cmd], f"ssh -T {shlex.quote(host)} {shlex.quote(remote_cmd)}")
 
+    def _rewrite_remote_python_assignments(self, original: str, rewritten: str) -> str:
+        """Rewrite real DWG2LOOK_PYTHON assignments without touching arguments.
+
+        The tokenizer is intentionally limited to the shell command forms
+        already recognized by ``pytest_piece_spans``. Assignments are changed
+        only in a pytest command prefix, or in a standalone ``export`` that
+        supplies a later pytest invocation through ``$DWG2LOOK_PYTHON``.
+        """
+        def pieces(text: str) -> list[tuple[int, int]]:
+            ranges = []
+            start = 0
+            quote = ""
+            i = 0
+            while i < len(text):
+                ch = text[i]
+                if quote:
+                    if ch == "\\" and quote == '"':
+                        i += 1
+                    elif ch == quote:
+                        quote = ""
+                elif ch in "'\"":
+                    quote = ch
+                elif ch == "\\":
+                    i += 1
+                elif ch in ";|\n" or (
+                    ch == "&"
+                    and not text[:i].rstrip().endswith((">", "<"))
+                    and text[i + 1:i + 2] != ">"
+                ):
+                    if text[start:i].strip():
+                        ranges.append((start, i))
+                    start = i + 1
+                i += 1
+            if text[start:].strip():
+                ranges.append((start, len(text)))
+            return ranges
+
+        original_ranges = pieces(original)
+        rewritten_ranges = pieces(rewritten)
+        if len(original_ranges) != len(rewritten_ranges):
+            return rewritten
+        original_pytest = set(pytest_piece_spans(original))
+        replacements: list[tuple[int, int, str]] = []
+        for index, ((olo, ohi), (lo, hi)) in enumerate(zip(original_ranges, rewritten_ranges)):
+            piece = rewritten[lo:hi]
+            is_pytest = any(olo <= p_lo and p_hi <= ohi for p_lo, p_hi in original_pytest)
+            try:
+                words = _word_spans(piece)
+            except ValueError:
+                continue
+            tokens = [word for word, _start, _end in words]
+            assignment_indices: list[int] = []
+            if is_pytest:
+                command_index = _command_word(tokens)
+                assignment_indices = [i for i, token in enumerate(tokens[:command_index])
+                                      if re.match(r"^DWG2LOOK_PYTHON=", token)]
+            elif tokens and tokens[0] == "export":
+                feeds_pytest = False
+                for next_lo, next_hi in original_ranges[index + 1:]:
+                    if not any(next_lo <= p_lo and p_hi <= next_hi
+                               for p_lo, p_hi in original_pytest):
+                        continue
+                    try:
+                        next_words = [word for word, _start, _end
+                                      in _word_spans(original[next_lo:next_hi])]
+                    except ValueError:
+                        continue
+                    next_command = _command_word(next_words)
+                    if next_command < len(next_words) and next_words[next_command].strip("\"'") \
+                            in {"$DWG2LOOK_PYTHON", "${DWG2LOOK_PYTHON}"}:
+                        feeds_pytest = True
+                        break
+                if feeds_pytest:
+                    assignment_indices = [i for i, token in enumerate(tokens[1:], 1)
+                                          if re.match(r"^DWG2LOOK_PYTHON=", token)]
+            for word_index in assignment_indices:
+                _token, word_start, word_end = words[word_index]
+                replacements.append((lo + word_start, lo + word_end,
+                                     "DWG2LOOK_PYTHON=" + shlex.quote(self._pytest_remote_python)))
+        for start, end, value in reversed(replacements):
+            rewritten = rewritten[:start] + value + rewritten[end:]
+        return rewritten
+
     def _remote_run_process(self, argv: list, shell_cmd: str, *,
-                            cwd: Path, task_id: str, timeout: "float | None") -> ExecutionResult:
+                            cwd: Path, task_id: str, timeout: "float | None",
+                            marker: str | None = None) -> ExecutionResult:
         """Run the local SSH-side process for the remote pytest.
 
         Reuses :meth:`_execute` with ``shell=False`` and the given timeout, so
@@ -1676,8 +1871,12 @@ class Executor:
         SSH-side process instead of buffering unbounded SSH output or adding a
         separate signal lifecycle.
         """
-        return self._execute(shell_cmd, cwd=cwd, task_id=task_id,
-                             _argv=argv, _shell=False, _timeout=timeout)
+        result = self._execute(shell_cmd, cwd=cwd, task_id=task_id,
+                               _argv=argv, _shell=False, _timeout=timeout,
+                               _tail_capture=True)
+        if marker is not None:
+            result._remote_marker = marker
+        return result
 
     @staticmethod
     def _remote_result_from_output(result: ExecutionResult) -> "tuple[int, bool]":
@@ -1687,9 +1886,11 @@ class Executor:
         not complete (an SSH reset/disconnect, a transport error before a valid
         completed result, a timeout kill), so the caller falls back locally.
         """
-        marker = f"{_REMOTE_RC_MARKER}="
-        text = (result.stdout or "") + "\n" + (result.stderr or "")
-        for line in text.splitlines():
+        marker = f"{getattr(result, '_remote_marker', _REMOTE_RC_MARKER)}="
+        # The wrapper emits its marker at the very end of stdout. Test output
+        # may contain the same marker text, so use the last valid stdout line;
+        # stderr cannot contain the wrapper's echo and is never authoritative.
+        for line in reversed((result.stdout or "").splitlines()):
             line = line.strip()
             if line.startswith(marker):
                 code = line[len(marker):].strip()
@@ -1698,13 +1899,16 @@ class Executor:
         return (-1, False)
 
     @staticmethod
-    def _strip_remote_marker(text: str) -> str:
-        """Remove the remote sentinel line from captured output."""
-        marker = f"{_REMOTE_RC_MARKER}="
-        lines = [
-            ln for ln in (text or "").splitlines()
-            if not ln.strip().startswith(marker)
-        ]
+    def _strip_remote_marker(text: str, marker_name: str = _REMOTE_RC_MARKER) -> str:
+        """Remove only the final valid wrapper marker, preserving test output."""
+        marker = f"{marker_name}="
+        lines = (text or "").splitlines()
+        for index in range(len(lines) - 1, -1, -1):
+            line = lines[index].strip()
+            code = line[len(marker):] if line.startswith(marker) else ""
+            if code.isdigit():
+                del lines[index]
+                break
         return "\n".join(lines)
 
     def _with_remote_diagnostic(self, result: ExecutionResult, message: str,
@@ -1743,19 +1947,29 @@ class Executor:
         """
         host = self._pytest_remote_host
         if not host:
-            return self._execute(command, cwd=workspace, task_id=task_id)
+            return self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
 
         # One timeout budget covers the complete remote operation (preflight +
         # transfer + test); it is not restarted after the transfer.
         budget = self._timeout_sec if self._timeout_sec > 0 else None
+        deadline = time.monotonic() + budget if budget is not None else None
+
+        def remaining_budget() -> "float | None":
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
 
         # 1. Preflight: load-per-CPU ratio decides remote vs local.
         load = None
-        try:
-            load = self._remote_preflight(workspace, task_id, budget)
-        except BaseException as exc:  # noqa: BLE001 — a preflight that raises is an infra failure
-            logger.warning("_run_remote_pytest: preflight failed: %s", exc)
-            load = None
+        preflight_timeout = remaining_budget()
+        if preflight_timeout is None or preflight_timeout > 0:
+            try:
+                load = self._remote_preflight(workspace, task_id, preflight_timeout)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:  # preflight failures are infrastructure failures
+                logger.warning("_run_remote_pytest: preflight failed: %s", exc)
+                load = None
         ratio = None
         if load is not None:
             loadavg, nproc = load
@@ -1772,48 +1986,63 @@ class Executor:
             reason = ""
         if reason:
             logger.info("_run_remote_pytest: %s — running pytest locally", reason)
-            result = self._execute(command, cwd=workspace, task_id=task_id)
+            result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
             return self._with_remote_diagnostic(result, f"{reason}; pytest retried locally")
 
         # 2. Unique per-invocation remote staging directory.
         remote_dir = self._remote_unique_dir(task_id)
         local_worktree = str(Path(workspace).resolve())
-        remote_command = command.replace(local_worktree, remote_dir)
+        worktree_path = re.compile(
+            rf"(?<![A-Za-z0-9._/-]){re.escape(local_worktree)}"
+            rf"(?=$|/|[\s;|&<>'\"`])"
+        )
+        remote_command = worktree_path.sub(lambda _match: remote_dir, command)
 
         # 3. Archive / transfer / extract the prepared workspace.
         try:
-            self._remote_stage(workspace, remote_dir, task_id, budget)
+            self._remote_stage(workspace, remote_dir, task_id,
+                               timeout=remaining_budget())
+        except KeyboardInterrupt:
+            self._remote_cleanup(remote_dir, workspace, task_id)
+            raise
         except _RemoteInfraError as exc:
             logger.warning("_run_remote_pytest: staging failed: %s — running locally", exc)
             self._remote_cleanup(remote_dir, workspace, task_id)
-            result = self._execute(command, cwd=workspace, task_id=task_id)
+            result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
             return self._with_remote_diagnostic(
                 result, f"remote staging failed: {exc}; pytest retried locally")
-
-        # 4. Run pytest on the remote host.
-        # Agents often spell out `cd <local worktree> && ...` in a Bash test
-        # command. The staged remote tree has a unique /tmp path; rewrite only
-        # this exact worktree prefix so the command still runs from the copied
-        # candidate tree instead of a nonexistent local path on the remote.
-        argv, shell_cmd = self._remote_pytest_command(remote_dir, remote_command)
-        try:
-            result = self._remote_run_process(argv, shell_cmd, cwd=workspace,
-                                              task_id=task_id, timeout=budget)
-        except KeyboardInterrupt:
-            # A user interruption propagates without starting a local fallback.
-            self._remote_cleanup(remote_dir, workspace, task_id)
-            raise
         except BaseException:
             self._remote_cleanup(remote_dir, workspace, task_id)
             raise
 
+        # 4. Run pytest on the remote host.
+        # Agents often spell out `cd <local worktree> && ...` in a Bash test
+        # command. The staged remote tree has a unique /tmp path; rewrite paths
+        # rooted in this worktree while preserving sibling paths with a shared
+        # textual prefix.
+        run_marker = f"{_REMOTE_RC_MARKER}_{secrets.token_hex(16)}"
+        argv, shell_cmd = self._remote_pytest_command(remote_dir, remote_command, run_marker)
+        run_timeout = remaining_budget()
+        if run_timeout is not None and run_timeout <= 0:
+            result = ExecutionResult(exit_code=-1, timed_out=True, task_id=task_id,
+                                     stderr="remote pytest time budget expired before execution")
+        else:
+            try:
+                result = self._remote_run_process(argv, shell_cmd, cwd=workspace,
+                                                  task_id=task_id, timeout=run_timeout,
+                                                  marker=run_marker)
+            except BaseException:
+                self._remote_cleanup(remote_dir, workspace, task_id)
+                raise
+
         # 5. Interpret the remote outcome.
+        result_marker = getattr(result, "_remote_marker", _REMOTE_RC_MARKER)
         rc, valid = self._remote_result_from_output(result)
         if result.timed_out:
             # A remote infrastructure timeout: no valid completed pytest result.
             self._remote_cleanup(remote_dir, workspace, task_id)
             logger.warning("_run_remote_pytest: remote pytest timed out — running locally")
-            local = self._execute(command, cwd=workspace, task_id=task_id)
+            local = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
             return self._with_remote_diagnostic(
                 local, f"remote pytest timed out after {budget}s; pytest retried locally",
                 remote=result)
@@ -1821,13 +2050,17 @@ class Executor:
             self._remote_cleanup(remote_dir, workspace, task_id)
             logger.warning("_run_remote_pytest: remote pytest did not complete (rc=%s) — running locally",
                            result.exit_code)
-            local = self._execute(command, cwd=workspace, task_id=task_id)
+            local = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
             return self._with_remote_diagnostic(
                 local, f"remote pytest failed before a valid result (rc={result.exit_code}); "
                        "pytest retried locally", remote=result)
         # A valid completed pytest result (pass or fail) — cleanup, no local retry.
-        copied, deleted, copy_error = self._remote_copy_back_outputs(
-            remote_dir, workspace, task_id)
+        try:
+            copied, deleted, copy_error = self._remote_copy_back_outputs(
+                remote_dir, workspace, task_id, timeout=remaining_budget())
+        except BaseException:
+            self._remote_cleanup(remote_dir, workspace, task_id)
+            raise
         if copied or deleted:
             sync_note = (f"[remote pytest workspace sync] returned {len(copied)} changed/created "
                          f"file(s) and removed {len(deleted)} deleted file(s)")
@@ -1842,8 +2075,7 @@ class Executor:
         self._remote_cleanup(remote_dir, workspace, task_id)
         result.exit_code = rc
         result.timed_out = False
-        result.stdout = self._strip_remote_marker(result.stdout)
-        result.stderr = self._strip_remote_marker(result.stderr)
+        result.stdout = self._strip_remote_marker(result.stdout, result_marker)
         result.traceback = _extract_traceback(result.stderr)
         result.command = _redact_command(command)
         logger.info("_run_remote_pytest: remote pytest rc=%s", rc)
@@ -1985,6 +2217,32 @@ def _read_capped(f) -> str:
         return _truncate(text, _MAX_OUTPUT_CHARS)
     return (text[:_MAX_OUTPUT_CHARS]
             + f"\n... [truncated — about {size - len(text[:_MAX_OUTPUT_CHARS].encode('utf-8'))} bytes omitted]")
+
+
+def _read_capped_with_tail(f) -> str:
+    """Keep both ends of a truncated output file, including its final marker."""
+    import io
+
+    size = os.fstat(f.fileno()).st_size
+    f.seek(0)
+    if size <= _MAX_OUTPUT_CHARS * 4:
+        text = io.TextIOWrapper(io.BytesIO(f.read()), encoding="utf-8", errors="replace").read()
+        if len(text) <= _MAX_OUTPUT_CHARS:
+            return text
+    else:
+        text = ""
+
+    half = _MAX_OUTPUT_CHARS // 2
+    chunk_bytes = half * 4
+    f.seek(0)
+    head = io.TextIOWrapper(io.BytesIO(f.read(chunk_bytes)),
+                            encoding="utf-8", errors="replace").read()[:half]
+    tail_start = max(0, size - chunk_bytes)
+    f.seek(tail_start)
+    tail = io.TextIOWrapper(io.BytesIO(f.read()),
+                            encoding="utf-8", errors="replace").read()[-half:]
+    omitted = max(0, size - len(head.encode("utf-8")) - len(tail.encode("utf-8")))
+    return (head + f"\n... [truncated — about {omitted} bytes omitted] ...\n" + tail)
 
 
 def _kill_process_group(proc: "subprocess.Popen") -> None:

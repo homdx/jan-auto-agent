@@ -14,6 +14,14 @@ def _props(command, call="call-1"):
             "tool": {"callID": call}}
 
 
+def _multiline_python_pytest():
+    return (
+        "export DWG2LOOK_PYTHON=/project/venv/bin/python3\n"
+        "export PYTHONDONTWRITEBYTECODE=1\n"
+        '"$DWG2LOOK_PYTHON" -m pytest tests/test_example.py -q 2>&1 | tail -30'
+    )
+
+
 def test_ini_opts_in_and_requires_host(tmp_path):
     ini = tmp_path / "agents.ini"
     ini.write_text("[executor]\npytest_remote = true\npytest_remote_host = hp8.local\n"
@@ -39,11 +47,39 @@ def test_only_pytest_bash_permission_is_intercepted():
     assert is_remote_pytest_request(_props("python3 -m pytest tests -q"), settings)
     assert is_remote_pytest_request(_props('"$DWG2LOOK_PYTHON" -m pytest tests -q'), settings)
     assert is_remote_pytest_request(_props("pytest tests -q"), settings)
+    multiline = _multiline_python_pytest()
+    assert is_remote_pytest_request(_props(multiline), settings)
     assert not is_remote_pytest_request(_props("python3 scripts/check.py"), settings)
     assert not is_remote_pytest_request(
         {"permission": "external_directory", "metadata": {"command": "pytest tests"}}, settings)
     assert not is_remote_pytest_request(
         _props("pytest tests"), RemotePytestSettings(enabled=False, host="hp8.local"))
+    assert not is_remote_pytest_request(
+        _props(multiline), RemotePytestSettings(enabled=False, host="hp8.local"))
+
+
+def test_multiline_pytest_permission_runs_through_remote_executor(tmp_path):
+    seen = {}
+
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            seen["kwargs"] = kwargs
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            seen["run"] = (command, cwd, task_id)
+            return ExecutionResult(exit_code=0, stdout="3 passed", command=command)
+
+    command = _multiline_python_pytest()
+    props = _props(command)
+    outcome = execute_approved_pytest(
+        props, tmp_path, RemotePytestSettings(enabled=True, host="hp8.local"),
+        executor_factory=FakeExecutor,
+    )
+
+    assert outcome is not None and outcome.result.passed
+    assert "remote host hp8.local" in outcome.message
+    assert seen["run"] == (command, tmp_path, "contest")
+    assert seen["kwargs"]["pytest_remote"] is True
 
 
 def test_approved_pytest_runs_once_through_executor_and_returns_result(tmp_path):
@@ -105,7 +141,7 @@ def test_remote_executor_local_fallback_is_reported_as_fallback(tmp_path):
                                           "2 passed in 0.10s", command=command)
 
     outcome = execute_approved_pytest(
-        _props("pytest tests -q"), tmp_path,
+        _props(_multiline_python_pytest()), tmp_path,
         RemotePytestSettings(enabled=True, host="hp8.local"), executor_factory=FakeExecutor)
     assert outcome is not None and outcome.result.passed
     assert "local fallback" in outcome.message

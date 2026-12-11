@@ -717,4 +717,10 @@ def is_pytest_command(command: str) -> bool:
             return True
     if not parsed:
         return "pytest" in cmd or "py.test" in cmd
-    return False
+    # ``shlex`` treats a newline like any other whitespace. That merges a
+    # shell script such as ``export FOO=...\n"$FOO" -m pytest`` into one
+    # token stream beginning with ``export``, hiding the later pytest command
+    # from callers that route pytest separately (the contest remote runner is
+    # one such caller). Re-check real shell command pieces, whose splitter
+    # preserves newlines outside quotes and continuations.
+    return bool(pytest_piece_spans(cmd))

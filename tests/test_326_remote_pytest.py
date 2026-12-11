@@ -78,10 +78,14 @@ def _remote_exit(rc: int, out: str = "", err: str = "") -> ExecutionResult:
 @pytest.fixture(autouse=True)
 def _stub_artifact_sync_for_offline_tests(monkeypatch, request):
     """Keep normal offline cases from contacting SSH during post-test sync."""
-    if request.node.name == "test_remote_worktree_diff_returns_nested_reports_and_deletions":
+    if request.node.name in {
+        "test_remote_worktree_diff_returns_nested_reports_and_deletions",
+        "test_remote_copyback_reaps_ssh_on_timeout_or_interrupt[False]",
+        "test_remote_copyback_reaps_ssh_on_timeout_or_interrupt[True]",
+    }:
         return
     monkeypatch.setattr(Executor, "_remote_copy_back_outputs",
-                        lambda self, remote_dir, workspace, task_id: ([], [], ""))
+                        lambda self, remote_dir, workspace, task_id, timeout=None: ([], [], ""))
 
 
 @dataclass
@@ -112,6 +116,25 @@ def test_local_mode_is_default_and_does_not_invoke_ssh(tmp_path, monkeypatch):
     r = ex.run(_task_ok())
     assert r.passed, r.stderr
     assert "remote pytest" not in (r.stdout + r.stderr)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_local_or_remote_fallback_keeps_piped_pytest_failure(tmp_path, monkeypatch, remote):
+    repo = _repo(tmp_path)
+    ex = make_executor(repo, pytest_remote=remote, pytest_remote_host="ssh@hp")
+    command = (f"{sys.executable} -m pytest tests/test_fail.py -q -o addopts=\"\" "
+               "2>&1 | tail -5")
+    if remote:
+        # A failed preflight selects local fallback without staging or SSH tests.
+        monkeypatch.setattr(ex, "_remote_preflight", lambda *a, **k: None)
+        monkeypatch.setattr(ex, "_remote_stage", lambda *a, **k: pytest.fail("must not stage"))
+
+    result = ex.run_pytest_in_directory(command, cwd=repo)
+
+    assert result.exit_code == 1, result.stdout
+    assert "1 failed" in result.stdout
+    if remote:
+        assert "pytest retried locally" in result.stdout + result.stderr
 
 
 # ── 2. load preflight before packaging; overloaded → local, no archive ───────
@@ -268,8 +291,70 @@ def test_remote_command_uses_remote_workspace_first_pythonpath(tmp_path):
     assert "-m pytest" in argv[3]
     assert "tests/test_ok.py" in argv[3]
     assert ".jan_remote_pytest_baseline.json" in argv[3]
+    assert "/tmp/run_abc/.jan_remote_pytest_baseline.json" not in argv[3]
     # no local source/workspace path leaks into the remote import path
     assert str(repo.resolve()) not in argv[3]
+
+
+def test_remote_command_embeds_the_expected_per_run_marker(tmp_path):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp")
+    marker = f"{_REMOTE_RC_MARKER}_unique_nonce"
+    argv, _shell = ex._remote_pytest_command("/tmp/run_abc", "pytest tests", marker)
+    assert f"echo {marker}=$?" in argv[3]
+
+
+@pytest.mark.parametrize(("test_file", "expected_rc"), [("test_ok.py", 0), ("test_fail.py", 1)])
+def test_remote_pipeline_preserves_pytest_exit_code(tmp_path, test_file, expected_rc):
+    import subprocess
+    import tools.auto.executor as executor_module
+
+    repo = tmp_path / "remote"
+    repo.mkdir()
+    repo = _repo(repo)
+    ex = make_executor(repo, pytest_remote=True, pytest_remote_host="ssh@hp",
+                       pytest_remote_python=sys.executable)
+    marker = f"{_REMOTE_RC_MARKER}_pipeline_failure"
+    command = (f"{sys.executable} -m pytest tests/{test_file} -q -o addopts=\"\" "
+               "2>&1 | tail -5")
+    argv, _shell = ex._remote_pytest_command(str(repo), command, marker)
+
+    # Execute the generated remote-shell payload locally, without SSH, to
+    # verify the status the marker would carry back from this piped test.
+    completed = subprocess.run(["bash", "-c", argv[3]], capture_output=True, text=True)
+    baseline = Path(f"{repo}{executor_module._REMOTE_ARTIFACT_BASELINE}")
+    baseline.unlink(missing_ok=True)
+
+    result = ExecutionResult(stdout=completed.stdout, stderr=completed.stderr,
+                             exit_code=completed.returncode)
+    result._remote_marker = marker
+    pytest_rc, valid = Executor._remote_result_from_output(result)
+    assert completed.returncode == 0, completed.stderr
+    assert valid
+    assert pytest_rc == expected_rc, completed.stdout
+
+
+def test_remote_capture_keeps_a_trailing_sentinel_after_noisy_output():
+    import tempfile
+    import tools.auto.executor as executor_module
+
+    marker = f"{_REMOTE_RC_MARKER}_nonce=0"
+    with tempfile.TemporaryFile() as output:
+        output.write(("x" * (executor_module._MAX_OUTPUT_CHARS + 4096)
+                      + "\n" + marker + "\n").encode())
+        captured = executor_module._read_capped_with_tail(output)
+    result = ExecutionResult(stdout=captured)
+    result._remote_marker = marker.rsplit("=", 1)[0]
+    assert "truncated" in captured
+    assert captured.rstrip().endswith(marker)
+    assert Executor._remote_result_from_output(result) == (0, True)
+
+
+def test_remote_command_exports_pythonpath_for_later_compound_command(tmp_path):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp",
+                       pytest_remote_python="/p/venv/bin/python")
+    argv, _shell = ex._remote_pytest_command("/tmp/run_abc", "cd tests && pytest test_ok.py")
+    assert "export PYTHONPATH=/tmp/run_abc;" in argv[3]
+    assert "cd tests && /p/venv/bin/python -m pytest" in argv[3]
 
 
 def test_remote_command_replaces_local_dwg2look_python_with_remote_ini_python(tmp_path):
@@ -282,6 +367,33 @@ def test_remote_command_replaces_local_dwg2look_python_with_remote_ini_python(tm
     assert "DWG2LOOK_PYTHON=/remote/venv/bin/python" in shell
     assert "/local/venv/bin/python" not in shell
     assert "/remote/venv/bin/python -m pytest" in shell
+
+
+def test_remote_assignment_rewrite_leaves_non_pytest_command_alone(tmp_path):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="hp8.local",
+                       pytest_remote_python="/remote/venv/bin/python")
+    _argv, shell = ex._remote_pytest_command(
+        "/tmp/run_abc",
+        "DWG2LOOK_PYTHON=/helper/venv/bin/python helper_tool --check && python -m pytest")
+    assert "DWG2LOOK_PYTHON=/helper/venv/bin/python helper_tool --check" in shell
+
+
+def test_remote_assignment_rewrite_does_not_change_quoted_pytest_filter(tmp_path):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="hp8.local",
+                       pytest_remote_python="/remote/venv/bin/python")
+    command = ('python -m pytest tests -q -k '
+               '"DWG2LOOK_PYTHON=/local/venv/bin/python; echo injected"')
+    argv, _shell = ex._remote_pytest_command("/tmp/run_abc", command)
+    assert '-k "DWG2LOOK_PYTHON=/local/venv/bin/python; echo injected"' in argv[3]
+
+
+def test_export_is_not_rewritten_when_variable_only_appears_in_filter(tmp_path):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="hp8.local",
+                       pytest_remote_python="/remote/venv/bin/python")
+    command = ('export DWG2LOOK_PYTHON=/local/venv/bin/python; '
+               'python -m pytest -k "$DWG2LOOK_PYTHON"')
+    argv, _shell = ex._remote_pytest_command("/tmp/run_abc", command)
+    assert "export DWG2LOOK_PYTHON=/local/venv/bin/python" in argv[3]
 
 
 def test_remote_worktree_diff_returns_nested_reports_and_deletions(tmp_path, monkeypatch):
@@ -303,27 +415,67 @@ def test_remote_worktree_diff_returns_nested_reports_and_deletions(tmp_path, mon
         manifest = json.dumps({
             "changed": sorted(outputs),
             "deleted": ["old-result.txt"],
+            "created_dirs": ["new-empty/nested"],
+            "deleted_dirs": ["old-empty"],
         }).encode("utf-8")
         info = tarfile.TarInfo(".jan_remote_pytest_result.json")
         info.size = len(manifest)
         archive.addfile(info, io.BytesIO(manifest))
     payload = archive_bytes.getvalue()
 
-    def fake_run(argv, *, stdout, **kwargs):
+    seen = {}
+    class FakeProcess:
+        returncode = 0
+        def wait(self, timeout=None):
+            seen["timeout"] = timeout
+            return 0
+
+    def fake_popen(argv, *, stdout, **kwargs):
+        seen["popen_kwargs"] = kwargs
         stdout.write(payload)
-        return type("Proc", (), {"returncode": 0, "stderr": b""})()
+        return FakeProcess()
 
     import tools.auto.executor as executor_module
-    monkeypatch.setattr(executor_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(executor_module.subprocess, "Popen", fake_popen)
     ex = make_executor(repo, pytest_remote=True, pytest_remote_host="hp8.local")
     (workspace / "old-result.txt").write_text("stale\n", encoding="utf-8")
-    copied, deleted, error = ex._remote_copy_back_outputs("/tmp/run_abc", workspace, "T1")
+    (workspace / "old-empty").mkdir()
+    copied, deleted, error = ex._remote_copy_back_outputs(
+        "/tmp/run_abc", workspace, "T1", timeout=7)
     assert copied == ["reports/file2.txt", "tmp/report/file.txt"]
     assert deleted == ["old-result.txt"]
     assert error == ""
     for name, data in outputs.items():
         assert (workspace / name).read_bytes() == data
     assert not (workspace / "old-result.txt").exists()
+    assert (workspace / "new-empty" / "nested").is_dir()
+    assert not (workspace / "old-empty").exists()
+    assert seen["timeout"] == 7
+    assert seen["popen_kwargs"]["start_new_session"] is True
+
+
+def test_remote_artifact_scripts_track_empty_directory_changes(tmp_path):
+    import subprocess
+    import tools.auto.executor as executor_module
+
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / "old-empty").mkdir()
+    baseline = tmp_path / "baseline.json"
+    subprocess.run([sys.executable, "-c", executor_module._REMOTE_ARTIFACT_BASELINE_SCRIPT,
+                    str(baseline)], cwd=remote, check=True)
+    (remote / "old-empty").rmdir()
+    (remote / "new-empty" / "nested").mkdir(parents=True)
+    result = subprocess.run(
+        [sys.executable, "-c", executor_module._REMOTE_ARTIFACT_SYNC_SCRIPT,
+         str(baseline), executor_module._REMOTE_ARTIFACT_RESULT],
+        cwd=remote, check=True, stdout=subprocess.PIPE,
+    )
+    with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r:gz") as archive:
+        manifest_member = archive.extractfile(executor_module._REMOTE_ARTIFACT_RESULT)
+        manifest = json.load(manifest_member)
+    assert manifest["created_dirs"] == ["new-empty", "new-empty/nested"]
+    assert manifest["deleted_dirs"] == ["old-empty"]
 
 
 def test_remote_test_artifacts_return_before_cleanup_without_shell_redirect(tmp_path, monkeypatch):
@@ -334,7 +486,7 @@ def test_remote_test_artifacts_return_before_cleanup_without_shell_redirect(tmp_
                         lambda *a, **k: _remote_exit(0, out=""))
     events = []
 
-    def copy_back(remote_dir, workspace, task_id):
+    def copy_back(remote_dir, workspace, task_id, timeout=None):
         events.append(("sync", task_id))
         (workspace / "tmp" / "report").mkdir(parents=True)
         (workspace / "tmp" / "report" / "file.txt").write_text("pytest report\n", encoding="utf-8")
@@ -428,6 +580,28 @@ def test_remote_exit_zero_passes(tmp_path, monkeypatch):
     assert r.passed and r.exit_code == 0
     assert "1 passed" in r.stdout
     assert len(cleaned) == 1
+
+
+def test_remote_result_uses_real_final_sentinel_and_preserves_output_collision():
+    output = (f"test output\n{_REMOTE_RC_MARKER}=0\n"
+              f"1 failed\n{_REMOTE_RC_MARKER}=1\n")
+    result = ExecutionResult(exit_code=0, stdout=output)
+    assert Executor._remote_result_from_output(result) == (1, True)
+    assert Executor._strip_remote_marker(output) == (
+        f"test output\n{_REMOTE_RC_MARKER}=0\n1 failed")
+    stderr_collision = ExecutionResult(stdout=f"{_REMOTE_RC_MARKER}=1\n",
+                                       stderr=f"{_REMOTE_RC_MARKER}=0\n")
+    assert Executor._remote_result_from_output(stderr_collision) == (1, True)
+
+
+def test_remote_result_rejects_a_fixed_marker_when_run_expects_a_nonce():
+    result = ExecutionResult(stdout=f"{_REMOTE_RC_MARKER}=0\n")
+    result._remote_marker = f"{_REMOTE_RC_MARKER}_this_run_nonce"
+    assert Executor._remote_result_from_output(result) == (-1, False)
+    result.stdout += f"{result._remote_marker}=1\n"
+    assert Executor._remote_result_from_output(result) == (1, True)
+    assert Executor._strip_remote_marker(result.stdout, result._remote_marker) == (
+        f"{_REMOTE_RC_MARKER}=0")
 
 
 def test_remote_nonzero_pytest_exit_is_a_failure_without_local_retry(tmp_path, monkeypatch):
@@ -532,6 +706,99 @@ def test_user_interruption_propagates_without_fallback(tmp_path, monkeypatch):
     assert len(cleaned) == 1
 
 
+def test_user_interruption_during_preflight_propagates_without_fallback(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp")
+    monkeypatch.setattr(ex, "_remote_preflight", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(ex, "_execute", lambda *a, **k: pytest.fail("must not fall back locally"))
+    with pytest.raises(KeyboardInterrupt):
+        ex._run_remote_pytest("python -m pytest", tmp_path, "T1")
+
+
+def test_user_interruption_during_stage_cleans_remote_directory(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp")
+    monkeypatch.setattr(ex, "_remote_preflight", lambda *a, **k: (1.0, 8))
+    monkeypatch.setattr(ex, "_remote_stage", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    cleaned = []
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: cleaned.append(a[0]))
+    with pytest.raises(KeyboardInterrupt):
+        ex._run_remote_pytest("python -m pytest", tmp_path, "T1")
+    assert len(cleaned) == 1
+
+
+def test_user_interruption_during_copyback_cleans_remote_directory(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp")
+    monkeypatch.setattr(ex, "_remote_preflight", lambda *a, **k: (1.0, 8))
+    monkeypatch.setattr(ex, "_remote_stage", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_remote_run_process", lambda *a, **k: _remote_exit(0))
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs",
+                        lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    cleaned = []
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: cleaned.append(a[0]))
+    with pytest.raises(KeyboardInterrupt):
+        ex._run_remote_pytest("python -m pytest", tmp_path, "T1")
+    assert len(cleaned) == 1
+
+
+def test_remote_worktree_rewrite_respects_path_component_boundary(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp")
+    workspace = tmp_path / "worktree"
+    sibling = tmp_path / "worktree-sibling"
+    command = f"cd {workspace} && python -m pytest --rootdir {sibling}"
+    command += (f"; cd {workspace}/subdir && pytest test_ok.py"
+                f"; pytest {workspace}/tests/test_ok.py")
+    monkeypatch.setattr(ex, "_remote_preflight", lambda *a, **k: (1.0, 8))
+    monkeypatch.setattr(ex, "_remote_stage", lambda *a, **k: None)
+    seen = {}
+    original = ex._remote_pytest_command
+
+    def capture(remote_dir, remote_command, marker=_REMOTE_RC_MARKER):
+        seen["remote_dir"] = remote_dir
+        seen["command"] = remote_command
+        return original(remote_dir, remote_command, marker)
+
+    monkeypatch.setattr(ex, "_remote_pytest_command", capture)
+    monkeypatch.setattr(ex, "_remote_run_process", lambda *a, **k: _remote_exit(0))
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
+    ex._run_remote_pytest(command, workspace, "T1")
+    assert f"cd {seen['remote_dir']}/subdir &&" in seen["command"]
+    assert f"pytest {seen['remote_dir']}/tests/test_ok.py" in seen["command"]
+    assert str(sibling) in seen["command"]
+    assert f"cd {workspace} &&" not in seen["command"]
+
+
+def test_remote_timeout_budget_is_shared_across_phases(tmp_path, monkeypatch):
+    import tools.auto.executor as executor_module
+
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp",
+                       timeout_sec=10)
+    now = [100.0]
+    monkeypatch.setattr(executor_module.time, "monotonic", lambda: now[0])
+    def preflight(*_a, **_k):
+        now[0] += 3
+        return (1.0, 8)
+    stage_timeouts = []
+    def stage(*_a, **kwargs):
+        stage_timeouts.append(kwargs.get("timeout"))
+        now[0] += 2
+    run_timeouts = []
+    def run(*_a, **kwargs):
+        run_timeouts.append(kwargs.get("timeout"))
+        return _remote_exit(0)
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage", stage)
+    monkeypatch.setattr(ex, "_remote_run_process", run)
+    copyback_timeouts = []
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs",
+                        lambda *a, **k: copyback_timeouts.append(k.get("timeout"))
+                        or ([], [], ""))
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
+    ex._run_remote_pytest("python -m pytest", tmp_path, "T1")
+    assert stage_timeouts == [pytest.approx(7)]
+    assert run_timeouts == [pytest.approx(5)]
+    assert copyback_timeouts == [pytest.approx(5)]
+
+
 # ── 10. unique remote dirs and independent cleanup ────────────────────────────
 
 def test_concurrent_runs_get_distinct_remote_dirs(tmp_path):
@@ -550,6 +817,7 @@ def test_cleanup_only_removes_its_own_dir(tmp_path, monkeypatch):
                         lambda cmd, **kw: cmds.append(cmd) or ExecutionResult(exit_code=0))
     ex._remote_cleanup("/tmp/run_a", tmp_path, "T1")
     assert any("rm -rf /tmp/run_a" in c for c in cmds)
+    assert any("/tmp/run_a.jan_remote_pytest_baseline.json" in c for c in cmds)
     assert all("run_b" not in c for c in cmds)
 
 
@@ -560,11 +828,14 @@ def test_remote_run_process_uses_execute_bounded_capture(tmp_path, monkeypatch):
     seen = {}
     monkeypatch.setattr(ex, "_execute",
                         lambda cmd, **kw: seen.update(kw) or _remote_exit(0))
-    ex._remote_run_process(["ssh", "-T", "hp", "cmd"], "ssh -T hp cmd",
-                           cwd=tmp_path, task_id="T1", timeout=7)
+    result = ex._remote_run_process(["ssh", "-T", "hp", "cmd"], "ssh -T hp cmd",
+                                    cwd=tmp_path, task_id="T1", timeout=7,
+                                    marker=f"{_REMOTE_RC_MARKER}_nonce")
     assert seen.get("_shell") is False              # not a shell string — bounded capture still applies
     assert seen.get("_argv") == ["ssh", "-T", "hp", "cmd"]
     assert seen.get("_timeout") == 7
+    assert seen.get("_tail_capture") is True
+    assert result._remote_marker == f"{_REMOTE_RC_MARKER}_nonce"
 
 
 def test_remote_preflight_parses_load_and_nproc(tmp_path, monkeypatch):
@@ -627,6 +898,68 @@ def test_remote_stage_with_disabled_timeout_does_not_crash(tmp_path, monkeypatch
     # timeout=None (a disabled executor timeout) must not crash the staging path
     ex._remote_stage(ws, "/tmp/run_abc", "T1", None)
     assert any("tar xzf" in c for c in cmds)
+
+
+def test_remote_stage_shares_remaining_budget_between_archive_and_transfer(tmp_path, monkeypatch):
+    import tools.auto.executor as executor_module
+
+    repo = _repo(tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ex = make_executor(repo, pytest_remote=True, pytest_remote_host="ssh@hp")
+    now = [50.0]
+    monkeypatch.setattr(executor_module.time, "monotonic", lambda: now[0])
+    archive_timeouts = []
+
+    def fake_run(*_args, timeout=None, **_kwargs):
+        archive_timeouts.append(timeout)
+        now[0] += 3
+        return type("Proc", (), {"returncode": 0, "stderr": "", "stdout": ""})()
+
+    transfer_timeouts = []
+    monkeypatch.setattr(executor_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(ex, "_execute", lambda _cmd, **kwargs:
+                        transfer_timeouts.append(kwargs["_timeout"])
+                        or ExecutionResult(exit_code=0))
+    ex._remote_stage(ws, "/tmp/run_abc", "T1", 10)
+    assert archive_timeouts == [10]
+    assert transfer_timeouts == [pytest.approx(7)]
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_remote_copyback_reaps_ssh_on_timeout_or_interrupt(tmp_path, monkeypatch, interrupt):
+    import subprocess
+    import tools.auto.executor as executor_module
+
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="hp8.local")
+    waited = []
+    killed = []
+
+    class FakeProcess:
+        returncode = -1
+        pid = 123456
+        def wait(self, timeout=None):
+            waited.append(timeout)
+            if interrupt and timeout is not None:
+                raise KeyboardInterrupt()
+            if timeout is None:
+                return 0
+            raise subprocess.TimeoutExpired("ssh", timeout)
+
+    monkeypatch.setattr(executor_module.subprocess, "Popen",
+                        lambda *_a, **_k: FakeProcess())
+    monkeypatch.setattr(executor_module, "_kill_process_group", lambda proc: killed.append(proc.pid))
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            ex._remote_copy_back_outputs("/tmp/run_abc", tmp_path, "T1", timeout=4)
+    else:
+        copied, deleted, error = ex._remote_copy_back_outputs(
+            "/tmp/run_abc", tmp_path, "T1", timeout=4)
+        assert copied == deleted == []
+        assert "time budget" in error
+    assert waited == [4, None]
+    assert killed == [123456]
+    assert executor_module._ACTIVE_PROC is None
 
 
 # ── 12. local workspace retention unchanged ───────────────────────────────────

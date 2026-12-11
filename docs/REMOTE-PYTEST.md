@@ -1,0 +1,140 @@
+# Remote pytest over SSH
+
+Remote pytest is an opt-in way to run pytest acceptance checks on a separate
+machine. It can free local CPU and memory for the autonomous pipeline while
+keeping the normal acceptance-check interface. The executor falls back to
+local pytest when the remote host is unavailable, too busy, or fails before it
+returns a valid test result.
+
+The implementation is in [`tools/auto/executor.py`](../tools/auto/executor.py).
+The auto pipeline passes settings from the selected agent configuration.
+Contest checks can use the same executor through
+[`tools/contest/remote_pytest.py`](../tools/contest/remote_pytest.py), with the
+default settings read from this repository's `agents.ini`.
+
+## Configuration
+
+Add the settings to the `[executor]` section of the config used for the run:
+
+```ini
+[executor]
+pytest_remote = true
+pytest_remote_host = testhost.example.org
+pytest_remote_tmp = /tmp
+pytest_remote_max_load_per_cpu = 0.75
+pytest_remote_python = /opt/qwen26/.venv/bin/python
+pytest_remote_activate = source /opt/qwen26/.venv/bin/activate
+```
+
+For `main.py --auto`, this is the config selected with `--config`. The contest
+bridge reads `[executor]` from the repository's `agents.ini` by default.
+
+Remote mode defaults to disabled. The host must be reachable by the local
+`ssh` client without an interactive password prompt. The remote host also needs
+`bash`, `tar`, the configured Python, and the project's test dependencies
+already installed. On POSIX, the local host also needs Bash for local pytest
+runs and remote-failure fallbacks. Bash `pipefail` preserves pytest's exit
+status when a command pipes its output through tools such as `tail`.
+
+### Choosing the remote Python and virtual environment
+
+`pytest_remote_python` names the interpreter **on the remote host**. It is not
+the local Python path, and the executor does not copy or create a virtual
+environment. Prefer an absolute path to the Python inside the remote
+environment, for example:
+
+```ini
+pytest_remote_python = /opt/qwen26/.venv/bin/python
+```
+
+That interpreter must already be executable and have pytest plus the project
+dependencies installed. The preflight checks an absolute path with `test -x`;
+if the value has no slash, it checks that the command is on the remote `PATH`.
+
+`pytest_remote_activate` is an optional shell command run before pytest. Use it
+when tests need environment variables or other activation side effects. It is
+not a substitute for selecting the interpreter: the configured
+`pytest_remote_python` is used to run pytest and the remote artifact scripts.
+With an absolute venv interpreter, activation is usually unnecessary unless
+the project needs additional environment setup.
+
+Keep host-specific paths in the local run configuration, not in a portable
+ticket or acceptance command. Do not write a developer's local path such as
+`/home/alice/project/.venv/bin/python` into a ticket and expect the remote host
+to have that path.
+
+### Settings
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `pytest_remote` | `false` | Enables SSH execution for pytest acceptance checks. |
+| `pytest_remote_host` | empty | SSH destination, such as `user@host`. Empty means local execution. |
+| `pytest_remote_tmp` | `/tmp` | Parent directory for unique remote workspaces. It is RAM-backed only if the remote host mounts it that way. |
+| `pytest_remote_max_load_per_cpu` | `0.75` | Maximum accepted remote 1-minute load average divided by logical CPU count. Higher load causes local fallback. |
+| `pytest_remote_python` | `python3` | Remote interpreter path or command name. |
+| `pytest_remote_activate` | empty | Optional shell setup command run before pytest. |
+
+## Execution flow
+
+```text
+pytest acceptance check
+        │
+        ├─ remote disabled / command is not pytest ──→ local execution
+        │
+        └─ remote enabled
+             ├─ SSH preflight: Python available? host load acceptable?
+             │      └─ no ──→ local pytest with a diagnostic
+             ├─ archive the prepared workspace and transfer it over SSH
+             ├─ export remote workspace as PYTHONPATH
+             ├─ run pytest with the configured remote interpreter
+             ├─ read the run-specific result marker
+             │      ├─ marker found ──→ use remote pass/fail result
+             │      └─ absent/timeout ──→ local retry
+             ├─ sync changed files and directory changes back
+             └─ remove the remote workspace and baseline file
+```
+
+The remote workspace is a staged copy of the prepared task workspace (or the
+existing contest worktree). Absolute paths rooted inside that worktree are
+mapped to the remote copy, including paths below the root. Sibling paths that
+only share the same text prefix are left alone.
+
+One deadline is shared across preflight, archive and transfer, remote pytest,
+and artifact synchronization. Remote cleanup has a separate short best-effort
+limit. If the remote attempt uses the deadline, a local fallback may still run
+with the executor's normal local timeout.
+
+## Results and artifacts
+
+The remote shell prints a unique marker after the acceptance command. A valid
+marker means pytest completed: a remote test failure is returned as a failure
+without another local run. If SSH, staging, or the remote process fails before
+a valid marker, the executor cleans up and retries locally. User interruption
+propagates and attempts cleanup rather than starting a local retry.
+
+After a valid remote result, changed and new regular files, deleted files, and
+created or removed directories are synchronized back to the local workspace.
+Python and pytest caches are excluded. The baseline file is stored beside the
+remote workspace, outside the test's working tree. A sync failure adds a
+warning but does not change pytest's result.
+
+## When it helps
+
+Remote execution is useful when tests are large enough that local CPU or memory
+is a bottleneck and a suitably provisioned test host is available. The load
+check avoids sending work to an already busy host, and local fallback keeps
+ordinary SSH or staging problems from blocking the pipeline.
+
+For small, fast test commands, SSH and archive overhead may cost more than the
+remote run saves. Results can also differ if the remote virtual environment,
+system libraries, or environment variables do not match what the project
+expects. Remote pytest is therefore most useful with a stable, pre-provisioned
+host and a deliberately configured interpreter.
+
+## Ticket guidance
+
+Tickets should describe the test command and behavior to verify, not encode a
+machine-specific Python path. If remote execution is required, state that the
+run configuration must set `pytest_remote_python` to the remote environment's
+Python and ensure that environment has the required dependencies. Keep the
+actual host and interpreter path in the local configuration.

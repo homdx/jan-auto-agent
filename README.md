@@ -434,6 +434,9 @@ workspace pytest run is one file, so it runs in one process (`-n 0`,
 `[executor] pytest_serial = true` by default) when the project's own
 `addopts` would otherwise start an xdist pool.
 
+For opt-in SSH execution, remote virtual-environment setup, fallback behavior,
+and artifact synchronization, see [Remote pytest over SSH](docs/REMOTE-PYTEST.md).
+
 A reply that stops mid-JSON was cut by the output budget, not by the
 model: the next attempt of the same task goes out at `max_tokens × 2`, up
 to `[coder] max_tokens_cap` (default 4 × `max_tokens`, so 3000 → 6000 →
