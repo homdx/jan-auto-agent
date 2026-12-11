@@ -53,6 +53,21 @@ pytest_serial      — run a workspace pytest in-process (``-n 0``) instead of
                      0 disables the timeout entirely — the subprocess runs
                      forever if it blocks (e.g. a script that prompts for
                      console input).  Only set to 0 intentionally.
+
+Remote pytest over SSH (326)
+----------------------------
+pytest_remote                  — run pytest acceptance commands on a remote
+                                 SSH host instead of locally (default false).
+pytest_remote_host             — SSH destination accepted by the local
+                                 ``ssh`` client (a config alias or user@host).
+pytest_remote_tmp              — remote staging root (default ``/tmp``).
+pytest_remote_max_load_per_cpu — overload threshold: remote 1-minute load
+                                 average divided by logical CPU count, above
+                                 which pytest runs locally (default 0.75).
+pytest_remote_python           — interpreter for pytest on the remote host
+                                 (default ``python3``).
+pytest_remote_activate         — optional remote shell command run before
+                                 pytest (e.g. ``source …/bin/activate``).
 """
 
 from __future__ import annotations
@@ -75,7 +90,10 @@ from typing import Optional
 
 from tools.agent_trace import tracer
 from tools.process_reap import stop_signals_held
-from tools.auto.utils import is_pytest_command, is_xdist_flag, pytest_piece_spans   # RUN-3
+from tools.auto.utils import (   # RUN-3 / 326 remote pytest
+    PYTEST_TOKENS, _basename, _command_word, is_pytest_command,
+    is_xdist_flag, pytest_argv_start, pytest_piece_spans,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +122,29 @@ _PYTEST_SERIAL_FLAG = "-n 0"
 # Config files pytest reads for addopts, in its precedence order; the first one present wins.
 _PYTEST_CONFIG_FILES = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini",
                         "setup.cfg")
+
+# ── 326: remote pytest over SSH ───────────────────────────────────────────────
+#: The 1-minute load average and logical CPU count the preflight reads on the
+#: remote host: one line with the load average (first field of /proc/loadavg),
+#: one line with the logical CPU count (schedulable threads, hyperthreads included).
+_REMOTE_PREFLIGHT_CMD = "cut -d' ' -f1 /proc/loadavg 2>/dev/null; nproc 2>/dev/null"
+#: A sentinel the remote shell prints after pytest, so a valid completed pytest
+#: result can be told apart from an SSH transport failure (which carries no
+#: sentinel).  The exit code it carries is pytest's own, and it is what the
+#: returned :class:`ExecutionResult` reports — ssh itself exits 0 because the
+#: sentinel echo succeeds even when pytest failed.
+_REMOTE_RC_MARKER = "__JAN_REMOTE_RC__"
+#: Best-effort remote cleanup gets its own small budget (seconds); the
+#: configured timeout applies once to preflight + transfer + test.
+_REMOTE_CLEANUP_TIMEOUT = 30.0
+
+
+class _RemoteInfraError(Exception):
+    """Remote SSH/transfer/launch failed before a valid completed pytest result.
+
+    Raised by the remote staging helpers and mapped to a local fallback run by
+    :meth:`Executor._run_remote_pytest`; never escapes into ``run()``.
+    """
 
 # Directories left out when mirroring base_dir into a task workspace (VCS, the agent's own state, caches).
 _MIRROR_IGNORE = shutil.ignore_patterns(
@@ -238,6 +279,13 @@ class Executor:
         python_bin:     Optional[str] = None,
         max_retained_workspaces: int = 5,
         pytest_serial:  bool = True,
+        # 326: remote pytest over SSH — all optional, disabled by default.
+        pytest_remote:  bool = False,
+        pytest_remote_host: str = "",
+        pytest_remote_tmp: str = "/tmp",
+        pytest_remote_max_load_per_cpu: float = 0.75,
+        pytest_remote_python: str = "python3",
+        pytest_remote_activate: str = "",
     ) -> None:
         self._base_dir      = Path(base_dir).resolve()
         self._workspace_root = (
@@ -249,6 +297,18 @@ class Executor:
         self._python_bin  = python_bin or sys.executable
         self._max_retained_workspaces = max(0, int(max_retained_workspaces))
         self._pytest_serial = bool(pytest_serial)
+        # 326: remote pytest over SSH. A malformed load cap falls back to 0.75
+        # (fail-open: bad config degrades to the default, never raises).
+        self._pytest_remote = bool(pytest_remote)
+        self._pytest_remote_host = (pytest_remote_host or "").strip()
+        self._pytest_remote_tmp = ((pytest_remote_tmp or "").strip() or "/tmp")
+        try:
+            cap = float(pytest_remote_max_load_per_cpu)
+        except (TypeError, ValueError):
+            cap = 0.75
+        self._pytest_remote_max_load_per_cpu = cap if cap > 0 else 0.75
+        self._pytest_remote_python = ((pytest_remote_python or "").strip() or "python3")
+        self._pytest_remote_activate = (pytest_remote_activate or "").strip()
         # The addopts scan is cached per repo, since the regression loop re-runs the executor after each commit (RUN-3).
         self._xdist_pool_requested: Optional[bool] = None
 
@@ -305,6 +365,17 @@ class Executor:
         if _norm == "false":
             logger.info("executor run: task=%s no-op acceptance (%r) → fail", task_id, command)
             return ExecutionResult(exit_code=1, command=command, task_id=task_id)
+
+        # 326: remote pytest over SSH. Only a pytest acceptance command may be
+        # dispatched remotely; classification uses the same is_pytest_command the
+        # serialiser uses, so the two can never disagree. The no-op early returns
+        # above and the run_raw() path keep their existing local behaviour.
+        if self._pytest_remote and is_pytest_command(command):
+            logger.info(
+                "executor run: task=%s remote pytest enabled (%r) → remote dispatch",
+                task_id, _redact_command(command),
+            )
+            return self._run_remote_pytest(command, workspace, task_id)
 
         logger.info(
             "executor run: task=%s cmd=%r cwd=%s",
@@ -940,7 +1011,16 @@ class Executor:
 
     # ── Subprocess execution ──────────────────────────────────────────────────
 
-    def _execute(self, command: str, *, cwd: Path, task_id: str) -> ExecutionResult:
+    def _execute(
+        self,
+        command: str,
+        *,
+        cwd: Path,
+        task_id: str,
+        _argv: Optional[list] = None,
+        _shell: bool = True,
+        _timeout: Optional[float] = None,
+    ) -> ExecutionResult:
         """Run *command* as a shell subprocess and return a structured result.
 
         Parameters
@@ -954,6 +1034,19 @@ class Executor:
             with ``base_dir`` (or an explicit override) and keeps its behaviour.
         task_id:
             Attached to the returned :class:`ExecutionResult`.
+        _argv:
+            326: when given, *command* is the human-readable/redaction string and
+            the child is spawned with this argument vector (``shell=False``).
+            Used for the local SSH-side process of a remote pytest run so the
+            remote command travels as one argument and no local shell re-parses
+            it.  ``None`` keeps the historical shell-string behaviour.
+        _shell:
+            326: whether the child runs through a shell (default ``True``).
+        _timeout:
+            326: override the wall-clock cap for this invocation (seconds);
+            ``None`` uses ``self._timeout_sec``.  The remote pytest flow uses it
+            so the configured timeout applies once across preflight + transfer +
+            test instead of restarting a fresh budget per step.
 
         Returns
         -------
@@ -978,7 +1071,11 @@ class Executor:
             _workspace = None
         env = self._build_env(workspace=_workspace)
         # An explicit timeout check: a zero timeout means an immediate timeout, not "no timeout" (0.0 is falsy).
-        timeout = self._timeout_sec if self._timeout_sec > 0 else None
+        # 326: _timeout overrides the configured cap for the remote flow, so one budget covers the whole operation.
+        if _timeout is not None:
+            timeout = _timeout if _timeout > 0 else None
+        else:
+            timeout = self._timeout_sec if self._timeout_sec > 0 else None
         # The command is redacted only for storing and logging; the real command is what runs (BUGFIX).
         _logged_command = _redact_command(command)
 
@@ -1015,8 +1112,8 @@ class Executor:
             # inside the `try` that takes the group down.
             with stop_signals_held() as held:
                 proc = subprocess.Popen(
-                    command,
-                    shell=True,
+                    command if _shell else _argv,
+                    shell=_shell,
                     cwd=str(cwd),
                     env=env,
                     # REL-1 #2: never the agent's own stdin — the command could read what the user
@@ -1185,12 +1282,358 @@ class Executor:
 
         return env
 
+    # ── 326: remote pytest over SSH ───────────────────────────────────────────
+
+    def _remote_preflight(self, workspace: Path, task_id: str, timeout: float) -> "tuple[float, int] | None":
+        """Read the remote 1-minute load average and logical CPU count.
+
+        Returns ``(loadavg, nproc)`` on a clean read, or ``None`` on an
+        infrastructure failure (SSH unavailable, nonzero exit, unparseable or
+        unusable data) — the caller treats ``None`` exactly like an overloaded
+        host: local fallback with a diagnostic.
+
+        The preflight runs through :meth:`_execute`, so it uses the same bounded
+        capture, process-group cleanup and signal handling as the test process.
+        """
+        host = self._pytest_remote_host
+        if not host:
+            return None
+        cmd = f"ssh -T {shlex.quote(host)} {shlex.quote(_REMOTE_PREFLIGHT_CMD)}"
+        result = self._execute(cmd, cwd=workspace, task_id=task_id, _timeout=timeout)
+        if result.timed_out or result.exit_code != 0:
+            return None
+        lines = [ln.strip() for ln in (result.stdout or "").splitlines() if ln.strip()]
+        if len(lines) < 2:
+            return None
+        try:
+            loadavg = float(lines[0])
+            nproc = int(lines[1])
+        except ValueError:
+            return None
+        if nproc <= 0:
+            return None
+        return (loadavg, nproc)
+
+    def _remote_unique_dir(self, task_id: str) -> str:
+        """A unique per-invocation remote staging directory under the tmp root.
+
+        Task id alone is not a namespace — multiple contest agents run the same
+        ticket concurrently — so a safe run identifier plus a collision-resistant
+        suffix (a random hex run id) keeps every invocation in its own directory.
+        """
+        import uuid as _uuid
+        safe = _safe_dir_name(task_id) or "task"
+        run_id = f"{safe}_{_uuid.uuid4().hex[:16]}"
+        return f"{self._pytest_remote_tmp.rstrip('/')}/{run_id}"
+
+    def _remote_stage(self, workspace: Path, remote_dir: str, task_id: str, timeout: float) -> None:
+        """Archive the prepared workspace and transfer + extract it under *remote_dir*.
+
+        Transfers the workspace *contents*, not the original base directory, so
+        the executor's mirror filtering and the target-file overlay are preserved
+        (the workspace is already the mirror + overlay).  Raises
+        :class:`_RemoteInfraError` on any archive/transfer/extraction failure.
+        """
+        host = self._pytest_remote_host
+        stage_timeout = timeout if (timeout and timeout > 0) else None
+        archive_dir = Path(tempfile.mkdtemp(prefix="jan_remote_"))
+        archive = archive_dir / "workspace.tar.gz"
+        try:
+            try:
+                proc = subprocess.run(
+                    ["tar", "czf", str(archive), "-C", str(workspace), "."],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                    timeout=stage_timeout,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise _RemoteInfraError(f"archive failed: {exc}") from None
+            if proc.returncode != 0:
+                raise _RemoteInfraError(
+                    f"archive failed (rc={proc.returncode}): "
+                    f"{(proc.stderr or proc.stdout).strip()[:500]}"
+                )
+            # ssh reads the archive from its stdin and pipes it into remote tar.
+            remote_cmd = f"mkdir -p {shlex.quote(remote_dir)} && tar xzf - -C {shlex.quote(remote_dir)}"
+            ssh_cmd = f"ssh -T {shlex.quote(host)} {shlex.quote(remote_cmd)} < {shlex.quote(str(archive))}"
+            result = self._execute(ssh_cmd, cwd=workspace, task_id=task_id, _timeout=stage_timeout)
+            if result.timed_out or result.exit_code != 0:
+                raise _RemoteInfraError(
+                    f"transfer/extract failed (rc={result.exit_code}): "
+                    f"{(result.stderr or result.stdout).strip()[:500]}"
+                )
+        finally:
+            shutil.rmtree(archive_dir, ignore_errors=True)
+
+    def _remote_cleanup(self, remote_dir: str, workspace: Path, task_id: str) -> None:
+        """Best-effort removal of the unique remote task directory.
+
+        Called on pass, pytest failure, infrastructure failure, timeout and
+        interruption; a cleanup that cannot reach the host is logged and
+        swallowed — it must never change the run's outcome.
+        """
+        if not remote_dir or not self._pytest_remote_host:
+            return
+        cmd = f"ssh -T {shlex.quote(self._pytest_remote_host)} 'rm -rf {shlex.quote(remote_dir)}'"
+        try:
+            self._execute(cmd, cwd=workspace, task_id=task_id, _timeout=_REMOTE_CLEANUP_TIMEOUT)
+        except BaseException:  # noqa: BLE001 — best effort, never changes the outcome
+            logger.debug("_remote_cleanup: could not remove %s on %s", remote_dir, self._pytest_remote_host)
+
+    def _rewrite_remote_python(self, command: str) -> str:
+        """Rewrite the interpreter token of every pytest invocation to the remote Python.
+
+        Only pytest pieces change (the same ``pytest_piece_spans`` the serialiser
+        uses), and only the interpreter prefix of each pytest segment: bare
+        ``pytest``, ``python -m pytest`` (including a locally rewritten absolute
+        interpreter) and pytest inside compound/piped commands all become
+        ``<pytest_remote_python> -m pytest`` with their arguments intact.  The
+        local ``python_bin`` path never reaches the remote host.  Non-pytest
+        pieces are preserved byte for byte.
+        """
+        if not command or not is_pytest_command(command):
+            return command
+        remote = self._pytest_remote_python
+        spans = pytest_piece_spans(command)
+        if not spans:
+            return command
+        out: list[str] = []
+        pos = 0
+        for lo, hi in spans:
+            out.append(command[pos:lo])
+            out.append(self._rewrite_remote_piece(command[lo:hi], remote))
+            pos = hi
+        out.append(command[pos:])
+        return "".join(out)
+
+    def _rewrite_remote_piece(self, piece: str, remote: str) -> str:
+        """Rewrite the interpreter token of one pytest command piece.
+
+        ``pytest_piece_spans`` cuts a command line at true command separators
+        (``;``, ``|``, newline, non-redirect ``&``), so each piece is a single
+        command with only arguments and redirects — a redirect like ``2>&1``
+        stays attached to its command.  Only the interpreter token is replaced
+        (or ``<remote> -m `` is inserted before a bare ``pytest``); every other
+        byte of the piece, redirects and quoted arguments included, is preserved.
+        Non-pytest pieces are returned unchanged.
+        """
+        stripped = piece.lstrip()
+        lead = piece[:len(piece) - len(stripped)]
+        return lead + self._rewrite_remote_command(stripped, remote)
+
+    def _rewrite_remote_command(self, piece: str, remote: str) -> str:
+        """Rewrite the interpreter token of *piece*, a single command, to *remote*."""
+        try:
+            spans = _word_spans(piece)
+        except ValueError:
+            return piece
+        if not spans:
+            return piece
+        tokens = [tok for tok, _s, _e in spans]
+        # Only a pytest command is rewritten; classification matches the serialiser.
+        if pytest_argv_start(tokens) is None:
+            return piece
+        cmd_idx = _command_word(tokens)
+        if cmd_idx >= len(spans):
+            return piece
+        token, start, end = spans[cmd_idx]
+        base = _basename(token)
+        if base in PYTEST_TOKENS or base in ("pytest.exe", "py.test.exe"):
+            # bare `pytest` — insert `<remote> -m ` before it, keep the args.
+            return f"{piece[:start]}{remote} -m {piece[start:]}"
+        # `<interpreter> [-X dev] -m pytest` — replace the interpreter token only,
+        # so `-m pytest`, interpreter flags and everything after stay byte-identical.
+        return f"{piece[:start]}{remote}{piece[end:]}"
+
+    def _remote_pytest_command(self, remote_dir: str, command: str) -> "tuple[list[str], str]":
+        """The SSH argv (and its human-readable shell string) for a remote pytest run.
+
+        The remote command ``cd``s into the extracted workspace, puts the remote
+        workspace first on ``PYTHONPATH`` (never a local path), optionally runs
+        the activation command, then pytest with the selected remote interpreter.
+        A sentinel is echoed afterwards so a valid completed pytest result can be
+        told apart from a transport failure; pytest's own exit code is carried in
+        the sentinel, not in ssh's (ssh exits 0 because the echo succeeds).
+        """
+        host = self._pytest_remote_host
+        rewritten = self._rewrite_remote_python(command)
+        cd = f"cd {shlex.quote(remote_dir)}"
+        pyenv = f"PYTHONPATH={shlex.quote(remote_dir)}"
+        if self._pytest_remote_activate:
+            body = f"{pyenv} {self._pytest_remote_activate} && {rewritten}"
+        else:
+            body = f"{pyenv} {rewritten}"
+        remote_cmd = f"{cd} && {{ {body}; echo {_REMOTE_RC_MARKER}=$?; }}"
+        return (["ssh", "-T", host, remote_cmd], f"ssh -T {shlex.quote(host)} {shlex.quote(remote_cmd)}")
+
+    def _remote_run_process(self, argv: list, shell_cmd: str, *,
+                            cwd: Path, task_id: str, timeout: "float | None") -> ExecutionResult:
+        """Run the local SSH-side process for the remote pytest.
+
+        Reuses :meth:`_execute` with ``shell=False`` and the given timeout, so
+        the bounded file-based capture, output caps, process-group cleanup,
+        ``_ACTIVE_PROC`` tracking and signal/interrupt handling all apply to the
+        SSH-side process instead of buffering unbounded SSH output or adding a
+        separate signal lifecycle.
+        """
+        return self._execute(shell_cmd, cwd=cwd, task_id=task_id,
+                             _argv=argv, _shell=False, _timeout=timeout)
+
+    @staticmethod
+    def _remote_result_from_output(result: ExecutionResult) -> "tuple[int, bool]":
+        """Return ``(pytest_exit_code, valid)`` parsed from a remote run's output.
+
+        ``valid`` is False when no sentinel is present — the remote pytest did
+        not complete (an SSH reset/disconnect, a transport error before a valid
+        completed result, a timeout kill), so the caller falls back locally.
+        """
+        marker = f"{_REMOTE_RC_MARKER}="
+        text = (result.stdout or "") + "\n" + (result.stderr or "")
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith(marker):
+                code = line[len(marker):].strip()
+                if code.isdigit():
+                    return (int(code), True)
+        return (-1, False)
+
+    @staticmethod
+    def _strip_remote_marker(text: str) -> str:
+        """Remove the remote sentinel line from captured output."""
+        marker = f"{_REMOTE_RC_MARKER}="
+        lines = [
+            ln for ln in (text or "").splitlines()
+            if not ln.strip().startswith(marker)
+        ]
+        return "\n".join(lines)
+
+    def _with_remote_diagnostic(self, result: ExecutionResult, message: str,
+                                remote: "ExecutionResult | None" = None) -> ExecutionResult:
+        """Prepend a prominent remote-failure/fallback diagnostic to *result* output.
+
+        When *remote* is given (a remote attempt that produced output before it
+        failed), its stdout/stderr are retained alongside the local fallback's,
+        so the final output names the remote failure, keeps the remote
+        diagnostic and still reports the local pytest result.
+        """
+        diag = f"[remote pytest] {message}\n"
+        if remote is not None:
+            r_out = (remote.stdout or "").strip()
+            r_err = (remote.stderr or "").strip()
+            if r_out or r_err:
+                diag += "--- remote pytest output ---\n"
+                if r_out:
+                    diag += r_out + "\n"
+                if r_err:
+                    diag += r_err + "\n"
+        result.stdout = diag + result.stdout
+        result.stderr = diag + result.stderr
+        return result
+
+    def _run_remote_pytest(self, command: str, workspace: Path, task_id: str) -> ExecutionResult:
+        """Run *command* (a pytest acceptance command) on the configured SSH host.
+
+        Flow: preflight load check → unique remote dir → archive/transfer/extract
+        → remote pytest → cleanup.  Any infrastructure failure (overloaded host,
+        preflight failure, staging failure, transport error before a valid
+        completed pytest result, remote timeout) falls back to the same pytest
+        command in the already-prepared local workspace, with a diagnostic in the
+        returned output.  A valid completed remote pytest result (even nonzero)
+        is returned as the outcome without a local retry.
+        """
+        host = self._pytest_remote_host
+        if not host:
+            return self._execute(command, cwd=workspace, task_id=task_id)
+
+        # One timeout budget covers the complete remote operation (preflight +
+        # transfer + test); it is not restarted after the transfer.
+        budget = self._timeout_sec if self._timeout_sec > 0 else None
+
+        # 1. Preflight: load-per-CPU ratio decides remote vs local.
+        load = None
+        try:
+            load = self._remote_preflight(workspace, task_id, budget)
+        except BaseException as exc:  # noqa: BLE001 — a preflight that raises is an infra failure
+            logger.warning("_run_remote_pytest: preflight failed: %s", exc)
+            load = None
+        ratio = None
+        if load is not None:
+            loadavg, nproc = load
+            if nproc and loadavg is not None:
+                ratio = loadavg / nproc
+        if load is None:
+            reason = "SSH preflight failed or returned unusable load data"
+        elif ratio is None:
+            reason = "SSH preflight returned unusable load data"
+        elif ratio > self._pytest_remote_max_load_per_cpu:
+            reason = (f"remote host overloaded (load {load[0]:.2f} / {load[1]} CPUs = "
+                      f"{ratio:.2f} > {self._pytest_remote_max_load_per_cpu:.2f})")
+        else:
+            reason = ""
+        if reason:
+            logger.info("_run_remote_pytest: %s — running pytest locally", reason)
+            result = self._execute(command, cwd=workspace, task_id=task_id)
+            return self._with_remote_diagnostic(result, f"{reason}; pytest retried locally")
+
+        # 2. Unique per-invocation remote staging directory.
+        remote_dir = self._remote_unique_dir(task_id)
+
+        # 3. Archive / transfer / extract the prepared workspace.
+        try:
+            self._remote_stage(workspace, remote_dir, task_id, budget)
+        except _RemoteInfraError as exc:
+            logger.warning("_run_remote_pytest: staging failed: %s — running locally", exc)
+            self._remote_cleanup(remote_dir, workspace, task_id)
+            result = self._execute(command, cwd=workspace, task_id=task_id)
+            return self._with_remote_diagnostic(
+                result, f"remote staging failed: {exc}; pytest retried locally")
+
+        # 4. Run pytest on the remote host.
+        argv, shell_cmd = self._remote_pytest_command(remote_dir, command)
+        try:
+            result = self._remote_run_process(argv, shell_cmd, cwd=workspace,
+                                              task_id=task_id, timeout=budget)
+        except KeyboardInterrupt:
+            # A user interruption propagates without starting a local fallback.
+            self._remote_cleanup(remote_dir, workspace, task_id)
+            raise
+        except BaseException:
+            self._remote_cleanup(remote_dir, workspace, task_id)
+            raise
+
+        # 5. Interpret the remote outcome.
+        rc, valid = self._remote_result_from_output(result)
+        if result.timed_out:
+            # A remote infrastructure timeout: no valid completed pytest result.
+            self._remote_cleanup(remote_dir, workspace, task_id)
+            logger.warning("_run_remote_pytest: remote pytest timed out — running locally")
+            local = self._execute(command, cwd=workspace, task_id=task_id)
+            return self._with_remote_diagnostic(
+                local, f"remote pytest timed out after {budget}s; pytest retried locally",
+                remote=result)
+        if not valid:
+            self._remote_cleanup(remote_dir, workspace, task_id)
+            logger.warning("_run_remote_pytest: remote pytest did not complete (rc=%s) — running locally",
+                           result.exit_code)
+            local = self._execute(command, cwd=workspace, task_id=task_id)
+            return self._with_remote_diagnostic(
+                local, f"remote pytest failed before a valid result (rc={result.exit_code}); "
+                       "pytest retried locally", remote=result)
+        # A valid completed pytest result (pass or fail) — cleanup, no local retry.
+        self._remote_cleanup(remote_dir, workspace, task_id)
+        result.exit_code = rc
+        result.timed_out = False
+        result.stdout = self._strip_remote_marker(result.stdout)
+        result.stderr = self._strip_remote_marker(result.stderr)
+        result.traceback = _extract_traceback(result.stderr)
+        result.command = _redact_command(command)
+        logger.info("_run_remote_pytest: remote pytest rc=%s", rc)
+        return result
+
 
 # Helpers
 
 def _safe_dir_name(name: str) -> str:
     """Strip path-traversal characters from *name* before use as a directory component.
-
     Keeps only alphanumeric chars, hyphens, and underscores so a task id
     like ``"../../evil"`` cannot escape the workspace root.
 
@@ -1213,6 +1656,48 @@ def _safe_dir_name(name: str) -> str:
     """
     from tools.auto.utils import safe_filename_component
     return safe_filename_component(name)
+
+
+def _word_spans(text: str) -> list[tuple[str, int, int]]:
+    """``(word, start, end)`` for every shell word of *text* (326).
+
+    Splits on unquoted whitespace, honoring single/double quotes and backslash
+    escapes, and records each word's character span so a caller can splice a
+    replacement back in without re-tokenizing the rest of the command (which
+    would mangle a redirect like ``2>&1``).  Quotes are left in the word text
+    exactly as written, so the span slices reconstruct the original verbatim.
+    Raises ``ValueError`` on unterminated quoting, like ``shlex.split``.
+    """
+    spans: list[tuple[str, int, int]] = []
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        start = i
+        quote = ""
+        while i < n:
+            ch = text[i]
+            if quote:
+                if ch == "\\" and quote == '"':
+                    i += 1
+                elif ch == quote:
+                    quote = ""
+                i += 1
+            elif ch in "'\"":
+                quote = ch
+                i += 1
+            elif ch == "\\":
+                i += 2
+            elif ch.isspace():
+                break
+            else:
+                i += 1
+        if quote:
+            raise ValueError(f"unterminated quote in {text!r}")
+        spans.append((text[start:i], start, i))
+    return spans
 
 
 def _truncate(text: str, max_chars: int) -> str:
@@ -1800,6 +2285,12 @@ def make_executor(
     python_bin:     Optional[str] = None,
     max_retained_workspaces: int = 5,
     pytest_serial:  bool = True,
+    pytest_remote:  bool = False,
+    pytest_remote_host: str = "",
+    pytest_remote_tmp: str = "/tmp",
+    pytest_remote_max_load_per_cpu: float = 0.75,
+    pytest_remote_python: str = "python3",
+    pytest_remote_activate: str = "",
 ) -> Executor:
     """Create and return an :class:`Executor` with the given configuration.
 
@@ -1821,6 +2312,20 @@ def make_executor(
         From ``agents.ini [executor] pytest_serial`` (default ``True``).
         RUN-3: append ``-n 0`` to a workspace pytest run whose project config
         asks for an xdist pool, so one file runs in one process.
+    pytest_remote:
+        326: run pytest acceptance commands on a remote SSH host instead of
+        locally (``agents.ini [executor] pytest_remote``, default ``False``).
+    pytest_remote_host:
+        SSH destination accepted by the local ``ssh`` client.
+    pytest_remote_tmp:
+        Remote staging root (default ``/tmp``).
+    pytest_remote_max_load_per_cpu:
+        Overload threshold: load average / logical CPU count (default ``0.75``).
+    pytest_remote_python:
+        Interpreter used for pytest on the remote host (default ``python3``).
+    pytest_remote_activate:
+        Optional remote shell command (e.g. ``source …/bin/activate``) run
+        before pytest.
     """
     return Executor(
         base_dir       = base_dir,
@@ -1829,4 +2334,10 @@ def make_executor(
         python_bin     = python_bin,
         max_retained_workspaces = max_retained_workspaces,
         pytest_serial  = pytest_serial,
+        pytest_remote  = pytest_remote,
+        pytest_remote_host = pytest_remote_host,
+        pytest_remote_tmp = pytest_remote_tmp,
+        pytest_remote_max_load_per_cpu = pytest_remote_max_load_per_cpu,
+        pytest_remote_python = pytest_remote_python,
+        pytest_remote_activate = pytest_remote_activate,
     )

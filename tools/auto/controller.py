@@ -629,12 +629,26 @@ class AutoController:
         exhaustion_handler = make_exhaustion_handler(self.state)
 
         # AUTO-G5: executor + bug_fix_loop for post-commit regression checks
+        try:
+            pytest_remote_max_load_per_cpu = cfg.getfloat(
+                "executor", "pytest_remote_max_load_per_cpu", fallback=0.75)
+        except ValueError as exc:
+            logger.warning(
+                "config [executor] pytest_remote_max_load_per_cpu invalid (%s) — using 0.75", exc)
+            pytest_remote_max_load_per_cpu = 0.75
         executor = make_executor(
             self.base_dir,
             timeout_sec=self.limits.exec_timeout_sec,
             max_retained_workspaces=self.limits.workspace_retain_count,
             # Reads the same [executor] pytest_serial as the task loop, so there is one setting (RUN-3).
             pytest_serial=safe_getboolean(cfg, "executor", "pytest_serial", fallback=True),
+            # 326: the same remote-pytest settings as the task loop, so regression checks agree.
+            pytest_remote=safe_getboolean(cfg, "executor", "pytest_remote", fallback=False),
+            pytest_remote_host=cfg.get("executor", "pytest_remote_host", fallback=""),
+            pytest_remote_tmp=cfg.get("executor", "pytest_remote_tmp", fallback="/tmp"),
+            pytest_remote_max_load_per_cpu=pytest_remote_max_load_per_cpu,
+            pytest_remote_python=cfg.get("executor", "pytest_remote_python", fallback="python3"),
+            pytest_remote_activate=cfg.get("executor", "pytest_remote_activate", fallback=""),
         )
         bug_fix_loop = make_bug_fix_loop(
             cfg, self.base_dir, self.state,

@@ -39,6 +39,8 @@ agents.ini keys consumed
 [validator_agent] temperature   — validator temperature (default 0.1)
 [validator_agent] max_hints     — max hint items in rejection (default 3)
 [executor] pytest_serial        — run workspace pytest in-process (default true; RUN-3)
+[executor] pytest_remote        — run pytest on a remote SSH host (default false; 326)
+[executor] pytest_remote_host   — SSH destination for remote pytest (326)
 """
 
 from __future__ import annotations
@@ -2759,6 +2761,20 @@ def make_inner_loop(
     # Serial pytest is read with a safe fallback for a missing section, key or bad value (RUN-3).
     pytest_serial = safe_getboolean(config, "executor", "pytest_serial", fallback=True)
 
+    # 326: remote pytest over SSH — read fail-open, a malformed key degrades to the default.
+    pytest_remote = safe_getboolean(config, "executor", "pytest_remote", fallback=False)
+    pytest_remote_host = config.get("executor", "pytest_remote_host", fallback="")
+    pytest_remote_tmp = config.get("executor", "pytest_remote_tmp", fallback="/tmp")
+    try:
+        pytest_remote_max_load_per_cpu = config.getfloat(
+            "executor", "pytest_remote_max_load_per_cpu", fallback=0.75)
+    except ValueError as exc:
+        logger.warning(
+            "config [executor] pytest_remote_max_load_per_cpu invalid (%s) — using 0.75", exc)
+        pytest_remote_max_load_per_cpu = 0.75
+    pytest_remote_python = config.get("executor", "pytest_remote_python", fallback="python3")
+    pytest_remote_activate = config.get("executor", "pytest_remote_activate", fallback="")
+
     # ── Coder ─────────────────────────────────────────────────────────────────
     if coder is None:
         try:
@@ -2776,6 +2792,12 @@ def make_inner_loop(
                 base_dir=base_dir, timeout_sec=exec_timeout,
                 max_retained_workspaces=ws_retain,
                 pytest_serial=pytest_serial,
+                pytest_remote=pytest_remote,
+                pytest_remote_host=pytest_remote_host,
+                pytest_remote_tmp=pytest_remote_tmp,
+                pytest_remote_max_load_per_cpu=pytest_remote_max_load_per_cpu,
+                pytest_remote_python=pytest_remote_python,
+                pytest_remote_activate=pytest_remote_activate,
             )
         except ImportError:
             logger.warning("Executor not found — using _StubExecutor (tests only)")
