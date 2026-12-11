@@ -164,6 +164,35 @@ class TestCacheGate:
 
     # ── the record ────────────────────────────────────────────────────────
 
+    def record_result(self, props: dict, output: str, *, wall_s: float = 0.0) -> bool:
+        """Record a pytest result executed outside the normal Bash tool.
+
+        Contest's optional SSH executor intercepts an approved pytest
+        permission and returns its output as the permission response. Such a
+        run never appears in ``harvest(parts)``, so record it here using the
+        same pending call id, fingerprint and summary parser as normal tool
+        output. A missing/failed summary remains uncached, just like harvest.
+        """
+        try:
+            callid = (props.get("tool") or {}).get("callID")
+            pending = self._pending.pop(callid, None) if callid else None
+            if not pending or callid in self._done:
+                return False
+            self._done.add(callid)
+            runs, fp = pending
+            if len(runs) != 1:
+                return False
+            summary = testcache.summarise(str(output or ""), None)
+            if summary is None:
+                return False
+            self.cache.record(run_key(runs[0]), fp, dataclasses.asdict(summary),
+                              None, max(0.0, float(wall_s)), self.agent)
+            return True
+        except Exception as exc:  # noqa: BLE001 — cache failures never affect a test run
+            _log.warning("test cache remote result record failed: %s: %s",
+                         type(exc).__name__, exc)
+            return False
+
     def harvest(self, parts) -> int:
         """Record the finished single-run pytest calls among *parts*; the count."""
         n = 0

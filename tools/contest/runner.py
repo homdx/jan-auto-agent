@@ -229,6 +229,12 @@ from tools.contest.kilo_client import (
 )
 from tools.contest import testcache as _testcache
 from tools.contest.testcache_glue import TestCacheGate
+from tools.contest.remote_pytest import (
+    RemotePytestSettings,
+    execute_approved_pytest,
+    is_remote_pytest_request,
+    load_remote_pytest_settings,
+)
 from tools.contest.policy import (HARD_DENYLIST, Decision, Policy, PolicyContext,
                                   is_full_suite_command)
 from tools.contest.roster import AgentSpec, ContestConfig
@@ -4084,6 +4090,19 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
         except Exception as exc:  # noqa: BLE001
             _log.warning("%s: test cache unavailable: %s", spec.name, exc)
 
+    # Kilo's bash backend does not use tools.auto.executor. When the operator
+    # opts in via agents.ini, route only approved pytest permissions through
+    # that executor; absent/bad settings retain the existing local Bash flow.
+    try:
+        # Unit/acceptance tests for the contest runner must remain offline even
+        # when the developer's personal agents.ini enables SSH pytest.
+        remote_pytest_settings = (
+            RemotePytestSettings() if os.environ.get("PYTEST_CURRENT_TEST")
+            else load_remote_pytest_settings())
+    except Exception as exc:  # noqa: BLE001 — optional feature fails open
+        remote_pytest_settings = RemotePytestSettings()
+        _log.warning("%s: remote pytest config unavailable: %s", spec.name, exc)
+
     def on_permission(event: dict) -> tuple:
         props = event.get("properties") or {}
         run.permissions["asked"] += 1
@@ -4140,6 +4159,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                   decision.reply, decision.layer, _context_words(fill_now))
         # A pytest root waits for a round suite slot before it is answered; the wait is given back to the turn (KC-58).
         queued = 0.0
+        remote_pytest = (decision.reply == "once" and props.get("permission") == "bash"
+                         and is_remote_pytest_request(props, remote_pytest_settings))
         if decision.reply == "once":
             try:
                 if _suite_slots_armed(config) > 0 and _is_full_suite_ask(props):
@@ -4147,7 +4168,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                     try:
                         queued = float(_SUITE_SLOTS.acquire(
                             spec.name, ws.path, ceiling=_suite_ceiling(config),
-                            stop=lambda: bool(stalled) or bool(escalate[0]) or bool(backend.interrupted())))
+                            stop=lambda: bool(stalled) or bool(escalate[0]) or bool(backend.interrupted()),
+                            scoped=remote_pytest))
                     finally:
                         if paused:
                             resume_time_up()
@@ -4156,6 +4178,48 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                                   spec.name, _age(queued))
             except Exception:  # noqa: BLE001 — the reply is never held by the queue
                 queued = 0.0
+        if remote_pytest:
+            started = time.monotonic()
+            try:
+                outcome = execute_approved_pytest(
+                    props, ws.path, remote_pytest_settings, agent=spec.name)
+                if outcome is not None:
+                    result_output = "\n".join(
+                        part for part in (outcome.result.stdout, outcome.result.stderr) if part)
+                    if test_cache_gate is not None:
+                        test_cache_gate.record_result(
+                            props, result_output, wall_s=time.monotonic() - started)
+                    _log.info("%s: pytest dispatched to %s (%s, exit %s)", spec.name,
+                              "local fallback" if "local fallback" in outcome.message else
+                              f"SSH {remote_pytest_settings.host}",
+                              "passed" if outcome.result.passed else "failed",
+                              outcome.result.exit_code)
+                    # The permission API cannot return a synthetic successful
+                    # Bash tool result. Reject the original Bash invocation
+                    # with the real result in its message, preventing a second
+                    # local execution of the same pytest command.
+                    decision = Decision(reply="reject", layer="remote-pytest",
+                                        reason=outcome.message)
+                    run.permissions["allowed"] = max(0, run.permissions["allowed"] - 1)
+                    run.permissions["rejected"] += 1
+                    policy.record(decision, event, agent_dir / "decisions.jsonl", context=fill_now)
+                    return decision.reply, decision.reason, queued
+            except Exception as exc:  # noqa: BLE001 — never execute a potentially started test twice
+                _log.exception("%s: remote pytest dispatch failed", spec.name)
+                decision = Decision(
+                    reply="reject", layer="remote-pytest",
+                    reason=("Contest runner could not complete its pytest dispatch; the original "
+                            "local Bash command was not run. Retry the pytest command. "
+                            f"Executor error: {type(exc).__name__}: {exc}"))
+                run.permissions["allowed"] = max(0, run.permissions["allowed"] - 1)
+                run.permissions["rejected"] += 1
+                policy.record(decision, event, agent_dir / "decisions.jsonl", context=fill_now)
+                return decision.reply, decision.reason, queued
+            finally:
+                # Remote pytest has no local PID for the slot watcher. Release
+                # the scoped hold only after the remote executor returns.
+                if _is_full_suite_ask(props) and _suite_slots_armed(config) > 0:
+                    _SUITE_SLOTS.release(spec.name)
         # Gate seconds are given back to this turn's deadline, so the agent never pays for the gate's wait (KC-66).
         back = 0.0
         tries = int(getattr(decision, "gate_attempts", 1) or 1)

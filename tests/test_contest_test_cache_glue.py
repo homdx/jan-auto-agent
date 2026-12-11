@@ -39,6 +39,24 @@ def test_a_recorded_run_is_served_to_another_spelling_of_the_same_selection(tmp_
     assert hit.startswith("cached: ") and "7262 passed" in hit and "\n" not in hit
 
 
+def test_executor_result_uses_the_same_pending_cache_entry(tmp_path):
+    wt = _repo(tmp_path / "wt")
+    gate = TestCacheGate(tmp_path / "c.jsonl", agent="a")
+    props = _ask("pytest tests -q", "remote-call")
+    assert gate.ask(props, wt) is None
+    assert gate.record_result(props, "3 passed in 0.20s", wall_s=0.25)
+    assert gate.ask(_ask("python3 -m pytest tests -q", "cached-call"), wt).startswith("cached: ")
+
+
+def test_executor_result_without_a_pytest_summary_is_not_cached(tmp_path):
+    wt = _repo(tmp_path / "wt")
+    gate = TestCacheGate(tmp_path / "c.jsonl", agent="a")
+    props = _ask("pytest tests -q", "remote-call")
+    assert gate.ask(props, wt) is None
+    assert not gate.record_result(props, "SSH failed before pytest started", wall_s=0.1)
+    assert gate.ask(_ask("pytest tests -q", "retry"), wt) is None
+
+
 def test_a_different_selection_is_not_answered_by_a_smoke_result(tmp_path):
     """HARDEN-28 B: a cached green smoke run must not answer a full-suite run."""
     wt = _repo(tmp_path / "wt")

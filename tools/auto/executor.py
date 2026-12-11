@@ -406,6 +406,23 @@ class Executor:
         """
         return self._execute(command, cwd=cwd or self._base_dir, task_id="")
 
+    def run_pytest_in_directory(self, command: str, cwd: str | Path | None = None,
+                                task_id: str = "") -> ExecutionResult:
+        """Run a pytest shell command in an existing worktree.
+
+        Used by contest tool dispatch, where the model's current worktree must
+        be tested as-is instead of copied into an Executor task workspace.
+        Non-pytest commands are deliberately rejected by this entry point;
+        callers keep their existing local shell path for those commands.
+        """
+        if not is_pytest_command(command):
+            raise ValueError("run_pytest_in_directory requires a pytest command")
+        worktree = Path(cwd) if cwd is not None else self._base_dir
+        command = self._serialise_pytest(command)
+        if self._pytest_remote:
+            return self._run_remote_pytest(command, worktree, task_id)
+        return self._execute(command, cwd=worktree, task_id=task_id)
+
     # ── Workspace setup ───────────────────────────────────────────────────────
 
     def _mirror_ignore(self, workspace: Optional[Path] = None):
@@ -1298,7 +1315,13 @@ class Executor:
         host = self._pytest_remote_host
         if not host:
             return None
-        cmd = f"ssh -T {shlex.quote(host)} {shlex.quote(_REMOTE_PREFLIGHT_CMD)}"
+        remote_python = self._pytest_remote_python.strip()
+        if "/" in remote_python:
+            python_check = f"test -x {shlex.quote(remote_python)}"
+        else:
+            python_check = f"command -v {shlex.quote(remote_python)} >/dev/null 2>&1"
+        preflight = f"{python_check} && {_REMOTE_PREFLIGHT_CMD}"
+        cmd = f"ssh -T {shlex.quote(host)} {shlex.quote(preflight)}"
         result = self._execute(cmd, cwd=workspace, task_id=task_id, _timeout=timeout)
         if result.timed_out or result.exit_code != 0:
             return None
@@ -1456,6 +1479,26 @@ class Executor:
         """
         host = self._pytest_remote_host
         rewritten = self._rewrite_remote_python(command)
+        # Contest agents commonly prefix a test command with the local
+        # DWG2LOOK_PYTHON setting. That path is local process configuration;
+        # the remote test must use the separately configured remote Python.
+        # Rewrite the assignment only in pytest command pieces, leaving any
+        # unrelated shell commands byte-for-byte unchanged.
+        assignment = re.compile(
+            r"(?<![A-Za-z0-9_])DWG2LOOK_PYTHON=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"
+        )
+        for start, end in reversed(pytest_piece_spans(rewritten)):
+            piece = rewritten[start:end]
+            spans = _word_spans(piece)
+            if not spans:
+                continue
+            tokens = [token for token, _lo, _hi in spans]
+            command_index = _command_word(tokens)
+            prefix_end = spans[command_index][1] if command_index < len(spans) else len(piece)
+            prefix = piece[:prefix_end]
+            prefix = assignment.sub(
+                "DWG2LOOK_PYTHON=" + shlex.quote(self._pytest_remote_python), prefix)
+            rewritten = rewritten[:start] + prefix + piece[prefix_end:] + rewritten[end:]
         cd = f"cd {shlex.quote(remote_dir)}"
         pyenv = f"PYTHONPATH={shlex.quote(remote_dir)}"
         if self._pytest_remote_activate:
@@ -1588,7 +1631,13 @@ class Executor:
                 result, f"remote staging failed: {exc}; pytest retried locally")
 
         # 4. Run pytest on the remote host.
-        argv, shell_cmd = self._remote_pytest_command(remote_dir, command)
+        # Agents often spell out `cd <local worktree> && ...` in a Bash test
+        # command. The staged remote tree has a unique /tmp path; rewrite only
+        # this exact worktree prefix so the command still runs from the copied
+        # candidate tree instead of a nonexistent local path on the remote.
+        local_worktree = str(Path(workspace).resolve())
+        remote_command = command.replace(local_worktree, remote_dir)
+        argv, shell_cmd = self._remote_pytest_command(remote_dir, remote_command)
         try:
             result = self._remote_run_process(argv, shell_cmd, cwd=workspace,
                                               task_id=task_id, timeout=budget)

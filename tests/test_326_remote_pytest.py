@@ -259,6 +259,18 @@ def test_remote_command_uses_remote_workspace_first_pythonpath(tmp_path):
     assert str(repo.resolve()) not in argv[3]
 
 
+def test_remote_command_replaces_local_dwg2look_python_with_remote_ini_python(tmp_path):
+    repo = _repo(tmp_path)
+    ex = make_executor(repo, pytest_remote=True, pytest_remote_host="hp8.local",
+                       pytest_remote_python="/remote/venv/bin/python")
+    _argv, shell = ex._remote_pytest_command(
+        "/tmp/run_abc",
+        "DWG2LOOK_PYTHON=/local/venv/bin/python python3 -m pytest tests -q")
+    assert "DWG2LOOK_PYTHON=/remote/venv/bin/python" in shell
+    assert "/local/venv/bin/python" not in shell
+    assert "/remote/venv/bin/python -m pytest" in shell
+
+
 def test_remote_preserves_serial_flag_and_args(tmp_path):
     repo = _repo(tmp_path)
     ex = make_executor(repo, pytest_remote=True, pytest_remote_host="ssh@hp",
@@ -448,6 +460,34 @@ def test_remote_preflight_parses_load_and_nproc(tmp_path, monkeypatch):
     monkeypatch.setattr(ex, "_execute",
                         lambda cmd, **kw: ExecutionResult(exit_code=0, stdout="0.50\n8\n"))
     assert ex._remote_preflight(tmp_path, "T1", 5) == (0.50, 8)
+
+
+def test_remote_preflight_checks_configured_python_before_accepting_host(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="hp8.local",
+                       pytest_remote_python="/remote/venv/bin/python")
+    commands = []
+
+    def execute(command, **kwargs):
+        commands.append(command)
+        if len(commands) == 1:
+            return ExecutionResult(exit_code=1, stderr="test: not found")
+        return ExecutionResult(exit_code=0, stdout="0.50\n8\n")
+
+    monkeypatch.setattr(ex, "_execute", execute)
+    assert ex._remote_preflight(tmp_path, "T1", 5) is None
+    assert "test -x /remote/venv/bin/python" in commands[0]
+    assert ex._remote_preflight(tmp_path, "T1", 5) == (0.50, 8)
+
+
+def test_remote_preflight_resolves_a_bare_configured_python(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="hp8.local",
+                       pytest_remote_python="python3")
+    commands = []
+    monkeypatch.setattr(ex, "_execute", lambda command, **kwargs:
+                        commands.append(command) or ExecutionResult(exit_code=0,
+                                                                     stdout="0.50\n8\n"))
+    assert ex._remote_preflight(tmp_path, "T1", 5) == (0.50, 8)
+    assert "command -v python3" in commands[0]
 
 
 def test_remote_preflight_nonzero_or_garbage_returns_none(tmp_path, monkeypatch):

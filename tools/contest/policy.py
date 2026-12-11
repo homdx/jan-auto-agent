@@ -158,9 +158,11 @@ def gate_time_back_sec(tries) -> float:
 
 #: The only two replies a Decision may carry; __post_init__ enforces it at run time too.
 REPLIES: tuple[str, ...] = ("once", "reject")
-#: Layers a decision can come from; context and test-cache refusals are the runner's, not the policy's (KC-69, 212).
+#: Layers a decision can come from; context, test-cache and remote-pytest
+#: responses are produced by the runner, not the policy.
 LAYERS: tuple[str, ...] = (
     "mechanical", "gate", "gate-failed", "budget", "context", "test-cache",
+    "remote-pytest",
 )
 
 #: A reason goes to the agent and to decisions.jsonl, so it is kept to one line.
