@@ -1748,9 +1748,10 @@ class Executor:
         the activation command, then pytest with the selected remote interpreter.
         A sentinel is echoed afterwards so a valid completed pytest result can be
         told apart from a transport failure. Run the test script under Bash
-        ``pipefail`` so ``pytest | tail`` carries pytest's failure in the
-        sentinel, not tail's success. The result is carried in the sentinel,
-        not ssh's (ssh exits 0 because the echo succeeds).
+        ``pipefail`` so ``pytest | tail`` carries pytest's failure, and use an
+        ERR trap to retain that failure if later cleanup commands succeed. The
+        result is carried in the sentinel, not ssh's (ssh exits 0 because the
+        echo succeeds).
         """
         host = self._pytest_remote_host
         rewritten = self._rewrite_remote_python(command)
@@ -1772,7 +1773,24 @@ class Executor:
             f"{shlex.quote(_REMOTE_ARTIFACT_BASELINE_SCRIPT)} "
             f"{shlex.quote(baseline_path)}"
         )
-        run_script = f"{body}; echo {marker}=$?"
+        # Commands often append cleanup after pytest (for example ``; git
+        # stash pop``). ``$?`` at the end would then report cleanup's status,
+        # hiding a failed test. Remember the first failing command while still
+        # allowing the rest of the script to run.
+        status_var = "__jan_remote_first_failure_rc"
+        last_status_var = "__jan_remote_last_status"
+        trap = (
+            f"trap '__jan_remote_err_rc=$?; "
+            f"if [ \"${status_var}\" -eq 0 ]; "
+            f"then {status_var}=$__jan_remote_err_rc; fi' ERR"
+        )
+        run_script = (
+            f"{status_var}=0; set -E; {trap}; {body}; "
+            f"{last_status_var}=$?; "
+            f"if [ \"${status_var}\" -eq 0 ]; "
+            f"then {status_var}=${last_status_var}; fi; "
+            f"trap - ERR; echo {marker}=${status_var}"
+        )
         remote_cmd = (f"{cd} && {baseline} && "
                       f"bash -o pipefail -c {shlex.quote(run_script)}")
         return (["ssh", "-T", host, remote_cmd], f"ssh -T {shlex.quote(host)} {shlex.quote(remote_cmd)}")

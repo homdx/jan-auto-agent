@@ -300,7 +300,7 @@ def test_remote_command_embeds_the_expected_per_run_marker(tmp_path):
     ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp")
     marker = f"{_REMOTE_RC_MARKER}_unique_nonce"
     argv, _shell = ex._remote_pytest_command("/tmp/run_abc", "pytest tests", marker)
-    assert f"echo {marker}=$?" in argv[3]
+    assert f"echo {marker}=$__jan_remote_first_failure_rc" in argv[3]
 
 
 @pytest.mark.parametrize(("test_file", "expected_rc"), [("test_ok.py", 0), ("test_fail.py", 1)])
@@ -331,6 +331,40 @@ def test_remote_pipeline_preserves_pytest_exit_code(tmp_path, test_file, expecte
     assert completed.returncode == 0, completed.stderr
     assert valid
     assert pytest_rc == expected_rc, completed.stdout
+
+
+def test_remote_pipeline_failure_survives_successful_cleanup_command(tmp_path):
+    import shlex
+    import subprocess
+    import tools.auto.executor as executor_module
+
+    repo = tmp_path / "remote-cleanup"
+    repo.mkdir()
+    repo = _repo(repo)
+    ex = make_executor(repo, pytest_remote=True, pytest_remote_host="ssh@hp",
+                       pytest_remote_python=sys.executable)
+    marker = f"{_REMOTE_RC_MARKER}_cleanup_failure"
+    cleanup_marker = tmp_path / "cleanup-ran"
+    command = (
+        f"{sys.executable} -m pytest tests/test_fail.py -q -o addopts= "
+        f"2>&1 | tail -5; touch {shlex.quote(str(cleanup_marker))}"
+    )
+    argv, _shell = ex._remote_pytest_command(str(repo), command, marker)
+
+    # A cleanup command after pytest must still run, but it must not replace
+    # pytest's failing status in the remote result marker.
+    completed = subprocess.run(["bash", "-c", argv[3]], capture_output=True, text=True)
+    baseline = Path(f"{repo}{executor_module._REMOTE_ARTIFACT_BASELINE}")
+    baseline.unlink(missing_ok=True)
+
+    result = ExecutionResult(stdout=completed.stdout, stderr=completed.stderr,
+                             exit_code=completed.returncode)
+    result._remote_marker = marker
+    pytest_rc, valid = Executor._remote_result_from_output(result)
+    assert completed.returncode == 0, completed.stderr
+    assert cleanup_marker.exists()
+    assert valid
+    assert pytest_rc == 1, completed.stdout
 
 
 def test_remote_capture_keeps_a_trailing_sentinel_after_noisy_output():
