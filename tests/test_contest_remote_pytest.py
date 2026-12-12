@@ -1,5 +1,7 @@
 """Contest dispatch for optional remote pytest; all execution is mocked/offline."""
 
+import sys
+
 from tools.auto.executor import ExecutionResult
 from tools.contest.remote_pytest import (
     RemotePytestSettings,
@@ -145,6 +147,40 @@ def test_remote_executor_local_fallback_is_reported_as_fallback(tmp_path):
         RemotePytestSettings(enabled=True, host="hp8.local"), executor_factory=FakeExecutor)
     assert outcome is not None and outcome.result.passed
     assert "local fallback" in outcome.message
+
+
+def test_harvest_pytest_runs_through_remote_executor_and_keeps_budget(tmp_path):
+    import shlex
+    import subprocess
+
+    from tools.contest.remote_pytest import execute_harvest_pytest
+
+    seen = {}
+
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            seen["kwargs"] = kwargs
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            seen["run"] = (command, cwd, task_id)
+            return ExecutionResult(exit_code=0, stdout="12 passed", command=command)
+
+    settings = RemotePytestSettings(enabled=True, host="hp8.local",
+                                    remote_python="/venv/bin/python")
+    result = execute_harvest_pytest(
+        tmp_path, "tests", "-v", "--durations=10", budget=77.5,
+        settings=settings, agent="sensenova-var2", executor_factory=FakeExecutor,
+    )
+
+    expected = [sys.executable, "-m", "pytest", "tests", "-v", "--durations=10"]
+    assert isinstance(result, subprocess.CompletedProcess)
+    assert result.returncode == 0 and result.stdout == "12 passed"
+    assert shlex.split(seen["run"][0]) == expected
+    assert seen["run"][1:] == (tmp_path, "sensenova-var2-harvest")
+    assert seen["kwargs"]["pytest_remote"] is True
+    assert seen["kwargs"]["pytest_remote_host"] == "hp8.local"
+    assert seen["kwargs"]["timeout_sec"] == 77.5
+    assert seen["kwargs"]["pytest_serial"] is False
 
 
 def test_non_pytest_command_never_constructs_executor(tmp_path):

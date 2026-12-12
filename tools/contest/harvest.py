@@ -269,7 +269,8 @@ def _status_lines(ws: Workspace) -> list[str]:
     return lines
 
 
-def _commit_worktree(ws: Workspace, commit: str) -> tuple[str | None, str | None, str]:
+def _commit_worktree(ws: Workspace, commit: str, *, standalone: bool = False
+                     ) -> tuple[str | None, str | None, str]:
     """A throwaway detached worktree checked out at *commit*, for the roots.
 
     Returns `(target, parent, error)`: *target* is where the roots run and
@@ -279,11 +280,11 @@ def _commit_worktree(ws: Workspace, commit: str) -> tuple[str | None, str | None
     lacks is exactly what this harvest must not score, and a silent fallback
     would score it the moment git stumbles.
 
-    `git worktree add --detach` checks out exactly what git has at *commit*: a
-    committed relative symlink resolves inside the new worktree, and anything
-    the tree holds that is not committed is simply not there. Nothing here
-    knows this repo's layout — no tier name, no test root — because the
-    checkout is git's own and the roots are the caller's to name.
+    Normally `git worktree add --detach` checks out exactly what git has at
+    *commit*. For remote harvest, ``standalone=True`` makes a local clone at
+    that commit instead: a worktree's `.git` file points into the local
+    repository and would be invalid after the checkout is staged over SSH.
+    Both paths contain only committed files and leave the agent tree alone.
     """
     try:
         parent = tempfile.mkdtemp(prefix="kc60-commit-")
@@ -292,19 +293,26 @@ def _commit_worktree(ws: Workspace, commit: str) -> tuple[str | None, str | None
     target = os.path.join(parent, "commit")
     try:
         # 333-F1: bounded — a timeout is read like any other git failure below (no checkout, no roots).
-        r = run_git(["git", "worktree", "add", "-q", "--detach", target, commit],
-                    cwd=str(ws.path), timeout=GIT_TIMEOUT_S)
+        if standalone:
+            r = run_git(["git", "clone", "--local", "--no-checkout", "-q",
+                         str(ws.path), target], cwd=str(ws.path), timeout=GIT_TIMEOUT_S)
+            if r.returncode == 0:
+                r = run_git(["git", "checkout", "--detach", "-q", commit],
+                            cwd=target, timeout=GIT_TIMEOUT_S)
+        else:
+            r = run_git(["git", "worktree", "add", "-q", "--detach", target, commit],
+                        cwd=str(ws.path), timeout=GIT_TIMEOUT_S)
         error = "" if r.returncode == 0 and os.path.isdir(target) else (
             (r.stderr or r.stdout or "").strip() or f"exit {r.returncode}")
     except (OSError, subprocess.TimeoutExpired) as exc:
         error = str(exc)
     if error:
-        _drop_worktree(ws, parent)
+        _drop_worktree(ws, parent, standalone=standalone)
         return None, None, error
     return target, parent, ""
 
 
-def _drop_worktree(ws: Workspace, parent: str | None) -> None:
+def _drop_worktree(ws: Workspace, parent: str | None, *, standalone: bool = False) -> None:
     """Remove the throwaway checkout, on the success path and on an exception.
 
     `git worktree remove --force` unregisters it (the roots may have left a
@@ -315,6 +323,9 @@ def _drop_worktree(ws: Workspace, parent: str | None) -> None:
     touches *ws.path* — only the copy is dropped.
     """
     if parent is None:
+        return
+    if standalone:
+        shutil.rmtree(parent, ignore_errors=True)
         return
     removed = False
     try:
@@ -440,7 +451,7 @@ def _uncommitted_reason(lines: list[str]) -> Reason:
 
 def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
             budget_sec: float = 0.0, waited: float = 0.0, ahead: int = 0,
-            test_lock=None) -> Harvest:
+            test_lock=None, pytest_runner=None) -> Harvest:
     """Score one worktree against its ticket and return the verdict.
 
     *ws* is the agent's checkout (`tools/contest/workspace.py`), *ticket_path*
@@ -601,7 +612,9 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
             outside = _status_lines(ws)
             if "commits" in facts:
                 # No resolvable claim means HEAD is scored, with the blocking reason already listed.
-                target, parent, error = _commit_worktree(ws, resolved or "HEAD")
+                standalone = pytest_runner is not None
+                target, parent, error = _commit_worktree(
+                    ws, resolved or "HEAD", standalone=standalone)
             else:
                 target, parent, error = (None, None,
                                          f"{ws.path} is not a git worktree")
@@ -616,10 +629,12 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
             else:
                 try:
                     with (test_lock or contextlib.nullcontext()):
-                        summary, tail = run_tests_detail(
-                            target, budget_sec=budget)
+                        test_kwargs = {"budget_sec": budget}
+                        if pytest_runner is not None:
+                            test_kwargs["pytest_runner"] = pytest_runner
+                        summary, tail = run_tests_detail(target, **test_kwargs)
                 finally:
-                    _drop_worktree(ws, parent)
+                    _drop_worktree(ws, parent, standalone=standalone)
                 facts["tests_run"] = summary
                 if "budget✗" in summary:
                     reasons.append(_tests_slow_reason(budget, tail))

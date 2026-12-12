@@ -444,6 +444,42 @@ def test_run_tests_summary_and_tail_agree(round_, tmp_path):
     assert tail and any("boom-marker-42" in line for line in tail)
 
 
+def test_run_tests_detail_uses_the_injected_remote_runner(round_, tmp_path, monkeypatch):
+    repo, base, ticket = round_
+    wt = _worktree(repo, base, tmp_path)
+    _accepting(wt)
+    monkeypatch.setattr(gates_mod, "TEST_ROOTS", ["tests"])
+    calls = []
+
+    def remote_runner(cwd, *args, budget=0.0):
+        calls.append((cwd, args, budget))
+        return subprocess.CompletedProcess(args, 0, "1 passed in 0.1s\n", "")
+
+    summary, tail = run_tests_detail(str(wt.path), budget_sec=25.0,
+                                     pytest_runner=remote_runner)
+
+    assert summary == "tests:PASS" and tail == []
+    assert len(calls) == 1
+    assert calls[0][:2] == (str(wt.path), ("tests", "-v", "--durations=10"))
+    assert 0 < calls[0][2] <= 25.0
+
+
+def test_remote_harvest_checkout_has_standalone_git_metadata(round_, tmp_path):
+    """An SSH staged harvest checkout must not carry a local-only .git pointer."""
+    repo, base, ticket = round_
+    wt = _worktree(repo, base, tmp_path)
+    commit = _accepting(wt)
+
+    target, parent, error = harvest_mod._commit_worktree(wt, commit, standalone=True)
+
+    assert not error
+    assert target is not None and parent is not None
+    assert (Path(target) / ".git").is_dir()
+    assert _git(Path(target), "rev-parse", "HEAD") == commit
+    harvest_mod._drop_worktree(wt, parent, standalone=True)
+    assert not Path(parent).exists()
+
+
 def test_run_tests_counts_failures_when_the_ini_silences_the_stats_line(round_, tmp_path):
     """KC-26: `-qq` prints no `N failed in Xs` line; the count comes from the
     short summary instead of collapsing to `0✗`, and the tail names its root."""

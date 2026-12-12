@@ -409,7 +409,7 @@ def _budget_tail(header: str, r: subprocess.CompletedProcess) -> list[str]:
     return section
 
 
-def run_tests_detail(cwd, budget_sec: float = 0.0) -> tuple[str, list[str]]:
+def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None) -> tuple[str, list[str]]:
     """Same four roots as `run_tests`, plus the tail of the failing output.
 
     Returns `(summary, tail_lines)`. The summary is one token per root:
@@ -458,7 +458,8 @@ def run_tests_detail(cwd, budget_sec: float = 0.0) -> tuple[str, list[str]]:
                 continue
         else:
             remaining = 0.0
-        r = _pytest(cwd, d, *durations, budget=remaining)
+        runner = pytest_runner or _pytest
+        r = runner(cwd, d, *durations, budget=remaining)
         if r.returncode == 0:
             out.append(f"{d}:PASS")
             continue
@@ -477,7 +478,7 @@ def run_tests_detail(cwd, budget_sec: float = 0.0) -> tuple[str, list[str]]:
                 out.append(f"{d}:budget✗")
                 tail.append(f"--- {d}: harvest budget exhausted before the flake rerun")
                 continue
-            rerun = _pytest(cwd, *ids, *serial, *durations, budget=left)
+            rerun = runner(cwd, *ids, *serial, *durations, budget=left)
             if rerun.returncode == 124:
                 out.append(f"{d}:budget✗")
                 tail.extend(_budget_tail(

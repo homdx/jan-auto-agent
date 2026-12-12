@@ -1,15 +1,18 @@
 """Contest integration for the optional remote pytest executor.
 
 The regular contest bash tool is backed by Kilo and runs shell commands
-outside :mod:`tools.auto.executor`. This module bridges only approved pytest
-permission requests to that executor. Everything else keeps the existing
-local bash path; the remote executor itself falls back locally on SSH/load/
-staging failures.
+outside :mod:`tools.auto.executor`. This module bridges approved pytest
+permission requests and the contest judge's final harvest roots to that
+executor. Everything else keeps the existing local bash path; the remote
+executor itself falls back locally on SSH/load/staging failures.
 """
 
 from __future__ import annotations
 
 import configparser
+import logging
+import shlex
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +20,8 @@ from typing import Callable
 
 from tools.auto.executor import ExecutionResult, make_executor
 from tools.auto.utils import is_pytest_command
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -148,3 +153,45 @@ def execute_approved_pytest(
     if detail:
         message += "\n\n" + detail
     return RemotePytestOutcome(command=command, result=result, message=message)
+
+
+def execute_harvest_pytest(
+    cwd: str | Path,
+    *args: str,
+    budget: float = 0.0,
+    settings: RemotePytestSettings,
+    agent: str = "contest",
+    executor_factory: Callable | None = None,
+) -> subprocess.CompletedProcess:
+    """Run one judge-owned pytest root through the configured remote executor.
+
+    Harvest roots are not Kilo tool permissions, so they need this explicit
+    bridge. ``budget`` is the remaining harvest budget for this root; zero
+    preserves the harvest's unbounded behavior. Executor infrastructure
+    failures still use its normal local fallback.
+    """
+    argv = [sys.executable, "-m", "pytest", *args]
+    command = shlex.join(argv)
+    factory = executor_factory or make_executor
+    worktree = Path(cwd)
+    executor = factory(
+        base_dir=worktree,
+        timeout_sec=max(0.0, float(budget)),
+        python_bin=sys.executable,
+        # The harvest already owns suite concurrency and keeps its historical
+        # pytest config/xdist behavior; don't silently append -n 0 here.
+        pytest_serial=False,
+        pytest_remote=True,
+        pytest_remote_host=settings.host,
+        pytest_remote_tmp=settings.remote_tmp,
+        pytest_remote_max_load_per_cpu=settings.max_load_per_cpu,
+        pytest_remote_python=settings.remote_python,
+        pytest_remote_activate=settings.remote_activate,
+    )
+    result = executor.run_pytest_in_directory(command, cwd=worktree,
+                                              task_id=f"{agent}-harvest")
+    output = "\n".join(part for part in (result.stdout, result.stderr) if part).casefold()
+    location = "local fallback" if "pytest retried locally" in output else f"SSH {settings.host}"
+    returncode = 124 if result.timed_out and budget > 0 else result.exit_code
+    _log.info("%s: harvest pytest dispatched to %s (exit %s)", agent, location, returncode)
+    return subprocess.CompletedProcess(argv, returncode, result.stdout, result.stderr)

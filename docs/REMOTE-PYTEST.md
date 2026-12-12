@@ -8,9 +8,10 @@ returns a valid test result.
 
 The implementation is in [`tools/auto/executor.py`](../tools/auto/executor.py).
 The auto pipeline passes settings from the selected agent configuration.
-Contest checks can use the same executor through
-[`tools/contest/remote_pytest.py`](../tools/contest/remote_pytest.py), with the
-default settings read from this repository's `agents.ini`.
+The contest uses the same executor for approved agent pytest commands and for
+the judge's final harvest roots through
+[`tools/contest/remote_pytest.py`](../tools/contest/remote_pytest.py). The
+contest reads the default settings from this repository's `agents.ini`.
 
 ## Configuration
 
@@ -67,7 +68,7 @@ to have that path.
 
 | Setting | Default | Purpose |
 |---|---:|---|
-| `pytest_remote` | `false` | Enables SSH execution for pytest acceptance checks. |
+| `pytest_remote` | `false` | Enables SSH execution for agent acceptance checks and contest harvest roots. |
 | `pytest_remote_host` | empty | SSH destination, such as `user@host`. Empty means local execution. |
 | `pytest_remote_tmp` | `/tmp` | Parent directory for unique remote workspaces. It is RAM-backed only if the remote host mounts it that way. |
 | `pytest_remote_max_load_per_cpu` | `0.75` | Maximum accepted remote 1-minute load average divided by logical CPU count. Higher load causes local fallback. |
@@ -77,7 +78,7 @@ to have that path.
 ## Execution flow
 
 ```text
-pytest acceptance check
+agent pytest permission or contest harvest root
         │
         ├─ remote disabled / command is not pytest ──→ local execution
         │
@@ -93,6 +94,19 @@ pytest acceptance check
              ├─ sync changed files and directory changes back
              └─ remove the remote workspace and baseline file
 ```
+
+When a contest round ends an agent turn, the final harvest runs its configured
+pytest roots through this same path when remote mode is enabled. Each root is
+still evaluated separately by the judge, against a detached checkout of the
+claimed commit. That checkout is staged as a standalone Git clone so Git-based
+tests work on the remote host. The harvest's shared budget covers the roots;
+the normal remote load/connection checks still send a root to local execution
+when SSH is unavailable or the host is overloaded. The remote harvest command
+does not infer `pytest-timeout` availability from the local Python; the harvest
+budget remains its timeout guard on hp8.
+
+The operator-run `scripts/judge_epic_round.py --cross` phase is separate and
+continues to run locally; remote pytest does not intercept that script.
 
 The remote workspace is a staged copy of the prepared task workspace (or the
 existing contest worktree). Absolute paths rooted inside that worktree are

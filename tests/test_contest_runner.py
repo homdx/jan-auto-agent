@@ -2046,6 +2046,42 @@ def test_a_missing_lock_is_no_queue_to_stand_in(tmp_path, monkeypatch):
     assert got == {"run_tests": True, "budget": 0.0, "waited": 0.0, "ahead": 0}
 
 
+def test_harvest_passes_remote_pytest_runner_to_the_judge(tmp_path, monkeypatch):
+    """The final judge roots must use the configured SSH executor too."""
+    import subprocess
+
+    import tools.contest.harvest as harvest_module
+    import tools.contest.remote_pytest as remote_module
+    import tools.contest.runner as runner_mod
+
+    sb = Sandbox(tmp_path, ["agent-a"])
+    settings = remote_module.RemotePytestSettings(enabled=True, host="hp8.local")
+    routed = []
+
+    def fake_execute(cwd, *args, budget, settings, agent):
+        routed.append((cwd, args, budget, settings.host, agent))
+        return subprocess.CompletedProcess(args, 0, "1 passed", "")
+
+    def fake_harvest(ws, ticket_path, **kwargs):
+        assert kwargs["run_tests"] is True
+        pytest_runner = kwargs["pytest_runner"]
+        result = pytest_runner("/tmp/commit-worktree", "tests", "-v", budget=45.0)
+        assert result.returncode == 0
+        return harvest_module.Harvest(verdict="READY", reasons=(), commit="abc", facts={},
+                                      elapsed=0.1)
+
+    monkeypatch.setattr(runner_mod, "execute_harvest_pytest", fake_execute)
+    monkeypatch.setattr(runner_mod, "harvest", fake_harvest)
+    verdict = runner_mod._harvest(
+        sb.ws("agent-a"), sb.ticket_path, True, None,
+        remote_pytest_settings=settings,
+    )
+
+    assert verdict.verdict == "READY"
+    assert routed == [("/tmp/commit-worktree", ("tests", "-v"), 45.0,
+                       "hp8.local", "agent-a")]
+
+
 def test_the_budget_comes_from_the_config_and_gives_up():
     """`_budget_left` reads `harvest_budget_sec`, defaults to 900, and gives up
     to no budget on a missing, negative or malformed value rather than raising

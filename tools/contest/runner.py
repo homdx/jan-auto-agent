@@ -232,6 +232,7 @@ from tools.contest.testcache_glue import TestCacheGate
 from tools.contest.remote_pytest import (
     RemotePytestSettings,
     execute_approved_pytest,
+    execute_harvest_pytest,
     is_remote_pytest_request,
     load_remote_pytest_settings,
 )
@@ -1473,7 +1474,7 @@ class _RootsHold:
         return False
 
 
-def _harvest(ws, ticket_path, run_tests, config=None):
+def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=None):
     """`harvest` for one worktree, with the pytest roots serialized round-wide.
 
     KC-57: `config.harvest_budget_sec` bounds the roots' wall time, and the lock
@@ -1495,8 +1496,27 @@ def _harvest(ws, ticket_path, run_tests, config=None):
     budget = _budget_left(config)
     if not run_tests:
         return harvest(ws, ticket_path, budget_sec=budget)
+    if remote_pytest_settings is None:
+        try:
+            remote_pytest_settings = (
+                RemotePytestSettings() if os.environ.get("PYTEST_CURRENT_TEST")
+                else load_remote_pytest_settings())
+        except Exception as exc:  # noqa: BLE001 — optional remote path fails open
+            remote_pytest_settings = RemotePytestSettings()
+            _log.warning("%s: remote pytest config unavailable for harvest: %s",
+                         getattr(ws, "agent", "contest"), _brief(str(exc)))
+    pytest_runner = None
+    if remote_pytest_settings.enabled:
+        def pytest_runner(cwd, *args, budget=0.0):
+            return execute_harvest_pytest(
+                cwd, *args, budget=budget, settings=remote_pytest_settings,
+                agent=getattr(ws, "agent", "contest"),
+            )
     hold = _RootsHold(getattr(ws, "agent", ""), ws.path, budget, _suite_slots_armed(config))
-    h = harvest(ws, ticket_path, run_tests=True, budget_sec=budget, test_lock=hold)
+    harvest_kwargs = dict(run_tests=True, budget_sec=budget, test_lock=hold)
+    if pytest_runner is not None:
+        harvest_kwargs["pytest_runner"] = pytest_runner
+    h = harvest(ws, ticket_path, **harvest_kwargs)
     return replace(h, waited=hold.waited, ahead=hold.ahead)
 
 
@@ -5784,7 +5804,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                     if above:
                         # Stray processes are reaped before the harvest reads the tree (KC-48).
                         _record_reaped(run, spec.name, ws.path)
-                        verdict = _harvest(ws, ticket_path, run_tests, config)
+                        verdict = _harvest(ws, ticket_path, run_tests, config,
+                                           remote_pytest_settings=remote_pytest_settings)
                         turn["harvest"] = {
                             "verdict": verdict.verdict,
                             "reasons": [r.code for r in verdict.reasons],
@@ -5823,7 +5844,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
             # The harvest is the judge's time, so the hard limit is paused for it (round 83, KC-58).
             paused = pause_time_up()
             try:
-                verdict = _harvest(ws, ticket_path, run_tests, config)
+                verdict = _harvest(ws, ticket_path, run_tests, config,
+                                   remote_pytest_settings=remote_pytest_settings)
             finally:
                 if paused:
                     resume_time_up()
