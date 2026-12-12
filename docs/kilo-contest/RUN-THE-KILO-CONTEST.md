@@ -55,6 +55,10 @@ This page covers stage R (`scripts/contest_reset.sh`), the RUN stage, reading
 the gate's `decisions.jsonl`, the hand-over to the epic runbook's stages 3–5,
 and the first round on record.
 
+For live troubleshooting—checking `state.json`, locating Kilo and per-agent
+logs, and tracing remote pytest fallback reasons—see
+[`READING-ROUND-LOGS.md`](READING-ROUND-LOGS.md).
+
 **Pull requests** state the ticket, the behavior before and after, the exact
 test command run, and link the relevant `epic-tasks/*.md` entry. Include logs
 or screenshots for run-output changes. Keep one concern per commit outside a
