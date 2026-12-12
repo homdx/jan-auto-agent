@@ -294,7 +294,12 @@ def _commit_worktree(ws: Workspace, commit: str, *, standalone: bool = False
     try:
         # 333-F1: bounded — a timeout is read like any other git failure below (no checkout, no roots).
         if standalone:
-            r = run_git(["git", "clone", "--local", "--no-checkout", "-q",
+            # The source object store can live on a different filesystem from
+            # the temporary checkout (for example, /home versus /tmp). Git's
+            # local-clone optimization hardlinks objects and fails with
+            # EXDEV there; standalone harvests must copy objects instead.
+            r = run_git(["git", "clone", "--local", "--no-hardlinks",
+                         "--no-checkout", "-q",
                          str(ws.path), target], cwd=str(ws.path), timeout=GIT_TIMEOUT_S)
             if r.returncode == 0:
                 r = run_git(["git", "checkout", "--detach", "-q", commit],

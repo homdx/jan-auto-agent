@@ -464,11 +464,19 @@ def test_run_tests_detail_uses_the_injected_remote_runner(round_, tmp_path, monk
     assert 0 < calls[0][2] <= 25.0
 
 
-def test_remote_harvest_checkout_has_standalone_git_metadata(round_, tmp_path):
+def test_remote_harvest_checkout_has_standalone_git_metadata(round_, tmp_path, monkeypatch):
     """An SSH staged harvest checkout must not carry a local-only .git pointer."""
     repo, base, ticket = round_
     wt = _worktree(repo, base, tmp_path)
     commit = _accepting(wt)
+    calls = []
+    real_run_git = harvest_mod.run_git
+
+    def record_git_command(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        return real_run_git(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(harvest_mod, "run_git", record_git_command)
 
     target, parent, error = harvest_mod._commit_worktree(wt, commit, standalone=True)
 
@@ -476,6 +484,8 @@ def test_remote_harvest_checkout_has_standalone_git_metadata(round_, tmp_path):
     assert target is not None and parent is not None
     assert (Path(target) / ".git").is_dir()
     assert _git(Path(target), "rev-parse", "HEAD") == commit
+    clone_call = next(cmd for cmd in calls if cmd[:2] == ["git", "clone"])
+    assert "--no-hardlinks" in clone_call
     harvest_mod._drop_worktree(wt, parent, standalone=True)
     assert not Path(parent).exists()
 
