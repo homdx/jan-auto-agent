@@ -50,14 +50,14 @@ pytest_remote = true
 pytest_remote_hosts = vm1, vm2
 
 [executor.remote.vm1]
-host = hp8.local
+host = user@worker1.example.org
 tmp = /tmp
 max_load_per_cpu = 0.75
-python = /home/renat/project-a/.venv/bin/python
-activate = source /home/renat/project-a/.venv/bin/activate
+python = /home/user/venvs/project-a/bin/python3
+activate = source /home/user/venvs/project-a/bin/activate
 
 [executor.remote.vm2]
-host = hp9.local
+host = user@worker2.example.org
 tmp = /scratch/pytest
 max_load_per_cpu = 0.90
 python = /opt/project-b/venv/bin/python3
@@ -77,6 +77,10 @@ own thresholds. A missing profile, duplicate alias, malformed threshold, or
 profile without a host fails open to local pytest with a configuration
 diagnostic. With `pytest_remote_hosts` absent, the scalar settings above form a
 one-host pool.
+
+To verify that **each** configured profile actually runs pytest remotely, use
+the name-independent [remote pytest smoke test](kilo-contest/REMOTE-PYTEST-SMOKE-TEST.md)
+and run `scripts/test-remote-pytest-by-ssh.sh` from the checkout being checked.
 
 ### Choosing the remote Python and virtual environment
 
