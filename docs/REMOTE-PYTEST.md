@@ -37,6 +37,47 @@ already installed. On POSIX, the local host also needs Bash for local pytest
 runs and remote-failure fallbacks. Bash `pipefail` preserves pytest's exit
 status when a command pipes its output through tools such as `tail`.
 
+### Ordered host pool (failover)
+
+Instead of one host, `pytest_remote_hosts` names an ordered, comma-separated
+list of host profile aliases. Each alias has its own `[executor.remote.<alias>]`
+section owning its SSH destination, temporary root, load threshold, remote
+Python, and optional activation command:
+
+```ini
+[executor]
+pytest_remote = true
+pytest_remote_hosts = vm1, vm2
+
+[executor.remote.vm1]
+host = hp8.local
+tmp = /tmp
+max_load_per_cpu = 0.75
+python = /home/renat/project-a/.venv/bin/python
+activate = source /home/renat/project-a/.venv/bin/activate
+
+[executor.remote.vm2]
+host = hp9.local
+tmp = /scratch/pytest
+max_load_per_cpu = 0.90
+python = /opt/project-b/venv/bin/python3
+activate = source /opt/project-b/venv/bin/activate
+```
+
+The hosts are tried in the order written. A host whose own preflight reports it
+overloaded or unavailable is logged and skipped; a staging or SSH failure
+before a valid result marker cleans that host's staging directory and moves to
+the next host while the shared remote operation budget remains. The first host
+that returns a valid completed pytest marker (pass or fail) provides the
+result, so a real test failure is not hidden by rerunning it elsewhere. When
+every host is skipped, pytest runs locally once and the output names each
+skipped candidate and why. The preflight reads the logical CPU count from the
+host itself, so hosts with different core counts are evaluated against their
+own thresholds. A missing profile, duplicate alias, malformed threshold, or
+profile without a host fails open to local pytest with a configuration
+diagnostic. With `pytest_remote_hosts` absent, the scalar settings above form a
+one-host pool.
+
 ### Choosing the remote Python and virtual environment
 
 `pytest_remote_python` names the interpreter **on the remote host**. It is not
@@ -82,17 +123,19 @@ agent pytest permission or contest harvest root
         │
         ├─ remote disabled / command is not pytest ──→ local execution
         │
-        └─ remote enabled
-             ├─ SSH preflight: Python available? host load acceptable?
-             │      └─ no ──→ local pytest with a diagnostic
-             ├─ archive the prepared workspace and transfer it over SSH
-             ├─ export remote workspace as PYTHONPATH
-             ├─ run pytest with the configured remote interpreter
-             ├─ read the run-specific result marker
-             │      ├─ marker found ──→ use remote pass/fail result
-             │      └─ absent/timeout ──→ local retry
-             ├─ sync changed files and directory changes back
-             └─ remove the remote workspace and baseline file
+         └─ remote enabled
+              ├─ for each configured host in order:
+              │      ├─ SSH preflight: Python available? host load acceptable?
+              │      │      └─ no ──→ log and skip; try the next host
+              │      ├─ archive the prepared workspace and transfer it over SSH
+              │      ├─ export remote workspace as PYTHONPATH
+              │      ├─ run pytest with the host's configured interpreter
+              │      ├─ read the run-specific result marker
+              │      │      ├─ marker found ──→ use remote pass/fail result
+              │      │      └─ absent/timeout ──→ clean up; try the next host
+              │      └─ sync changed files and directory changes back
+              │             └─ then remove the remote workspace and baseline
+              └─ no host completed ──→ local pytest with a diagnostic
 ```
 
 When a contest round ends an agent turn, the final harvest runs its configured

@@ -2,7 +2,9 @@
 
 import sys
 
-from tools.auto.executor import ExecutionResult
+import pytest
+
+from tools.auto.executor import ExecutionResult, RemotePytestHost
 from tools.contest.remote_pytest import (
     RemotePytestSettings,
     execute_approved_pytest,
@@ -191,3 +193,167 @@ def test_non_pytest_command_never_constructs_executor(tmp_path):
         _props("python3 -c 'print(1)'"), tmp_path,
         RemotePytestSettings(enabled=True, host="hp8.local"),
         executor_factory=forbidden_factory) is None
+
+
+# ── 327: ordered remote host pool ──────────────────────────────────────────────
+
+_TWO_PROFILES = (
+    "[executor]\n"
+    "pytest_remote = true\n"
+    "pytest_remote_hosts = vm1, vm2\n"
+    "[executor.remote.vm1]\n"
+    "host = hp8.local\n"
+    "tmp = /tmp\n"
+    "max_load_per_cpu = 0.75\n"
+    "python = /p1/venv/bin/python\n"
+    "activate = source /p1/venv/bin/activate\n"
+    "[executor.remote.vm2]\n"
+    "host = hp9.local\n"
+    "tmp = /scratch/pytest\n"
+    "max_load_per_cpu = 0.90\n"
+    "python = /p2/venv/bin/python3\n"
+    "activate = source /p2/venv/bin/activate\n"
+)
+
+
+def test_327_loads_ordered_host_profiles_with_their_own_settings(tmp_path):
+    ini = tmp_path / "agents.ini"
+    ini.write_text(_TWO_PROFILES)
+    settings = load_remote_pytest_settings(ini)
+
+    assert settings.enabled
+    assert [host.alias for host in settings.hosts] == ["vm1", "vm2"]
+    vm1, vm2 = settings.hosts
+    assert vm1.host == "hp8.local"
+    assert vm1.remote_tmp == "/tmp"
+    assert vm1.max_load_per_cpu == 0.75
+    assert vm1.remote_python == "/p1/venv/bin/python"
+    assert vm1.remote_activate == "source /p1/venv/bin/activate"
+    assert vm2.host == "hp9.local"
+    assert vm2.remote_tmp == "/scratch/pytest"
+    assert vm2.max_load_per_cpu == 0.90
+    assert vm2.remote_python == "/p2/venv/bin/python3"
+    assert vm2.remote_activate == "source /p2/venv/bin/activate"
+    # The settings also surface the first profile for the legacy scalar fields.
+    assert settings.host == "hp8.local"
+
+
+def test_327_legacy_single_host_config_keeps_one_host_pool(tmp_path):
+    ini = tmp_path / "agents.ini"
+    ini.write_text("[executor]\npytest_remote = true\npytest_remote_host = hp8.local\n"
+                   "pytest_remote_python = /venv/bin/python\n")
+    settings = load_remote_pytest_settings(ini)
+    assert settings.enabled and settings.host == "hp8.local"
+    # No pytest_remote_hosts key → the scalar fields remain the single-host pool.
+    assert settings.hosts == ()
+    assert settings.config_error == ""
+
+
+@pytest.mark.parametrize("extra, fragment", [
+    ("pytest_remote_hosts = vm1, missing\n[executor.remote.vm1]\nhost = hp8.local\n",
+     "is missing"),
+    ("pytest_remote_hosts = vm1, vm1\n[executor.remote.vm1]\nhost = hp8.local\n",
+     "duplicate alias"),
+    ("pytest_remote_hosts = vm1\n[executor.remote.vm1]\nhost = hp8.local\nmax_load_per_cpu = abc\n",
+     "not a number"),
+    ("pytest_remote_hosts = vm1\n[executor.remote.vm1]\nhost = hp8.local\nmax_load_per_cpu = nan\n",
+     "must be finite"),
+    ("pytest_remote_hosts = vm1\n[executor.remote.vm1]\nhost = hp8.local\nmax_load_per_cpu = inf\n",
+     "must be finite"),
+    ("pytest_remote_hosts = vm1\n[executor.remote.vm1]\nmax_load_per_cpu = 0.5\n",
+     "has no host"),
+    ("pytest_remote_hosts = vm1\n[executor.remote.vm1]\nhost = hp8.local\nmax_load_per_cpu = 0\n",
+     "must be positive"),
+    ("pytest_remote_hosts = \n", "names no host profiles"),
+])
+def test_327_malformed_pool_fails_open_to_local_pytest(tmp_path, extra, fragment):
+    ini = tmp_path / "agents.ini"
+    ini.write_text("[executor]\npytest_remote = true\n" + extra)
+    settings = load_remote_pytest_settings(ini)
+    assert settings.enabled is False
+    assert settings.hosts == ()
+    assert fragment in settings.config_error
+
+
+def test_327_approved_pytest_forwards_the_host_pool(tmp_path):
+    seen = {}
+
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            seen["kwargs"] = kwargs
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            return ExecutionResult(exit_code=0, stdout="3 passed", command=command)
+
+    hosts = (RemotePytestHost(alias="vm1", host="hp8.local",
+                              remote_python="/venv/bin/python"),)
+    outcome = execute_approved_pytest(
+        _props("pytest tests -q"), tmp_path,
+        RemotePytestSettings(enabled=True, host="hp8.local", hosts=hosts),
+        executor_factory=FakeExecutor)
+    assert outcome is not None and outcome.result.passed
+    assert seen["kwargs"]["pytest_remote_hosts"] == hosts
+    assert seen["kwargs"]["pytest_remote_host"] == "hp8.local"
+
+
+def test_327_approved_pytest_reports_the_host_that_ran(tmp_path):
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            pass
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            result = ExecutionResult(exit_code=0, stdout="2 passed", command=command)
+            result._remote_host = "hp9.local"
+            return result
+
+    settings = RemotePytestSettings(
+        enabled=True, host="hp8.local",
+        hosts=({"alias": "vm2", "host": "hp9.local"},))
+    outcome = execute_approved_pytest(
+        _props("pytest tests -q"), tmp_path, settings, executor_factory=FakeExecutor)
+
+    assert outcome is not None
+    assert "remote host hp9.local" in outcome.message
+
+
+def test_327_harvest_pytest_forwards_the_host_pool(tmp_path):
+    import shlex
+    import subprocess
+
+    from tools.contest.remote_pytest import execute_harvest_pytest
+
+    seen = {}
+
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            seen["kwargs"] = kwargs
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            return ExecutionResult(exit_code=0, stdout="12 passed", command=command)
+
+    hosts = (RemotePytestHost(alias="vm2", host="hp9.local",
+                              remote_tmp="/scratch/pytest",
+                              remote_python="/p2/venv/bin/python3"),)
+    result = execute_harvest_pytest(
+        tmp_path, "tests", budget=60.0,
+        settings=RemotePytestSettings(enabled=True, host="hp9.local", hosts=hosts),
+        agent="sensenova-var2", executor_factory=FakeExecutor)
+    assert isinstance(result, subprocess.CompletedProcess)
+    assert result.returncode == 0
+    assert seen["kwargs"]["pytest_remote_hosts"] == hosts
+
+
+def test_327_disabled_remote_mode_clears_the_host_pool(tmp_path):
+    ini = tmp_path / "agents.ini"
+    ini.write_text("[executor]\npytest_remote = true\n"
+                   "pytest_remote_hosts = vm1\n[executor.remote.vm1]\nhost = hp8.local\n"
+                   "max_load_per_cpu = 0.75\n")
+    settings = load_remote_pytest_settings(ini)
+    assert settings.enabled is True
+    assert len(settings.hosts) == 1
+    # Disabling remote mode still clears the pool.
+    ini.write_text("[executor]\npytest_remote = false\n"
+                   "pytest_remote_hosts = vm1\n[executor.remote.vm1]\nhost = hp8.local\n")
+    disabled = load_remote_pytest_settings(ini)
+    assert disabled.enabled is False
+    assert disabled.hosts == ()

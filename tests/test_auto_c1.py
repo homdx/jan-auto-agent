@@ -321,13 +321,21 @@ class TestCommandResolution:
         """Run with a patched _execute to capture the resolved command."""
         ex = _executor(tmp_path)
         captured: list[str] = []
-        orig = ex._execute
 
         def fake_execute(command, *, cwd, task_id):
             captured.append(command)
             return ExecutionResult(exit_code=0, command=command, task_id=task_id)
 
+        # 327: pytest commands are dispatched through _execute_local_pytest,
+        # which wraps them in `bash -o pipefail -c …`. Capture the command at
+        # that boundary so the assertions below see the resolved command (the
+        # python→sys.executable rewrite) rather than the bash wrapper.
+        def fake_local_pytest(command, *, cwd, task_id):
+            captured.append(command)
+            return ExecutionResult(exit_code=0, command=command, task_id=task_id)
+
         ex._execute = fake_execute  # type: ignore[method-assign]
+        ex._execute_local_pytest = fake_local_pytest  # type: ignore[method-assign]
         ex.run(task)
         return captured[0]
 

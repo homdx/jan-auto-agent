@@ -192,7 +192,7 @@ def _run(tmp_path, results, spec, monkeypatch):
     config = _config(spec)
     backend = _ScriptedBackend(results)
 
-    def stub_harvest(worktree, ticket, run_tests, config=None):
+    def stub_harvest(worktree, ticket, run_tests, config=None, remote_pytest_settings=None):
         return Harvest(verdict="READY", reasons=(), commit=worktree.base_sha,
                        facts={}, elapsed=0.1)
 

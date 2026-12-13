@@ -67,13 +67,29 @@ pytest_remote_max_load_per_cpu — overload threshold: remote 1-minute load
 pytest_remote_python           — interpreter for pytest on the remote host
                                  (default ``python3``).
 pytest_remote_activate         — optional remote shell command run before
-                                 pytest (e.g. ``source …/bin/activate``).
+                                  pytest (e.g. ``source …/bin/activate``).
+
+Remote pytest host pool (327)
+-----------------------------
+pytest_remote_hosts            — an ordered, comma-separated list of host
+                                 profile names to try in order (e.g.
+                                 ``vm1, vm2``); each is defined in its own
+                                 ``[executor.remote.<alias>]`` section (``host``,
+                                 ``tmp``, ``max_load_per_cpu``, ``python``,
+                                 ``activate``). A host whose preflight reports
+                                 it overloaded or unavailable is skipped, the
+                                 next host is tried, and pytest runs locally
+                                 only after no host can complete the run. When
+                                 this key is absent, the scalar
+                                 ``pytest_remote_host`` settings form a one-host
+                                 pool.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -88,7 +104,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from tools.agent_trace import tracer
 from tools.process_reap import stop_signals_held
@@ -298,6 +314,37 @@ class ExecutionResult:
         }
 
 
+@dataclass(frozen=True)
+class RemotePytestHost:
+    """One configured remote SSH host profile (RUN-327).
+
+    A profile owns its SSH destination, temporary staging root, load
+    threshold, remote Python and optional activation command. The preflight
+    reads the logical CPU count from the host itself, so hosts with different
+    core counts are evaluated against their own CPUs and their own thresholds.
+    """
+
+    alias: str = ""
+    host: str = ""
+    remote_tmp: str = "/tmp"
+    max_load_per_cpu: float = 0.75
+    remote_python: str = "python3"
+    remote_activate: str = ""
+
+
+def _safe_load_cap(value) -> float:
+    """A positive load cap from *value*, or the default on garbage.
+
+    Fail-open: a malformed or non-positive threshold degrades to the default
+    rather than raising into a run.
+    """
+    try:
+        cap = float(value)
+    except (TypeError, ValueError):
+        return 0.75
+    return cap if math.isfinite(cap) and cap > 0 else 0.75
+
+
 # Executor
 
 class Executor:
@@ -357,6 +404,10 @@ class Executor:
         pytest_remote_max_load_per_cpu: float = 0.75,
         pytest_remote_python: str = "python3",
         pytest_remote_activate: str = "",
+        # 327: ordered remote host pool. A sequence of RemotePytestHost
+        # profiles (or duck-typed objects with the same attributes); when
+        # empty, the single scalar host above is a one-host pool.
+        pytest_remote_hosts: tuple = (),
     ) -> None:
         self._base_dir      = Path(base_dir).resolve()
         self._workspace_root = (
@@ -373,15 +424,69 @@ class Executor:
         self._pytest_remote = bool(pytest_remote)
         self._pytest_remote_host = (pytest_remote_host or "").strip()
         self._pytest_remote_tmp = ((pytest_remote_tmp or "").strip() or "/tmp")
-        try:
-            cap = float(pytest_remote_max_load_per_cpu)
-        except (TypeError, ValueError):
-            cap = 0.75
-        self._pytest_remote_max_load_per_cpu = cap if cap > 0 else 0.75
+        self._pytest_remote_max_load_per_cpu = _safe_load_cap(pytest_remote_max_load_per_cpu)
         self._pytest_remote_python = ((pytest_remote_python or "").strip() or "python3")
         self._pytest_remote_activate = (pytest_remote_activate or "").strip()
+        # 327: the ordered remote host pool. An explicit pool wins; otherwise
+        # the legacy scalar host is treated as a one-host pool. A pool entry
+        # without a host is dropped (fail-open), so an all-empty pool degrades
+        # to local execution rather than raising.
+        self._pytest_hosts = self._build_pytest_hosts(
+            pytest_remote_hosts, self._pytest_remote_host, self._pytest_remote_tmp,
+            self._pytest_remote_max_load_per_cpu, self._pytest_remote_python,
+            self._pytest_remote_activate,
+        )
         # The addopts scan is cached per repo, since the regression loop re-runs the executor after each commit (RUN-3).
         self._xdist_pool_requested: Optional[bool] = None
+
+    @staticmethod
+    def _build_pytest_hosts(hosts, host: str, remote_tmp: str, cap: float,
+                            python: str, activate: str) -> "tuple[RemotePytestHost, ...]":
+        """The ordered remote host pool, as a tuple of :class:`RemotePytestHost`.
+
+        A non-empty *hosts* sequence wins (its entries are normalised and any
+        entry without a host is dropped); otherwise the legacy scalar settings
+        form a one-host pool. An empty result means "no remote host", which the
+        caller treats as local execution.
+        """
+        if hosts:
+            profiles = []
+            for entry in hosts:
+                profile = Executor._normalise_host(entry)
+                if profile.host:
+                    profiles.append(profile)
+            return tuple(profiles)
+        if host:
+            return (RemotePytestHost(
+                host=host, remote_tmp=remote_tmp, max_load_per_cpu=cap,
+                remote_python=python, remote_activate=activate,
+            ),)
+        return ()
+
+    @staticmethod
+    def _normalise_host(entry) -> "RemotePytestHost":
+        """Normalise one host-pool entry to a :class:`RemotePytestHost`.
+
+        Accepts a :class:`RemotePytestHost` itself, a duck-typed object with
+        the same attributes, or a mapping. Every field is sanitised, so a
+        malformed entry degrades to safe defaults (fail-open).
+        """
+        if isinstance(entry, RemotePytestHost):
+            return entry
+        if isinstance(entry, dict):
+            def _get(key: str, default):
+                return entry.get(key, default)
+        else:
+            def _get(key: str, default):
+                return getattr(entry, key, default)
+        return RemotePytestHost(
+            alias=str(_get("alias", "") or "").strip(),
+            host=str(_get("host", "") or "").strip(),
+            remote_tmp=str(_get("remote_tmp", "/tmp") or "/tmp").strip() or "/tmp",
+            max_load_per_cpu=_safe_load_cap(_get("max_load_per_cpu", 0.75)),
+            remote_python=str(_get("remote_python", "python3") or "python3").strip() or "python3",
+            remote_activate=str(_get("remote_activate", "") or "").strip(),
+        )
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -1953,22 +2058,26 @@ class Executor:
         return result
 
     def _run_remote_pytest(self, command: str, workspace: Path, task_id: str) -> ExecutionResult:
-        """Run *command* (a pytest acceptance command) on the configured SSH host.
+        """Run *command* (a pytest acceptance command) on the configured SSH hosts.
 
-        Flow: preflight load check → unique remote dir → archive/transfer/extract
-        → remote pytest → cleanup.  Any infrastructure failure (overloaded host,
-        preflight failure, staging failure, transport error before a valid
-        completed pytest result, remote timeout) falls back to the same pytest
-        command in the already-prepared local workspace, with a diagnostic in the
-        returned output.  A valid completed remote pytest result (even nonzero)
-        is returned as the outcome without a local retry.
+        RUN-327: the configured hosts are tried in the order written. A host
+        whose own preflight reports it overloaded or unavailable is logged and
+        skipped; a staging/SSH transport failure before a valid completed
+        pytest result cleans that host's unique staging directory and moves on
+        to the next host while the shared remote operation budget remains. The
+        first host that returns a valid completed pytest marker (pass or fail)
+        provides the result and no further host or local run is attempted. If
+        every host is skipped, the same pytest command runs once in the
+        already-prepared local workspace, with a diagnostic naming the skipped
+        hosts. Any infrastructure failure degrades to that single local run and
+        never raises into ``run()``.
         """
-        host = self._pytest_remote_host
-        if not host:
+        hosts = self._pytest_hosts
+        if not hosts:
             return self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
 
         # One timeout budget covers the complete remote operation (preflight +
-        # transfer + test); it is not restarted after the transfer.
+        # transfer + test) across ALL candidate hosts; it is not restarted per host.
         budget = self._timeout_sec if self._timeout_sec > 0 else None
         deadline = time.monotonic() + budget if budget is not None else None
 
@@ -1977,7 +2086,52 @@ class Executor:
                 return None
             return max(0.0, deadline - time.monotonic())
 
-        # 1. Preflight: load-per-CPU ratio decides remote vs local.
+        skipped: list[tuple[str, str]] = []
+        last_remote: "ExecutionResult | None" = None
+        for host in hosts:
+            label = host.alias or host.host or "remote host"
+            left = remaining_budget()
+            if left is not None and left <= 0:
+                skipped.append((label, "remote operation budget expired before this host was tried"))
+                break
+            decision, value, attempt = self._try_remote_host(
+                command, workspace, task_id, host, remaining_budget)
+            if decision == "done":
+                return value
+            skipped.append((label, value))
+            if attempt is not None and (attempt.stdout or attempt.stderr):
+                last_remote = attempt
+
+        # Every configured host was skipped — run locally once and say which
+        # candidates were skipped and why.
+        detail = "; ".join(f"{alias}: {reason}" for alias, reason in skipped)
+        logger.info(
+            "_run_remote_pytest: no remote host completed the run (%s) — running pytest locally",
+            detail,
+        )
+        result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
+        return self._with_remote_diagnostic(
+            result, f"remote pytest hosts unavailable ({detail}); pytest retried locally",
+            remote=last_remote,
+        )
+
+    def _try_remote_host(self, command: str, workspace: Path, task_id: str, host,
+                         remaining_budget: Callable) -> "tuple[str, str | ExecutionResult, ExecutionResult | None]":
+        """Run *command* on one configured SSH host (RUN-327).
+
+        Returns ``("done", ExecutionResult, None)`` when the host returned a
+        valid completed pytest marker (pass or fail) — the caller accepts the
+        result and stops trying hosts. Returns
+        ``("skip", reason, remote_result_or_None)`` when the host is overloaded,
+        unavailable, or failed before a valid marker, so the caller tries the
+        next host (or falls back locally after the last one); *remote_result*
+        carries the failed remote attempt's output, if any, for the final
+        diagnostic. *remaining_budget* is the shared remote operation budget,
+        called once per phase so no host gets a fresh budget.
+        """
+        self._use_host(host)
+        label = host.alias or host.host or "remote host"
+        # 1. Preflight: load-per-CPU ratio decides remote vs local for this host.
         load = None
         preflight_timeout = remaining_budget()
         if preflight_timeout is None or preflight_timeout > 0:
@@ -1986,7 +2140,7 @@ class Executor:
             except KeyboardInterrupt:
                 raise
             except Exception as exc:  # preflight failures are infrastructure failures
-                logger.warning("_run_remote_pytest: preflight failed: %s", exc)
+                logger.warning("_run_remote_pytest: %s preflight failed: %s", label, exc)
                 load = None
         ratio = None
         if load is not None:
@@ -1997,17 +2151,16 @@ class Executor:
             reason = "SSH preflight failed or returned unusable load data"
         elif ratio is None:
             reason = "SSH preflight returned unusable load data"
-        elif ratio > self._pytest_remote_max_load_per_cpu:
+        elif ratio > host.max_load_per_cpu:
             reason = (f"remote host overloaded (load {load[0]:.2f} / {load[1]} CPUs = "
-                      f"{ratio:.2f} > {self._pytest_remote_max_load_per_cpu:.2f})")
+                      f"{ratio:.2f} > {host.max_load_per_cpu:.2f})")
         else:
             reason = ""
         if reason:
-            logger.info("_run_remote_pytest: %s — running pytest locally", reason)
-            result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
-            return self._with_remote_diagnostic(result, f"{reason}; pytest retried locally")
+            logger.info("_run_remote_pytest: %s: %s — skipping host", label, reason)
+            return ("skip", reason, None)
 
-        # 2. Unique per-invocation remote staging directory.
+        # 2. Unique per-invocation remote staging directory on this host.
         remote_dir = self._remote_unique_dir(task_id)
         local_worktree = str(Path(workspace).resolve())
         worktree_path = re.compile(
@@ -2024,11 +2177,9 @@ class Executor:
             self._remote_cleanup(remote_dir, workspace, task_id)
             raise
         except _RemoteInfraError as exc:
-            logger.warning("_run_remote_pytest: staging failed: %s — running locally", exc)
+            logger.warning("_run_remote_pytest: %s staging failed: %s", label, exc)
             self._remote_cleanup(remote_dir, workspace, task_id)
-            result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
-            return self._with_remote_diagnostic(
-                result, f"remote staging failed: {exc}; pytest retried locally")
+            return ("skip", f"remote staging failed: {exc}", None)
         except BaseException:
             self._remote_cleanup(remote_dir, workspace, task_id)
             raise
@@ -2059,20 +2210,16 @@ class Executor:
         if result.timed_out:
             # A remote infrastructure timeout: no valid completed pytest result.
             self._remote_cleanup(remote_dir, workspace, task_id)
-            logger.warning("_run_remote_pytest: remote pytest timed out — running locally")
-            local = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
-            return self._with_remote_diagnostic(
-                local, f"remote pytest timed out after {budget}s; pytest retried locally",
-                remote=result)
+            logger.warning("_run_remote_pytest: %s remote pytest timed out", label)
+            return ("skip", "remote pytest timed out", result)
         if not valid:
             self._remote_cleanup(remote_dir, workspace, task_id)
-            logger.warning("_run_remote_pytest: remote pytest did not complete (rc=%s) — running locally",
-                           result.exit_code)
-            local = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
-            return self._with_remote_diagnostic(
-                local, f"remote pytest failed before a valid result (rc={result.exit_code}); "
-                       "pytest retried locally", remote=result)
-        # A valid completed pytest result (pass or fail) — cleanup, no local retry.
+            logger.warning("_run_remote_pytest: %s remote pytest did not complete (rc=%s)",
+                           label, result.exit_code)
+            return ("skip",
+                    f"remote pytest failed before a valid result (rc={result.exit_code})",
+                    result)
+        # A valid completed pytest result (pass or fail) — cleanup, no retry.
         try:
             copied, deleted, copy_error = self._remote_copy_back_outputs(
                 remote_dir, workspace, task_id, timeout=remaining_budget())
@@ -2096,8 +2243,22 @@ class Executor:
         result.stdout = self._strip_remote_marker(result.stdout, result_marker)
         result.traceback = _extract_traceback(result.stderr)
         result.command = _redact_command(command)
-        logger.info("_run_remote_pytest: remote pytest rc=%s", rc)
-        return result
+        result._remote_host_label = label
+        logger.info("_run_remote_pytest: %s remote pytest rc=%s", label, rc)
+        return ("done", result, None)
+
+    def _use_host(self, host: RemotePytestHost) -> None:
+        """Point the remote pytest scalar settings at *host* for one candidate.
+
+        RUN-327: each candidate uses its own host, Python, activation command,
+        temp path and load threshold; setting the scalars here means one
+        candidate's settings never leak into the next one's command.
+        """
+        self._pytest_remote_host = host.host
+        self._pytest_remote_tmp = host.remote_tmp
+        self._pytest_remote_max_load_per_cpu = host.max_load_per_cpu
+        self._pytest_remote_python = host.remote_python
+        self._pytest_remote_activate = host.remote_activate
 
 
 # Helpers
@@ -2787,6 +2948,7 @@ def make_executor(
     pytest_remote_max_load_per_cpu: float = 0.75,
     pytest_remote_python: str = "python3",
     pytest_remote_activate: str = "",
+    pytest_remote_hosts: tuple = (),
 ) -> Executor:
     """Create and return an :class:`Executor` with the given configuration.
 
@@ -2822,6 +2984,10 @@ def make_executor(
     pytest_remote_activate:
         Optional remote shell command (e.g. ``source …/bin/activate``) run
         before pytest.
+    pytest_remote_hosts:
+        327: the ordered remote host pool (a sequence of
+        :class:`RemotePytestHost`). When non-empty it wins over the scalar
+        single-host settings; empty keeps the legacy one-host behaviour.
     """
     return Executor(
         base_dir       = base_dir,
@@ -2836,4 +3002,5 @@ def make_executor(
         pytest_remote_max_load_per_cpu = pytest_remote_max_load_per_cpu,
         pytest_remote_python = pytest_remote_python,
         pytest_remote_activate = pytest_remote_activate,
+        pytest_remote_hosts = pytest_remote_hosts,
     )

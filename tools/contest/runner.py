@@ -1505,6 +1505,10 @@ def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=Non
             remote_pytest_settings = RemotePytestSettings()
             _log.warning("%s: remote pytest config unavailable for harvest: %s",
                          getattr(ws, "agent", "contest"), _brief(str(exc)))
+    if remote_pytest_settings.config_error:
+        _log.warning("%s: remote pytest config invalid: %s",
+                     getattr(ws, "agent", "contest"),
+                     remote_pytest_settings.config_error)
     pytest_runner = None
     if remote_pytest_settings.enabled:
         def pytest_runner(cwd, *args, budget=0.0):
@@ -4122,6 +4126,9 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
     except Exception as exc:  # noqa: BLE001 — optional feature fails open
         remote_pytest_settings = RemotePytestSettings()
         _log.warning("%s: remote pytest config unavailable: %s", spec.name, exc)
+    if remote_pytest_settings.config_error:
+        _log.warning("%s: remote pytest config invalid: %s", spec.name,
+                     remote_pytest_settings.config_error)
 
     def on_permission(event: dict) -> tuple:
         props = event.get("properties") or {}

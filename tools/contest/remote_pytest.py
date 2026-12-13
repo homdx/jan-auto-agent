@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import configparser
 import logging
+import math
 import shlex
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from tools.auto.executor import ExecutionResult, make_executor
+from tools.auto.executor import ExecutionResult, RemotePytestHost, make_executor
 from tools.auto.utils import is_pytest_command
 
 _log = logging.getLogger(__name__)
@@ -34,6 +35,12 @@ class RemotePytestSettings:
     remote_activate: str = ""
     pytest_serial: bool = True
     timeout_sec: float = 1800.0
+    #: 327: the ordered remote host pool. Empty keeps the legacy single-host
+    #: fields above as a one-host pool.
+    hosts: tuple = ()
+    #: A configuration diagnostic for a malformed pool. When set, the settings
+    #: are disabled (fail-open to local pytest) and the caller logs this text.
+    config_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -58,6 +65,13 @@ def load_remote_pytest_settings(path: str | Path | None = None) -> RemotePytestS
     Missing or malformed settings preserve the historical local bash path.
     The settings are local operator configuration; credentials are left to SSH
     config/keys and are never read from or copied into the INI file.
+
+    RUN-327: a comma-separated ``pytest_remote_hosts`` value builds the ordered
+    remote host pool from ``[executor.remote.<alias>]`` sections. A missing
+    profile, a duplicate alias, a malformed threshold or a profile without a
+    host fails open to local pytest with a ``config_error`` diagnostic. With
+    ``pytest_remote_hosts`` absent, the legacy single-host settings form a
+    one-host pool.
     """
     ini = Path(path) if path is not None else Path(__file__).resolve().parents[2] / "agents.ini"
     parser = configparser.ConfigParser(interpolation=None)
@@ -67,6 +81,31 @@ def load_remote_pytest_settings(path: str | Path | None = None) -> RemotePytestS
         parser.read(ini, encoding="utf-8")
         section = "executor"
         enabled = parser.getboolean(section, "pytest_remote", fallback=False)
+        try:
+            pytest_serial = parser.getboolean(section, "pytest_serial", fallback=True)
+        except ValueError:
+            pytest_serial = True
+        # An explicitly present pytest_remote_hosts key — even an empty one —
+        # selects the pool path, so a blank value is a configuration defect
+        # rather than a silent fall-back to the legacy scalar host.
+        if parser.has_option(section, "pytest_remote_hosts"):
+            host_list = parser.get(section, "pytest_remote_hosts").strip()
+            hosts, error = _parse_host_profiles(parser, section, host_list)
+            if error:
+                return RemotePytestSettings(config_error=error)
+            if not enabled:
+                return RemotePytestSettings()
+            first = hosts[0]
+            return RemotePytestSettings(
+                enabled=enabled,
+                hosts=tuple(hosts),
+                host=first.host,
+                remote_tmp=first.remote_tmp,
+                max_load_per_cpu=first.max_load_per_cpu,
+                remote_python=first.remote_python,
+                remote_activate=first.remote_activate,
+                pytest_serial=pytest_serial,
+            )
         host = parser.get(section, "pytest_remote_host", fallback="").strip()
         try:
             max_load = parser.getfloat(section, "pytest_remote_max_load_per_cpu", fallback=0.75)
@@ -74,10 +113,6 @@ def load_remote_pytest_settings(path: str | Path | None = None) -> RemotePytestS
             max_load = 0.75
         if max_load <= 0:
             max_load = 0.75
-        try:
-            pytest_serial = parser.getboolean(section, "pytest_serial", fallback=True)
-        except ValueError:
-            pytest_serial = True
         # A true flag without an SSH destination is not a remote configuration.
         enabled = bool(enabled and host)
         return RemotePytestSettings(
@@ -91,6 +126,52 @@ def load_remote_pytest_settings(path: str | Path | None = None) -> RemotePytestS
         )
     except (OSError, ValueError, configparser.Error, TypeError):
         return RemotePytestSettings()
+
+
+def _parse_host_profiles(parser: configparser.ConfigParser, section: str,
+                         raw: str) -> "tuple[list[RemotePytestHost], str]":
+    """The ordered remote host pool from a ``pytest_remote_hosts`` value.
+
+    Returns ``(hosts, "")`` on success or ``([], error)`` on a configuration
+    defect — a missing profile, a duplicate alias, a malformed threshold or a
+    profile without a host — which the caller treats as a fail-open diagnostic.
+    """
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        alias = part.strip()
+        if not alias:
+            continue
+        if alias in seen:
+            return [], f"pytest_remote_hosts lists duplicate alias {alias!r}"
+        seen.add(alias)
+        aliases.append(alias)
+    if not aliases:
+        return [], "pytest_remote_hosts names no host profiles"
+    hosts: list[RemotePytestHost] = []
+    for alias in aliases:
+        profile = f"{section}.remote.{alias}"
+        if not parser.has_section(profile):
+            return [], f"pytest_remote_hosts names {alias!r} but [{profile}] is missing"
+        host = parser.get(profile, "host", fallback="").strip()
+        if not host:
+            return [], f"[{profile}] has no host"
+        try:
+            cap = parser.getfloat(profile, "max_load_per_cpu", fallback=0.75)
+        except ValueError:
+            return [], f"[{profile}] max_load_per_cpu is not a number"
+        if not math.isfinite(cap):
+            return [], f"[{profile}] max_load_per_cpu must be finite"
+        if cap <= 0:
+            return [], f"[{profile}] max_load_per_cpu must be positive"
+        tmp = parser.get(profile, "tmp", fallback="/tmp").strip() or "/tmp"
+        python = parser.get(profile, "python", fallback="python3").strip() or "python3"
+        activate = parser.get(profile, "activate", fallback="").strip()
+        hosts.append(RemotePytestHost(
+            alias=alias, host=host, remote_tmp=tmp, max_load_per_cpu=cap,
+            remote_python=python, remote_activate=activate,
+        ))
+    return hosts, ""
 
 
 def execute_approved_pytest(
@@ -121,6 +202,7 @@ def execute_approved_pytest(
         python_bin=sys.executable,
         pytest_serial=settings.pytest_serial,
         pytest_remote=True,
+        pytest_remote_hosts=settings.hosts,
         pytest_remote_host=settings.host,
         pytest_remote_tmp=settings.remote_tmp,
         pytest_remote_max_load_per_cpu=settings.max_load_per_cpu,
@@ -130,7 +212,9 @@ def execute_approved_pytest(
     result = executor.run_pytest_in_directory(command, cwd=worktree, task_id=agent)
     output = "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
     fell_back = "pytest retried locally" in output.casefold()
-    location = "local fallback" if fell_back else f"remote host {settings.host}"
+    host_label = (getattr(result, "_remote_host_label", "")
+                  or getattr(result, "_remote_host", "") or settings.host)
+    location = "local fallback" if fell_back else f"remote host {host_label}"
     status = "PASSED" if result.passed else "FAILED"
     detail = output[-12000:]
     if len(output) > 12000:
@@ -182,6 +266,7 @@ def execute_harvest_pytest(
         # pytest config/xdist behavior; don't silently append -n 0 here.
         pytest_serial=False,
         pytest_remote=True,
+        pytest_remote_hosts=settings.hosts,
         pytest_remote_host=settings.host,
         pytest_remote_tmp=settings.remote_tmp,
         pytest_remote_max_load_per_cpu=settings.max_load_per_cpu,
@@ -191,7 +276,9 @@ def execute_harvest_pytest(
     result = executor.run_pytest_in_directory(command, cwd=worktree,
                                               task_id=f"{agent}-harvest")
     output = "\n".join(part for part in (result.stdout, result.stderr) if part).casefold()
-    location = "local fallback" if "pytest retried locally" in output else f"SSH {settings.host}"
+    host_label = (getattr(result, "_remote_host_label", "")
+                  or getattr(result, "_remote_host", "") or settings.host)
+    location = "local fallback" if "pytest retried locally" in output else f"SSH {host_label}"
     returncode = 124 if result.timed_out and budget > 0 else result.exit_code
     _log.info("%s: harvest pytest dispatched to %s (exit %s)", agent, location, returncode)
     return subprocess.CompletedProcess(argv, returncode, result.stdout, result.stderr)

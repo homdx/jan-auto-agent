@@ -2165,9 +2165,10 @@ def _harvest_calls(monkeypatch):
     seen = []
     real = runner_mod._harvest
 
-    def wrap(ws, ticket_path, run_tests, config=None):
+    def wrap(ws, ticket_path, run_tests, config=None, remote_pytest_settings=None):
         seen.append(1)
-        return real(ws, ticket_path, run_tests, config=config)
+        return real(ws, ticket_path, run_tests, config=config,
+                    remote_pytest_settings=remote_pytest_settings)
 
     monkeypatch.setattr("tools.contest.runner._harvest", wrap)
     return seen
@@ -5293,8 +5294,13 @@ _GRACE_SEC = 0.2
 
 # Both payloads print READY after their handler is installed, so a test can wait until the child is armed.
 _READY = "sys.stderr.write('READY\\n'); sys.stderr.flush()\n"
-_KILL = "import signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" \
-        + _READY + "time.sleep(600)\n"
+# The SIG_IGN literal is bound early: the reaped command is recorded truncated
+# to _REAP_CMD_CHARS (120) characters, and a long interpreter path pushes the
+# trailing handler setup past that window. Binding the marker first keeps the
+# reaped command's "signal.SIG_IGN" visible whatever sys.executable is; sys and
+# time are imported after, so the READY relay and sleep still work.
+_KILL = "import signal\nIGN = signal.SIG_IGN\nimport sys, time\n" \
+        "signal.signal(signal.SIGTERM, IGN)\n" + _READY + "time.sleep(600)\n"
 _TERM = "import sys, time\n" + _READY + "time.sleep(600)\n"
 
 

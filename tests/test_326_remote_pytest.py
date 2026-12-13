@@ -31,7 +31,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from tools.auto.executor import (
-    ExecutionResult, Executor, _REMOTE_RC_MARKER, _RemoteInfraError, make_executor,
+    ExecutionResult, Executor, RemotePytestHost, _REMOTE_RC_MARKER, _RemoteInfraError,
+    make_executor,
 )
 from tools.auto.inner_loop import make_inner_loop
 
@@ -1043,8 +1044,9 @@ def test_controller_passes_remote_settings_to_regression_executor():
     assert 'cfg.get("executor", "pytest_remote_activate", fallback="")' in call
 
 
-def test_malformed_load_cap_falls_back_to_default(tmp_path):
-    ex = make_executor(tmp_path, pytest_remote_max_load_per_cpu="abc")
+@pytest.mark.parametrize("value", ["abc", "nan", "inf", "-inf"])
+def test_malformed_load_cap_falls_back_to_default(tmp_path, value):
+    ex = make_executor(tmp_path, pytest_remote_max_load_per_cpu=value)
     assert ex._pytest_remote_max_load_per_cpu == 0.75
 
 
@@ -1056,3 +1058,253 @@ def test_remote_settings_default_to_disabled(tmp_path):
     assert ex._pytest_remote_max_load_per_cpu == 0.75
     assert ex._pytest_remote_python == "python3"
     assert ex._pytest_remote_activate == ""
+
+
+# ── 14. ordered remote host failover (327) ─────────────────────────────────────
+#
+# RUN-327 adds an ordered host pool: each host owns its SSH destination, temp
+# root, load threshold, Python and activation command. A host whose own
+# preflight reports it overloaded or unavailable is skipped, the next host is
+# tried with that host's own settings, and pytest runs locally only after no
+# configured host can complete the run. A valid completed pytest result (pass
+# or fail) stops the failover. The remote operation budget is shared across
+# candidate attempts.
+
+def _pool_vm1() -> RemotePytestHost:
+    return RemotePytestHost(alias="vm1", host="hp8.local", remote_tmp="/tmp",
+                            max_load_per_cpu=0.75,
+                            remote_python="/p1/venv/bin/python",
+                            remote_activate="source /p1/venv/bin/activate")
+
+
+def _pool_vm2() -> RemotePytestHost:
+    return RemotePytestHost(alias="vm2", host="hp9.local", remote_tmp="/scratch/pytest",
+                            max_load_per_cpu=0.90,
+                            remote_python="/p2/venv/bin/python3",
+                            remote_activate="source /p2/venv/bin/activate")
+
+
+def test_327_legacy_single_host_still_forms_one_candidate(tmp_path):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp",
+                       pytest_remote_python="/p/venv/bin/python")
+    assert len(ex._pytest_hosts) == 1
+    host = ex._pytest_hosts[0]
+    assert host.host == "ssh@hp"
+    assert host.remote_python == "/p/venv/bin/python"
+    assert host.remote_tmp == "/tmp"
+
+
+def test_327_empty_pool_and_no_host_degrades_to_local(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True)
+    assert ex._pytest_hosts == ()
+    # No configured host at all → the same pytest command runs locally.
+    local = []
+    monkeypatch.setattr(ex, "_execute_local_pytest",
+                        lambda command, *, cwd, task_id:
+                        local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
+    r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+    assert len(local) == 1
+    assert r.passed
+
+
+def test_327_overloaded_first_host_skips_to_second_with_its_settings(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True,
+                       pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
+    preflighted = []
+    staged, run_argv, cleaned = [], [], []
+
+    def preflight(workspace, task_id, timeout):
+        preflighted.append(ex._pytest_remote_host)
+        if ex._pytest_remote_host == "hp8.local":
+            return (8.0, 8)                 # 1.0 > 0.75 → overloaded vm1
+        return (1.0, 8)                     # 0.125 < 0.90 → healthy vm2
+
+    def stage(workspace, remote_dir, task_id, timeout):
+        staged.append((ex._pytest_remote_host, remote_dir))
+
+    def run_process(argv, shell_cmd, **kwargs):
+        run_argv.append((argv, shell_cmd))
+        return _remote_exit(0, out="2 passed\n")
+
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage", stage)
+    monkeypatch.setattr(ex, "_remote_run_process", run_process)
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: cleaned.append(a))
+    r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+
+    assert r.passed and r.exit_code == 0
+    # vm1 was preflighted first, then vm2 — the configured order is preserved.
+    assert preflighted == ["hp8.local", "hp9.local"]
+    # Only the second, healthy host was staged and ran.
+    assert len(staged) == 1
+    assert staged[0][0] == "hp9.local"
+    assert staged[0][1].startswith("/scratch/pytest/")
+    assert "retried locally" not in (r.stdout + r.stderr)
+    # The attempt used vm2's own SSH destination, Python and activation command.
+    argv, shell = run_argv[0]
+    assert argv[0:3] == ["ssh", "-T", "hp9.local"]
+    assert "hp8.local" not in shell and "hp8.local" not in argv[3]
+    assert "/p2/venv/bin/python3" in argv[3]
+    assert "source /p2/venv/bin/activate" in argv[3]
+    assert "/p1/venv/bin/python" not in argv[3]
+
+
+def test_327_unavailable_first_host_falls_to_second(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True,
+                       pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
+    preflighted = []
+    staged = []
+
+    def preflight(workspace, task_id, timeout):
+        preflighted.append(ex._pytest_remote_host)
+        if ex._pytest_remote_host == "hp8.local":
+            return None                     # ssh unavailable / preflight failed
+        return (1.0, 8)
+
+    def stage(workspace, remote_dir, task_id, timeout):
+        staged.append(ex._pytest_remote_host)
+
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage", stage)
+    monkeypatch.setattr(ex, "_remote_run_process",
+                        lambda *a, **k: _remote_exit(0, out="1 passed\n"))
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
+    r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+
+    assert r.passed
+    assert preflighted == ["hp8.local", "hp9.local"]
+    assert staged == ["hp9.local"]
+
+
+def test_327_staging_failure_cleans_up_and_continues_to_next_host(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True,
+                       pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
+    preflighted, staged, cleaned, run_argv = [], [], [], []
+
+    def preflight(workspace, task_id, timeout):
+        preflighted.append(ex._pytest_remote_host)
+        return (1.0, 8)
+
+    def stage(workspace, remote_dir, task_id, timeout):
+        staged.append((ex._pytest_remote_host, remote_dir))
+        if ex._pytest_remote_host == "hp8.local":
+            raise _RemoteInfraError("scp: no such file or directory")
+
+    def run_process(argv, shell_cmd, **kwargs):
+        run_argv.append(shell_cmd)
+        return _remote_exit(0, out="2 passed\n")
+
+    def cleanup(remote_dir, workspace, task_id):
+        cleaned.append((ex._pytest_remote_host, remote_dir))
+
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage", stage)
+    monkeypatch.setattr(ex, "_remote_run_process", run_process)
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
+    monkeypatch.setattr(ex, "_remote_cleanup", cleanup)
+    r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+
+    assert r.passed
+    assert preflighted == ["hp8.local", "hp9.local"]
+    # vm1's unique staging directory was cleaned up, then vm2 was staged and
+    # ran; each host's staging directory was cleaned exactly once.
+    assert [entry[0] for entry in cleaned] == ["hp8.local", "hp9.local"]
+    assert cleaned[0][1].startswith("/tmp/")
+    assert cleaned[1][1].startswith("/scratch/pytest/")
+    # vm1's cleanup happened before vm2 was staged (both used their own dirs).
+    assert staged[0] == ("hp8.local", cleaned[0][1])
+    assert staged[1] == ("hp9.local", cleaned[1][1])
+    # vm1's settings did not leak into vm2's command.
+    assert "/p2/venv/bin/python3" in run_argv[0]
+    assert "/p1/venv/bin/python" not in run_argv[0]
+
+
+def test_327_valid_failure_on_first_host_stops_failover(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True,
+                       pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
+    preflighted = []
+    local = []
+
+    def preflight(workspace, task_id, timeout):
+        preflighted.append(ex._pytest_remote_host)
+        return (1.0, 8)
+
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_remote_run_process",
+                        lambda *a, **k: _remote_exit(1, err="FAILED tests/test_fail.py::test_fail\n"))
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_execute_local_pytest",
+                        lambda command, *, cwd, task_id:
+                        local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
+    r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+
+    # A real pytest failure is a failure — it must not be hidden by trying vm2
+    # or rerunning locally.
+    assert r.exit_code == 1 and not r.passed
+    assert "FAILED tests/test_fail.py::test_fail" in r.stderr
+    assert preflighted == ["hp8.local"]
+    assert local == []
+    assert "retried locally" not in (r.stdout + r.stderr)
+
+
+def test_327_all_hosts_overloaded_runs_locally_once_with_reason(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True,
+                       pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
+    local = []
+
+    def preflight(workspace, task_id, timeout):
+        return (8.0, 8)                     # overloaded for both hosts
+
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_execute_local_pytest",
+                        lambda command, *, cwd, task_id:
+                        local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
+    r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+
+    assert r.passed
+    assert len(local) == 1
+    combined = r.stdout + r.stderr
+    assert "retried locally" in combined
+    # The fallback names each skipped candidate and why.
+    assert "vm1" in combined and "vm2" in combined
+    assert "remote host overloaded" in combined
+
+
+def test_327_remote_budget_is_shared_across_candidates(tmp_path, monkeypatch):
+    import tools.auto.executor as executor_module
+
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, timeout_sec=10,
+                       pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
+    now = [100.0]
+    monkeypatch.setattr(executor_module.time, "monotonic", lambda: now[0])
+    stage_timeouts, run_timeouts = [], []
+
+    def preflight(workspace, task_id, timeout):
+        if ex._pytest_remote_host == "hp8.local":
+            now[0] += 4                     # vm1 consumes 4 s of the shared budget
+            return (8.0, 8)                 # overloaded → skipped
+        return (1.0, 8)
+
+    def stage(workspace, remote_dir, task_id, timeout):
+        stage_timeouts.append(timeout)
+        now[0] += 2
+
+    def run_process(argv, shell_cmd, **kwargs):
+        run_timeouts.append(kwargs.get("timeout"))
+        return _remote_exit(0)
+
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage", stage)
+    monkeypatch.setattr(ex, "_remote_run_process", run_process)
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
+    ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+
+    # vm1 spent 4 of the 10 s budget; vm2 does not receive a fresh full budget.
+    assert stage_timeouts == [pytest.approx(6)]
+    assert run_timeouts == [pytest.approx(4)]
