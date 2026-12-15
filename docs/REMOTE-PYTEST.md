@@ -64,8 +64,10 @@ python = /opt/project-b/venv/bin/python3
 activate = source /opt/project-b/venv/bin/activate
 ```
 
-The hosts are tried in the order written. A host whose own preflight reports it
-overloaded or unavailable is logged and skipped; a staging or SSH failure
+The hosts are tried in the order written. Each host's configured Python and
+load are checked once before staging for that pytest invocation. The log records
+the Python check, load average, logical CPU count, load-per-CPU ratio, configured
+limit, and whether the host will be used or skipped. A staging or SSH failure
 before a valid result marker cleans that host's staging directory and moves to
 the next host while the shared remote operation budget remains. The first host
 that returns a valid completed pytest marker (pass or fail) provides the
@@ -116,7 +118,7 @@ to have that path.
 | `pytest_remote` | `false` | Enables SSH execution for agent acceptance checks and contest harvest roots. |
 | `pytest_remote_host` | empty | SSH destination, such as `user@host`. Empty means local execution. |
 | `pytest_remote_tmp` | `/tmp` | Parent directory for unique remote workspaces. It is RAM-backed only if the remote host mounts it that way. |
-| `pytest_remote_max_load_per_cpu` | `0.75` | Maximum accepted remote 1-minute load average divided by logical CPU count. Higher load causes local fallback. |
+| `pytest_remote_max_load_per_cpu` | `0.75` | Maximum accepted remote 1-minute load average divided by logical CPU count. For example, `1.95` permits a load average nearly twice the logical CPU count; lower it (for example to `0.75`) to skip hosts earlier. |
 | `pytest_remote_python` | `python3` | Remote interpreter path or command name. |
 | `pytest_remote_activate` | empty | Optional shell setup command run before pytest. |
 
@@ -152,8 +154,13 @@ when SSH is unavailable or the host is overloaded. The remote harvest command
 does not infer `pytest-timeout` availability from the local Python; the harvest
 budget remains its timeout guard on hp8.
 
-The operator-run `scripts/judge_epic_round.py --cross` phase is separate and
-continues to run locally; remote pytest does not intercept that script.
+The operator-run `scripts/judge_epic_round.py --cross` phase can use this same
+configured host pool for each isolated cross cell. It records the selected
+runner and host, skipped-host reasons, and artifact status in `cross.json`,
+`cross.md`, and the per-cell completion line. Use `--cross-local-only` to force
+the previous local execution path. `--jobs` controls cells in flight, not the
+number of pytest workers inside a cell; the configured remote load policy is
+applied independently to each cell.
 
 The remote workspace is a staged copy of the prepared task workspace (or the
 existing contest worktree). Absolute paths rooted inside that worktree are
@@ -178,6 +185,15 @@ created or removed directories are synchronized back to the local workspace.
 Python and pytest caches are excluded. The baseline file is stored beside the
 remote workspace, outside the test's working tree. A sync failure adds a
 warning but does not change pytest's result.
+
+For cross cells, the returned delta is then saved before scratch cleanup under
+`<cross-out>/cross-artifacts/<cell-id>/`. Created and modified files are stored
+there with their relative paths preserved; `manifest.json`
+lists those paths plus deleted files and directory changes. Local cells use
+the same layout, so their outputs can be compared byte-for-byte with remote
+cells. The model worktrees are not changed. `--cross-provider NAME` selects one
+entry's test row while keeping all implementation columns, which is useful for
+a short local/remote parity check; omit it for the full matrix.
 
 ## When it helps
 

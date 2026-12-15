@@ -145,6 +145,7 @@ def _repo(root: Path) -> tuple[Path, str]:
     _write(root / "epic-tasks" / "158-cross.md", _TICKET)
     _write(root / "pkg" / "__init__.py", "")
     _write(root / "pkg" / "mod.py", _MOD_BASE)
+    _write(root / "pkg" / "remove-me.txt", "present before tests\n")
     _write(root / "tests" / "test_base.py", _TEST_BASE)
     # An empty root conftest puts the repo root on sys.path, so copied tests can import pkg.mod.
     _write(root / "conftest.py", "")
@@ -647,6 +648,124 @@ def test_two_jobs_leave_the_same_matrix_and_nothing_behind(trees, tmp_path, scra
     shape = lambda d: [(c["tests"], c["code"], c["passed"], c["total"], c["kinds"]) for c in d["cells"]]
     assert shape(one) == shape(two)
     assert sorted(p.name for p in scratch_tmp.iterdir()) == []
+
+
+@pytest.mark.parametrize("runner", ["local", "remote"])
+def test_test_file_deltas_are_saved_for_local_and_remote_cells(tmp_path, runner):
+    """Generated, modified and deleted files survive cell cleanup in the same format."""
+    repo, base = _repo(tmp_path / "repo")
+    entry = _entry(repo, base, tmp_path, "writer")
+    test_file = entry / "tests" / "test_artifact_delta.py"
+    _write(test_file, r"""\
+from pathlib import Path
+
+def test_write_and_delete_files():
+    Path('pkg/remove-me.txt').unlink()
+    Path('pkg/generated').mkdir()
+    Path('pkg/generated/report.bin').write_bytes(b'\x00report\xff')
+    Path('pkg/mod.py').write_text('modified by test\n', encoding='utf-8')
+""")
+    _git(entry, "add", "tests/test_artifact_delta.py")
+    output = tmp_path / f"cross-{runner}"
+
+    settings = None
+    executor_factory = None
+    if runner == "remote":
+        from types import SimpleNamespace
+
+        from tools.contest.remote_pytest import RemotePytestSettings
+
+        settings = RemotePytestSettings(enabled=True, host="fake", hosts=(
+            SimpleNamespace(alias="fake", host="fake", remote_tmp="/tmp",
+                            max_load_per_cpu=1.0, remote_python=sys.executable,
+                            remote_activate=""),))
+
+        class FakeExecutor:
+            def __init__(self, **_kwargs):
+                pass
+
+            def run_pytest_in_directory(self, command, cwd, task_id):
+                proc = subprocess.run(["bash", "-o", "pipefail", "-c", command],
+                                      cwd=cwd, capture_output=True, text=True, timeout=60)
+                result = type("Result", (), {})()
+                result.exit_code = proc.returncode
+                result.stdout, result.stderr = proc.stdout, proc.stderr
+                result._remote_host_label = "fake-vm"
+                return result
+
+        executor_factory = FakeExecutor
+
+    data = judge.cross_tests(
+        [("writer", str(entry))], base, jobs=1, workers=0, out_dir=str(output),
+        log=lambda *_: None, remote_settings=settings, executor_factory=executor_factory)
+    cell = _cell(data, "writer", "writer")
+    artifact = cell["artifacts"]
+    assert cell["passed"] == 1 and cell["total"] == 1
+    assert artifact["status"] == "ok"
+    cell_dir = Path(artifact["path"])
+    manifest = json.loads((cell_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["changed_or_created"] == ["pkg/generated/report.bin", "pkg/mod.py"]
+    assert manifest["deleted"] == ["pkg/remove-me.txt"]
+    assert (cell_dir / "pkg/generated/report.bin").read_bytes() == b"\x00report\xff"
+    assert (cell_dir / "pkg/mod.py").read_text(encoding="utf-8") == "modified by test\n"
+    assert not (entry / "pkg/generated").exists()
+    assert (entry / "pkg/remove-me.txt").read_text(encoding="utf-8") == "present before tests\n"
+    if runner == "remote":
+        assert cell["execution"]["runner"] == "remote"
+        assert cell["execution"]["host"] == "fake-vm"
+    else:
+        assert cell["execution"]["runner"] == "local"
+
+
+def test_cross_local_only_bypasses_remote_executor(trees, tmp_path):
+    """The local-only override does not construct an executor."""
+    base, _repo_path, ts = trees
+
+    def forbidden(**_kwargs):
+        raise AssertionError("remote executor should be bypassed")
+
+    from tools.contest.remote_pytest import RemotePytestSettings
+
+    settings = RemotePytestSettings(enabled=True, host="unused")
+    result = judge.cross_tests(ts[:1], base, jobs=4, workers=0,
+                               out_dir=str(tmp_path / "local-only"), log=lambda *_: None,
+                               remote_settings=settings, local_only=True,
+                               executor_factory=forbidden)
+    assert result["cells"]
+    assert all(c["execution"]["runner"] == "local" for c in result["cells"])
+    assert all(c["execution"]["mode"] == "local-only" for c in result["cells"])
+
+
+def test_remote_cross_does_not_assume_local_pytest_timeout_plugin(tmp_path):
+    """The executor timeout bounds remote pytest without sending local-only flags."""
+    from types import SimpleNamespace
+
+    from tools.contest.remote_pytest import RemotePytestSettings
+
+    seen = {}
+
+    class CaptureExecutor:
+        def __init__(self, **_kwargs):
+            pass
+
+        def run_pytest_in_directory(self, command, cwd, task_id):
+            seen["command"] = command
+            result = type("Result", (), {})()
+            result.exit_code, result.stdout, result.stderr = 0, "1 passed in 0.1s\n", ""
+            result._remote_host_label = "vm1"
+            return result
+
+    settings = RemotePytestSettings(enabled=True, host="fake", hosts=(
+        SimpleNamespace(alias="vm1", host="fake", remote_tmp="/tmp",
+                        max_load_per_cpu=1.0, remote_python=sys.executable,
+                        remote_activate=""),))
+    rc, out, _err, execution = judge._run_cross_pytest(
+        tmp_path, ["tests/test_a.py"], str(tmp_path / ".pytest_basetemp"), 30, 3,
+        remote_settings=settings, executor_factory=CaptureExecutor)
+    assert rc == 0 and "1 passed" in out
+    assert "--timeout" not in seen["command"]
+    assert "-n 3" in seen["command"]
+    assert execution["runner"] == "remote" and execution["host"] == "vm1"
 
 
 def test_a_test_that_never_ends_is_ended_at_the_cell_timeout_and_leaves_no_process(trees, tmp_path, scratch_tmp):

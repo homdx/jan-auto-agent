@@ -56,10 +56,12 @@ keeps its CLI and its stdout/CSV bytes.
 import argparse
 import configparser
 import csv
+import hashlib
 import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -78,6 +80,11 @@ if str(REPO_ROOT) not in sys.path:
 from tools.contest.gates import (  # noqa: E402
     judge_worktree,
     ticket_for_round,
+)
+from tools.auto.executor import make_executor  # noqa: E402
+from tools.contest.remote_pytest import (  # noqa: E402
+    RemotePytestSettings,
+    load_remote_pytest_settings,
 )
 
 #: The scripts dir, so the claims phase reuses `claim_diff`'s and `claim_vote`'s own code
@@ -291,6 +298,95 @@ def _copy_tests(entry, files, dest, label):
     return out
 
 
+_CROSS_ARTIFACT_IGNORED = {
+    ".git", ".agent", ".pytest_cache", ".pytest_basetemp", ".cell_tmp",
+    "__pycache__", ".mypy_cache",
+    ".tox", ".venv", "venv", "node_modules",
+}
+
+
+def _cross_artifact_snapshot(root):
+    """Inventory test-relevant regular files and directories below *root*.
+
+    Keep this exclusion list aligned with the remote pytest executor: caches and
+    environment trees are implementation noise, while reports and other files
+    written by a test are part of the result.
+    """
+    root = Path(root)
+    files, dirs = {}, set()
+    for current, names, filenames in os.walk(root, followlinks=False):
+        names[:] = [name for name in names
+                    if name not in _CROSS_ARTIFACT_IGNORED
+                    and not (Path(current) / name).is_symlink()]
+        for name in names:
+            path = Path(current) / name
+            dirs.add(path.relative_to(root).as_posix())
+        for name in filenames:
+            path = Path(current) / name
+            if name.endswith((".pyc", ".pyo")) or path.is_symlink():
+                continue
+            try:
+                info = path.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if path.is_file():
+                files[path.relative_to(root).as_posix()] = [
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode & 0o777,
+                ]
+    return {"files": files, "dirs": dirs}
+
+
+def _save_cross_artifact_delta(root, before, out_dir, cell_id):
+    """Persist a cell's file delta before its scratch workspace is removed.
+
+    Remote execution first syncs its file delta back into *root* through the
+    shared Executor path. Taking the same snapshot around local execution then
+    makes both modes produce the same inspectable artifact layout.
+    """
+    if not out_dir:
+        return {"path": "", "status": "not-requested", "changed": [],
+                "changed_or_created": [],
+                "deleted": [], "created_dirs": [], "deleted_dirs": []}
+    root = Path(root)
+    after = _cross_artifact_snapshot(root)
+    old_files, new_files = before["files"], after["files"]
+    changed = sorted(path for path, state in new_files.items()
+                     if old_files.get(path) != state)
+    deleted = sorted(set(old_files) - set(new_files))
+    old_dirs, new_dirs = before["dirs"], after["dirs"]
+    created_dirs = sorted(new_dirs - old_dirs)
+    deleted_dirs = sorted(old_dirs - new_dirs)
+    cell_dir = Path(out_dir) / "cross-artifacts" / cell_id
+    try:
+        cell_dir.mkdir(parents=True, exist_ok=True)
+        for rel in created_dirs:
+            (cell_dir / rel).mkdir(parents=True, exist_ok=True)
+        for rel in changed:
+            source = root / rel
+            destination = cell_dir / rel
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+        manifest = {
+            "cell_id": cell_id,
+            "changed": changed,
+            "changed_or_created": changed,
+            "deleted": deleted,
+            "created_dirs": created_dirs,
+            "deleted_dirs": deleted_dirs,
+            "files_dir": ".",
+        }
+        (cell_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return {"path": str(cell_dir), "status": "ok", **{
+            key: manifest[key] for key in ("changed", "changed_or_created", "deleted",
+                                            "created_dirs", "deleted_dirs")}}
+    except OSError as exc:
+        return {"path": str(cell_dir), "status": f"warning: {exc}",
+                "changed": changed,
+                "changed_or_created": changed, "deleted": deleted,
+                "created_dirs": created_dirs, "deleted_dirs": deleted_dirs}
+
+
 def _run(cmd, cwd, timeout, env=None):
     """*cmd* in *cwd*, bounded to *timeout* s: `(rc, stdout, stderr)`.
 
@@ -361,6 +457,60 @@ def _run_pytest(code_root, files, basetemp, timeout, workers=CROSS_WORKERS):
     cell_tmp = os.path.join(code_root, ".cell_tmp")
     os.makedirs(cell_tmp, exist_ok=True)
     return _run(cmd, code_root, timeout, env={**os.environ, "TMPDIR": cell_tmp})
+
+
+def _run_cross_pytest(code_root, files, basetemp, timeout, workers,
+                      remote_settings=None, local_only=False, executor_factory=None):
+    """Run one cell locally or through the configured remote pytest executor.
+
+    The executor copies remote file changes and deletions back into *code_root*
+    before returning. `_save_cross_artifact_delta` then records the same delta
+    for either runner before the cell scratch tree is removed.
+    """
+    settings = remote_settings or RemotePytestSettings()
+    if local_only or not settings.enabled:
+        rc, out, err = _run_pytest(code_root, files, basetemp, timeout, workers)
+        return rc, out, err, {
+            "runner": "local", "host": "", "skipped_hosts": [],
+            "mode": "local-only" if local_only else "remote-disabled",
+        }
+
+    argv = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--tb=short",
+            "-rfE", "--basetemp", basetemp]
+    if workers > 0 and importlib.util.find_spec("xdist") is not None:
+        argv += ["-n", str(workers)]
+    # Do not infer remote plugin availability from the local interpreter.
+    # Executor's outer timeout bounds preflight, transfer, and pytest on the VM.
+    argv += list(files)
+    factory = executor_factory or make_executor
+    executor = factory(
+        base_dir=Path(code_root), timeout_sec=float(timeout), python_bin=sys.executable,
+        pytest_serial=False, pytest_remote=True, pytest_remote_hosts=settings.hosts,
+        pytest_remote_host=settings.host, pytest_remote_tmp=settings.remote_tmp,
+        pytest_remote_max_load_per_cpu=settings.max_load_per_cpu,
+        pytest_remote_python=settings.remote_python,
+        pytest_remote_activate=settings.remote_activate,
+    )
+    result = executor.run_pytest_in_directory(
+        shlex.join(argv), cwd=code_root, task_id="cross-" + Path(code_root).name)
+    output = result.stdout or ""
+    error = result.stderr or ""
+    fell_back = "pytest retried locally" in (output + "\n" + error).casefold()
+    host = getattr(result, "_remote_host_label", "") or getattr(result, "_remote_host", "")
+    runner = "local-fallback" if fell_back else ("remote" if host else "local")
+    diagnostic = output + "\n" + error
+    skipped = [list(item) if isinstance(item, tuple) else item
+               for item in (getattr(result, "_remote_skipped", []) or [])]
+    match = re.search(r"remote pytest hosts unavailable \((.*?)\); pytest retried locally",
+                      diagnostic, flags=re.DOTALL | re.IGNORECASE)
+    if match and not skipped:
+        skipped = [part.strip() for part in match.group(1).split("; ") if part.strip()]
+    return result.exit_code, output, error, {
+        "runner": runner, "host": host, "skipped_hosts": skipped,
+        "mode": "configured-remote",
+        "preflights": getattr(result, "_remote_preflight", []),
+        "artifact_sync_warning": getattr(result, "_remote_artifact_error", ""),
+    }
 
 
 def _counts(out):
@@ -473,7 +623,17 @@ def _cell_str(cell):
     return f"{cell['passed']}/{cell['total']}"
 
 
-def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, workers):
+def _cross_cell_id(p_name, i_name):
+    """Stable, filesystem-safe ID unique to the provider/implementation pair."""
+    pair = f"{p_name}\0{i_name}"
+    digest = hashlib.sha256(pair.encode("utf-8")).hexdigest()
+    return f"{_slug(p_name)}-on-{_slug(i_name)}-{digest}"
+
+
+def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, workers,
+                out_dir=None, remote_settings=None, local_only=False,
+                executor_factory=None, remote_pytest_settings=None,
+                cross_local_only=None):
     """One cell, P's tests on I's code. A dict; never raises.
 
     `total` is `None` for a cell that could not be run at all — a ref git
@@ -481,6 +641,10 @@ def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, work
     which. Those read as `n/a` and are not classified, because there was no
     run to classify.
     """
+    if remote_pytest_settings is not None:
+        remote_settings = remote_pytest_settings
+    if cross_local_only is not None:
+        local_only = bool(cross_local_only)
     # The scratch dir name avoids xcross-, which a test of another entry may sweep (rc 127).
     scratch = tempfile.mkdtemp(prefix=f"judgecell-{_slug(p_name)}-{_slug(i_name)}-")
     basetemp = os.path.join(scratch, ".pytest_basetemp")
@@ -492,22 +656,47 @@ def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, work
         if not copied:
             return {"passed": None, "total": None, "failures": [],
                     "note": "none of P's changed test files was readable"}
-        rc, out, err = _run_pytest(scratch, copied, basetemp, cell_timeout, workers)
+        artifact_before = _cross_artifact_snapshot(scratch)
+        rc, out, err, execution = _run_cross_pytest(
+            scratch, copied, basetemp, cell_timeout, workers,
+            remote_settings=remote_settings, local_only=local_only,
+            executor_factory=executor_factory)
         passed, total = _counts(out)
         fails = _pair(_fails(out), out)
         if passed is None and not fails and rc not in (124, 127):
             # No verdict (e.g. a worker died before collecting): retry once in a clean basetemp before calling the cell n/a.
             shutil.rmtree(basetemp, ignore_errors=True)
             rc, out, err = _run_pytest(scratch, copied, basetemp, cell_timeout, workers)
+            execution = dict(execution)
+            execution["retry"] = "local clean-basetemp retry after missing pytest summary"
+            if execution.get("runner") == "remote":
+                execution["runner"] = "remote-then-local-retry"
             passed, total = _counts(out)
             fails = _pair(_fails(out), out)
+        artifacts = _save_cross_artifact_delta(
+            scratch, artifact_before, out_dir, _cross_cell_id(p_name, i_name))
+        remote_sync_warning = next((line.strip() for line in (err or "").splitlines()
+                                    if line.startswith("[remote pytest artifact warning]")), "")
+        remote_sync_warning = remote_sync_warning or execution.get("artifact_sync_warning", "")
+        if remote_sync_warning:
+            artifacts["status"] = f"warning: {remote_sync_warning}"
+            artifacts["remote_sync_warning"] = remote_sync_warning
+        execution.setdefault("skipped_hosts", [])
+        cell_fields = {
+            "runner": "remote" if execution.get("runner") == "remote" else "local",
+            "selected_host": execution.get("host", ""),
+            "skipped_hosts": execution.get("skipped_hosts", []),
+            "artifact_sync": "warning" if str(artifacts.get("status", "")).startswith("warning:")
+            else "ok",
+        }
         if passed is None and not fails:
             why = (err or out or "").strip().splitlines()
             return {"passed": None, "total": None, "failures": [],
-                    "note": f"pytest rc {rc}: {(why[-1] if why else 'no output')[:200]}"}
+                    "note": f"pytest rc {rc}: {(why[-1] if why else 'no output')[:200]}",
+                    "artifacts": artifacts, "execution": execution, **cell_fields}
         return {"passed": passed, "total": total if total is not None else len(fails),
                 "failures": [{"node": n, "line": l} for n, l in fails],
-                "note": ""}
+                "note": "", "artifacts": artifacts, "execution": execution, **cell_fields}
     except Exception as e:  # a cell that dies still reports, the run keeps going
         return {"passed": None, "total": None, "failures": [],
                 "note": f"{type(e).__name__}: {e}"}
@@ -679,6 +868,25 @@ def _render_markdown(providers, impls, by, base, ideal, ticket=None, round_no=No
     lines.append("")
     lines.extend(_render_leads(_leads(providers, impls, by), md=True))
     lines.append("")
+    lines.append("## Execution and artifacts")
+    lines.append("")
+    lines.append("| tests | code | runner | host | skipped hosts | artifact status | artifact path |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+    for provider in providers:
+        for implementation in impls:
+            cell = by[(provider[0], implementation[0])]
+            execution = cell.get("execution", {})
+            artifacts = cell.get("artifacts", {})
+            lines.append("| " + " | ".join((
+                provider[0], implementation[0], execution.get("runner", "local"),
+                execution.get("host", "") or "—",
+                "; ".join(
+                    f"{item[0]}: {item[1]}" if isinstance(item, (list, tuple)) and len(item) == 2
+                    else str(item) for item in execution.get("skipped_hosts", [])) or "—",
+                artifacts.get("status", "not-recorded"),
+                artifacts.get("path", "") or "—",
+            )) + " |")
+    lines.append("")
     lines.append("## Failures")
     lines.append("")
     detail = _render_failures_md(providers, impls, by)
@@ -692,15 +900,15 @@ def _render_markdown(providers, impls, by, base, ideal, ticket=None, round_no=No
 
 def cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOUT,
                 workers=CROSS_WORKERS, out_dir=None, round_no=None, ticket=None,
-                log=_say):
+                log=_say, remote_settings=None, local_only=False,
+                executor_factory=None, provider=None):
     """Run every entry's own tests against every implementation, and print the matrix.
 
     *trees* is `[(name, path)]`, *base* the ref every entry started from and
     *ideal* an optional candidate-ideal ref. Rows are the entries that added
     or changed test files, columns are every entry plus the base plus the
-    ideal. Each cell runs in its own scratch copy of the code, with its own
-    basetemp, and both are deleted before the next cell: nothing lands in an
-    entry's worktree and nothing is left behind.
+    ideal. Each cell runs in its own scratch copy. Its test-produced file delta
+    is saved below ``cross-artifacts/<cell-id>`` before scratch cleanup.
 
     Cells run one at a time — the box runs one suite at a time — unless
     *jobs* says otherwise. Writes `<out_dir>/cross.json` and `cross.md` when
@@ -710,7 +918,9 @@ def cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOUT
     try:
         return _cross_tests(trees, base, ideal=ideal, jobs=jobs,
                             cell_timeout=cell_timeout, workers=workers,
-                            out_dir=out_dir, round_no=round_no, ticket=ticket, log=log)
+                            out_dir=out_dir, round_no=round_no, ticket=ticket, log=log,
+                            remote_settings=remote_settings, local_only=local_only,
+                            executor_factory=executor_factory, provider=provider)
     except Exception as e:  # the cross phase never takes the run down with it
         log(f"cross: the phase did not finish — {type(e).__name__}: {e}")
         return {"round": round_no, "ticket": ticket, "base": base, "ideal": ideal,
@@ -773,14 +983,15 @@ def _cross_empty(impls, skipped, base, ideal, out_dir, round_no, ticket, log):
 
 def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOUT,
                  workers=CROSS_WORKERS, out_dir=None, round_no=None, ticket=None,
-                 log=_say):
+                 log=_say, remote_settings=None, local_only=False,
+                 executor_factory=None, provider=None):
     repos = [p for _, p in trees if os.path.isdir(os.path.join(str(p), ".git"))
              or os.path.exists(os.path.join(str(p), ".git"))]
 
     providers = []
     for name, path in trees:
         files = changed_tests(path, base)
-        if files:
+        if files and (provider is None or name == provider):
             providers.append((name, str(path), files))
 
     impls = [(name, "HEAD", str(path)) for name, path in trees]
@@ -805,6 +1016,17 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
 
     log(f"\nCross — every entry's own tests, run on every implementation "
         f"(cells: {len(providers)} × {len(impls)})")
+    remote_settings = remote_settings or RemotePytestSettings()
+    if local_only:
+        log("cross: local-only mode; remote pytest is bypassed")
+    elif remote_settings.enabled:
+        labels = [host.alias or host.host for host in remote_settings.hosts]
+        log("cross: configured remote pytest pool" +
+            (f" ({', '.join(labels)})" if labels else f" ({remote_settings.host})"))
+    elif remote_settings.config_error:
+        log(f"cross: remote configuration unavailable: {remote_settings.config_error}; using local pytest")
+    else:
+        log("cross: remote pytest disabled or no usable host; using local pytest")
     if not providers:
         return _cross_empty(impls, skipped, base, ideal, out_dir, round_no, ticket, log)
 
@@ -814,12 +1036,40 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
 
     def _done(pn, in_, cell):
         cells.append((pn, in_, cell))
-        log(f"  [{len(cells)}/{total}] {pn} on {in_}: {_cell_str(cell)}")
+        artifacts = cell.get("artifacts", {})
+        artifact_note = ""
+        if artifacts.get("status") == "ok":
+            artifact_note = f"; artifacts {artifacts.get('path')}"
+        elif str(artifacts.get("status", "")).startswith("warning:"):
+            artifact_note = f"; artifact sync {artifacts['status']}"
+        execution = cell.get("execution", {})
+        runner_note = execution.get("runner", "local")
+        if execution.get("host"):
+            runner_note += f" {execution['host']}"
+        preflights = execution.get("preflights", [])
+        measured = [
+            f"{check.get('host')}: {check['load_1m']:.2f}/{check['logical_cpus']}="
+            f"{check['load_per_cpu']:.2f} per CPU (limit {check['limit']:.2f}, "
+            f"{check.get('decision')})"
+            for check in preflights if check.get("load_per_cpu") is not None
+        ]
+        if measured:
+            runner_note += " (preflight: " + "; ".join(measured) + ")"
+        if execution.get("skipped_hosts"):
+            skipped_text = "; ".join(
+                f"{item[0]}: {item[1]}" if isinstance(item, (list, tuple)) and len(item) == 2
+                else str(item) for item in execution["skipped_hosts"])
+            runner_note += " (skipped: " + skipped_text + ")"
+        if execution.get("retry"):
+            runner_note += "; " + execution["retry"]
+        log(f"  [{len(cells)}/{total}] {pn} on {in_}: {_cell_str(cell)} "
+            f"[{runner_note}]{artifact_note}")
 
     if jobs and jobs > 1:
         with ThreadPoolExecutor(max_workers=jobs) as ex:
             futs = [(p[0], i[0], ex.submit(_cross_cell, p[0], p[1], p[2], i[0], i[1], i[2],
-                                           cell_timeout, workers))
+                                           cell_timeout, workers, out_dir, remote_settings,
+                                           local_only, executor_factory))
                     for p in providers for i in impls]
             for pn, in_, f in futs:
                 _done(pn, in_, f.result())
@@ -827,7 +1077,8 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
         for p in providers:
             for i in impls:
                 _done(p[0], i[0], _cross_cell(p[0], p[1], p[2], i[0], i[1], i[2],
-                                              cell_timeout, workers))
+                                              cell_timeout, workers, out_dir, remote_settings,
+                                              local_only, executor_factory))
 
     by = {(pn, in_): c for pn, in_, c in cells}
 
@@ -864,6 +1115,8 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
             "nothing_crossed": False,
             "cells": [{"tests": pn, "code": in_, "passed": c["passed"], "total": c["total"],
                        "note": c["note"], "kinds": c["kinds"],
+                       "artifacts": c.get("artifacts", {}),
+                       "execution": c.get("execution", {"runner": "local"}),
                        "failures": c["failures"]}
                       for pn, in_, c in cells]}
 
@@ -1465,6 +1718,10 @@ def main():
     ap.add_argument("--csv", default=None, help="also write the scorecard here")
     ap.add_argument("--cross", action="store_true",
                     help="run every entry's own tests against every implementation")
+    ap.add_argument("--cross-local-only", action="store_true",
+                    help="run cross cells locally without the configured remote pytest pool")
+    ap.add_argument("--cross-provider", default=None, metavar="NAME",
+                    help="cross only this entry's test row (implementation columns remain all entries)")
     ap.add_argument("--ideal", default=None, metavar="REF",
                     help="a candidate-ideal ref the cross matrix also scores against")
     ap.add_argument("--jobs", type=int, default=1, metavar="N",
@@ -1535,7 +1792,10 @@ def main():
         out_dir = a.cross_out or os.path.join("contest-out", f"{a.round:02d}")
         data = cross_tests(trees, a.base, ideal=a.ideal, jobs=a.jobs,
                            cell_timeout=a.cell_timeout, out_dir=out_dir,
-                           round_no=a.round, ticket=name)
+                           round_no=a.round, ticket=name,
+                           remote_settings=(RemotePytestSettings() if a.cross_local_only
+                                            else load_remote_pytest_settings()),
+                           local_only=a.cross_local_only, provider=a.cross_provider)
         crossed = not data.get("nothing_crossed", False)
 
     claims_status = "off"

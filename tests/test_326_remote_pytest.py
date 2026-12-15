@@ -170,7 +170,9 @@ def test_host_at_the_limit_proceeds_remotely(tmp_path, monkeypatch):
     assert r.passed and r.exit_code == 0
 
 
-def test_host_below_threshold_proceeds_remotely(tmp_path, monkeypatch):
+def test_host_below_threshold_proceeds_remotely_and_logs_preflight(tmp_path, monkeypatch, caplog):
+    import logging
+
     ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp")
     monkeypatch.setattr(ex, "_remote_preflight", lambda *a, **k: (2.0, 8))   # 0.25
     staged, cleaned = [], []
@@ -178,12 +180,18 @@ def test_host_below_threshold_proceeds_remotely(tmp_path, monkeypatch):
     monkeypatch.setattr(ex, "_remote_run_process",
                         lambda *a, **k: _remote_exit(0, out="collected 1 item\n"))
     monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: cleaned.append(a))
-    r = ex.run(_task_ok())
+    with caplog.at_level(logging.INFO, logger="tools.auto.executor"):
+        r = ex.run(_task_ok())
     assert len(staged) == 1
     assert len(cleaned) == 1
     assert r.passed and r.exit_code == 0
     assert "collected 1 item" in r.stdout
     assert _REMOTE_RC_MARKER not in r.stdout   # sentinel stripped from reported output
+    assert [item["phase"] for item in r._remote_preflight] == ["staging"]
+    assert all(item["python_check"] == "passed" for item in r._remote_preflight)
+    assert all(item["load_per_cpu"] == 0.25 for item in r._remote_preflight)
+    assert "staging preflight" in caplog.text
+    assert "load 2.00 / 8 CPUs = 0.25 per CPU (limit 0.75)" in caplog.text
 
 
 # ── 3. preflight failure / unusable load data → local fallback ────────────────
@@ -1256,7 +1264,10 @@ def test_327_all_hosts_overloaded_runs_locally_once_with_reason(tmp_path, monkey
                        pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
     local = []
 
+    preflighted = []
+
     def preflight(workspace, task_id, timeout):
+        preflighted.append(ex._pytest_remote_host)
         return (8.0, 8)                     # overloaded for both hosts
 
     monkeypatch.setattr(ex, "_remote_preflight", preflight)
@@ -1273,6 +1284,75 @@ def test_327_all_hosts_overloaded_runs_locally_once_with_reason(tmp_path, monkey
     # The fallback names each skipped candidate and why.
     assert "vm1" in combined and "vm2" in combined
     assert "remote host overloaded" in combined
+    assert preflighted == ["hp8.local", "hp9.local"]
+    assert [(item["host"], item["decision"]) for item in r._remote_preflight] == [
+        ("vm1", "skip"), ("vm2", "skip")
+    ]
+
+
+def test_327_overloaded_hp8_and_unavailable_hp_uz_fall_back_locally(tmp_path, monkeypatch):
+    """An overloaded first VM and unreachable second VM never start remote pytest."""
+    ex = make_executor(_repo(tmp_path), pytest_remote=True,
+                       pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
+    preflighted, staged, remote_runs, local = [], [], [], []
+
+    def preflight(workspace, task_id, timeout):
+        host = ex._pytest_remote_host
+        preflighted.append(host)
+        if host == "hp8.local":
+            return (32.0, 16)  # load 2.0 per CPU exceeds vm1's configured 0.75
+        return None  # hp-uz.local is unreachable
+
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage",
+                        lambda *a, **k: staged.append(ex._pytest_remote_host))
+    monkeypatch.setattr(ex, "_remote_run_process",
+                        lambda *a, **k: remote_runs.append(ex._pytest_remote_host))
+    monkeypatch.setattr(ex, "_execute_local_pytest",
+                        lambda command, *, cwd, task_id:
+                        local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
+
+    result = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+
+    assert result.passed
+    assert preflighted == ["hp8.local", "hp9.local"]
+    assert staged == [] and remote_runs == []
+    assert len(local) == 1
+    assert "vm1: remote host overloaded" in result.stdout
+    assert "vm2: SSH preflight failed" in result.stdout
+    assert [(item["host"], item["decision"]) for item in result._remote_preflight] == [
+        ("vm1", "skip"), ("vm2", "skip")
+    ]
+
+
+def test_327_next_pytest_invocation_rechecks_hosts_after_local_fallback(tmp_path, monkeypatch):
+    ex = make_executor(_repo(tmp_path), pytest_remote=True,
+                       pytest_remote_hosts=(_pool_vm1(), _pool_vm2()))
+    preflighted, local = [], []
+
+    def preflight(workspace, task_id, timeout):
+        host = ex._pytest_remote_host
+        preflighted.append(host)
+        # Both hosts are busy on the first pytest invocation, then vm1 clears.
+        return (8.0, 8) if len(preflighted) <= 2 else (1.0, 8)
+
+    monkeypatch.setattr(ex, "_remote_preflight", preflight)
+    monkeypatch.setattr(ex, "_remote_stage", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_remote_run_process", lambda *a, **k: _remote_exit(0))
+    monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
+    monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
+    monkeypatch.setattr(ex, "_execute_local_pytest",
+                        lambda command, *, cwd, task_id:
+                        local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
+
+    first = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
+    second = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T2")
+
+    assert first.passed and "retried locally" in first.stdout
+    assert first._remote_preflight[0]["decision"] == "skip"
+    assert second.passed and second._remote_host_label == "vm1"
+    assert preflighted == ["hp8.local", "hp9.local", "hp8.local"]
+    assert len(local) == 1
 
 
 def test_327_remote_budget_is_shared_across_candidates(tmp_path, monkeypatch):

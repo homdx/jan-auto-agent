@@ -158,7 +158,7 @@ _REMOTE_ARTIFACT_BASELINE = ".jan_remote_pytest_baseline.json"
 _REMOTE_ARTIFACT_RESULT = ".jan_remote_pytest_result.json"
 _REMOTE_ARTIFACT_BASELINE_SCRIPT = r"""
 import json, os, stat, sys
-ignored = {".git", ".agent", ".pytest_cache", "__pycache__", ".mypy_cache", ".tox", ".venv", "venv", "node_modules"}
+ignored = {".git", ".agent", ".pytest_cache", ".pytest_basetemp", ".cell_tmp", "__pycache__", ".mypy_cache", ".tox", ".venv", "venv", "node_modules"}
 manifest = sys.argv[1]
 files = {}
 dirs_seen = []
@@ -184,7 +184,7 @@ with open(manifest, "w", encoding="utf-8") as stream:
 _REMOTE_ARTIFACT_SYNC_SCRIPT = r"""
 import io, json, os, stat, sys, tarfile
 baseline_name, result_name = sys.argv[1:3]
-ignored = {".git", ".agent", ".pytest_cache", "__pycache__", ".mypy_cache", ".tox", ".venv", "venv", "node_modules"}
+ignored = {".git", ".agent", ".pytest_cache", ".pytest_basetemp", ".cell_tmp", "__pycache__", ".mypy_cache", ".tox", ".venv", "venv", "node_modules"}
 def inventory():
     files = {}
     dirs_found = []
@@ -2087,6 +2087,7 @@ class Executor:
             return max(0.0, deadline - time.monotonic())
 
         skipped: list[tuple[str, str]] = []
+        preflights: list[dict] = []
         last_remote: "ExecutionResult | None" = None
         for host in hosts:
             label = host.alias or host.host or "remote host"
@@ -2096,7 +2097,13 @@ class Executor:
                 break
             decision, value, attempt = self._try_remote_host(
                 command, workspace, task_id, host, remaining_budget)
+            # Keep checks for successful, overloaded, and unavailable hosts so
+            # both remote results and local fallbacks show the full decision path.
+            host_preflights = getattr(self, "_last_remote_preflight", [])
+            preflights.extend(host_preflights)
             if decision == "done":
+                value._remote_preflight = preflights
+                value._remote_skipped = list(skipped)
                 return value
             skipped.append((label, value))
             if attempt is not None and (attempt.stdout or attempt.stderr):
@@ -2110,10 +2117,16 @@ class Executor:
             detail,
         )
         result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
-        return self._with_remote_diagnostic(
+        result = self._with_remote_diagnostic(
             result, f"remote pytest hosts unavailable ({detail}); pytest retried locally",
             remote=last_remote,
         )
+        result._remote_skipped = list(skipped)
+        result._remote_preflight = preflights
+        result._remote_copied = []
+        result._remote_deleted = []
+        result._remote_artifact_error = ""
+        return result
 
     def _try_remote_host(self, command: str, workspace: Path, task_id: str, host,
                          remaining_budget: Callable) -> "tuple[str, str | ExecutionResult, ExecutionResult | None]":
@@ -2131,33 +2144,66 @@ class Executor:
         """
         self._use_host(host)
         label = host.alias or host.host or "remote host"
-        # 1. Preflight: load-per-CPU ratio decides remote vs local for this host.
-        load = None
-        preflight_timeout = remaining_budget()
-        if preflight_timeout is None or preflight_timeout > 0:
-            try:
-                load = self._remote_preflight(workspace, task_id, preflight_timeout)
-            except KeyboardInterrupt:
-                raise
-            except Exception as exc:  # preflight failures are infrastructure failures
-                logger.warning("_run_remote_pytest: %s preflight failed: %s", label, exc)
-                load = None
-        ratio = None
-        if load is not None:
-            loadavg, nproc = load
-            if nproc and loadavg is not None:
-                ratio = loadavg / nproc
-        if load is None:
-            reason = "SSH preflight failed or returned unusable load data"
-        elif ratio is None:
-            reason = "SSH preflight returned unusable load data"
-        elif ratio > host.max_load_per_cpu:
-            reason = (f"remote host overloaded (load {load[0]:.2f} / {load[1]} CPUs = "
-                      f"{ratio:.2f} > {host.max_load_per_cpu:.2f})")
-        else:
-            reason = ""
+        # Probe each candidate once per pytest invocation, before staging. The
+        # next queued pytest invocation probes the pool again with fresh load.
+        preflights = []
+        self._last_remote_preflight = preflights
+
+        def check_host_load(phase: str) -> tuple[str, dict]:
+            load = None
+            preflight_timeout = remaining_budget()
+            if preflight_timeout is not None and preflight_timeout <= 0:
+                reason = f"remote operation budget expired before {phase} load check"
+            else:
+                try:
+                    load = self._remote_preflight(workspace, task_id, preflight_timeout)
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:  # preflight failures are infrastructure failures
+                    logger.warning("_run_remote_pytest: %s %s preflight failed: %s",
+                                   label, phase, exc)
+                if load is None:
+                    reason = "SSH preflight failed or returned unusable load data"
+                else:
+                    loadavg, nproc = load
+                    ratio = loadavg / nproc if nproc > 0 else None
+                    if ratio is None:
+                        reason = "SSH preflight returned unusable load data"
+                    elif ratio > host.max_load_per_cpu:
+                        reason = (f"remote host overloaded before {phase} (load {loadavg:.2f} / "
+                                  f"{nproc} CPUs = {ratio:.2f} > "
+                                  f"{host.max_load_per_cpu:.2f})")
+                    else:
+                        reason = ""
+            check = {
+                "phase": phase,
+                "host": label,
+                "destination": host.host,
+                "python": host.remote_python,
+                "python_check": "passed" if load is not None else "unverified",
+                "load_1m": load[0] if load is not None else None,
+                "logical_cpus": load[1] if load is not None else None,
+                "load_per_cpu": (load[0] / load[1]) if load is not None and load[1] > 0 else None,
+                "limit": host.max_load_per_cpu,
+                "decision": "use" if not reason else "skip",
+                "reason": reason,
+            }
+            preflights.append(check)
+            if load is None:
+                logger.info("_run_remote_pytest: %s %s preflight: Python %r/load unavailable; %s",
+                            label, phase, host.remote_python, reason)
+            else:
+                logger.info(
+                    "_run_remote_pytest: %s %s preflight: Python %r executable; "
+                    "load %.2f / %d CPUs = %.2f per CPU (limit %.2f) — %s",
+                    label, phase, host.remote_python, load[0], load[1],
+                    check["load_per_cpu"], host.max_load_per_cpu,
+                    "starting" if not reason else f"skipping ({reason})",
+                )
+            return reason, check
+
+        reason, _initial_preflight = check_host_load("staging")
         if reason:
-            logger.info("_run_remote_pytest: %s: %s — skipping host", label, reason)
             return ("skip", reason, None)
 
         # 2. Unique per-invocation remote staging directory on this host.
@@ -2244,6 +2290,10 @@ class Executor:
         result.traceback = _extract_traceback(result.stderr)
         result.command = _redact_command(command)
         result._remote_host_label = label
+        result._remote_preflight = preflights
+        result._remote_copied = list(copied)
+        result._remote_deleted = list(deleted)
+        result._remote_artifact_error = copy_error
         logger.info("_run_remote_pytest: %s remote pytest rc=%s", label, rc)
         return ("done", result, None)
 
