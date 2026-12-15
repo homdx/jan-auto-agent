@@ -408,6 +408,10 @@ class Executor:
         # profiles (or duck-typed objects with the same attributes); when
         # empty, the single scalar host above is a one-host pool.
         pytest_remote_hosts: tuple = (),
+        # Cross-judge cells opt in to preflighting the whole pool and selecting
+        # the least-loaded eligible host. Other remote pytest callers preserve
+        # the configured failover order.
+        pytest_remote_least_loaded: bool = False,
     ) -> None:
         self._base_dir      = Path(base_dir).resolve()
         self._workspace_root = (
@@ -436,6 +440,7 @@ class Executor:
             self._pytest_remote_max_load_per_cpu, self._pytest_remote_python,
             self._pytest_remote_activate,
         )
+        self._pytest_remote_least_loaded = bool(pytest_remote_least_loaded)
         # The addopts scan is cached per repo, since the regression loop re-runs the executor after each commit (RUN-3).
         self._xdist_pool_requested: Optional[bool] = None
 
@@ -2060,9 +2065,11 @@ class Executor:
     def _run_remote_pytest(self, command: str, workspace: Path, task_id: str) -> ExecutionResult:
         """Run *command* (a pytest acceptance command) on the configured SSH hosts.
 
-        RUN-327: the configured hosts are tried in the order written. A host
-        whose own preflight reports it overloaded or unavailable is logged and
-        skipped; a staging/SSH transport failure before a valid completed
+        RUN-327: normally the configured hosts are tried in the order written.
+        Judge callers can opt into preflighting the whole pool and trying
+        eligible hosts from lowest to highest load per CPU. A host whose
+        preflight reports it overloaded or unavailable is logged and skipped;
+        a staging/SSH transport failure before a valid completed
         pytest result cleans that host's unique staging directory and moves on
         to the next host while the shared remote operation budget remains. The
         first host that returns a valid completed pytest marker (pass or fail)
@@ -2089,18 +2096,48 @@ class Executor:
         skipped: list[tuple[str, str]] = []
         preflights: list[dict] = []
         last_remote: "ExecutionResult | None" = None
-        for host in hosts:
+        candidates = [(host, None) for host in hosts]
+        if self._pytest_remote_least_loaded:
+            eligible = []
+            for index, host in enumerate(hosts):
+                label = host.alias or host.host or "remote host"
+                left = remaining_budget()
+                if left is not None and left <= 0:
+                    reason = "remote operation budget expired before this host was preflighted"
+                    check = self._record_remote_preflight(host, None, reason)
+                else:
+                    check = self._preflight_remote_host(
+                        host, workspace, task_id, remaining_budget)
+                    reason = check["reason"]
+                preflights.append(check)
+                if reason:
+                    skipped.append((label, reason))
+                else:
+                    # Stable sorting preserves config order for equal load.
+                    eligible.append((check["load_per_cpu"], index, host, check))
+            candidates = [(host, check) for _ratio, _index, host, check in sorted(eligible)]
+            if candidates:
+                logger.info(
+                    "_run_remote_pytest: least-loaded host order: %s",
+                    ", ".join(f"{host.alias or host.host} ({check['load_per_cpu']:.2f}/CPU)"
+                              for host, check in candidates),
+                )
+
+        for host, preflight_check in candidates:
             label = host.alias or host.host or "remote host"
             left = remaining_budget()
             if left is not None and left <= 0:
-                skipped.append((label, "remote operation budget expired before this host was tried"))
+                if not any(alias == label for alias, _reason in skipped):
+                    skipped.append((label, "remote operation budget expired before this host was tried"))
                 break
             decision, value, attempt = self._try_remote_host(
-                command, workspace, task_id, host, remaining_budget)
+                command, workspace, task_id, host, remaining_budget,
+                preflight_check=preflight_check)
             # Keep checks for successful, overloaded, and unavailable hosts so
             # both remote results and local fallbacks show the full decision path.
-            host_preflights = getattr(self, "_last_remote_preflight", [])
-            preflights.extend(host_preflights)
+            if not self._pytest_remote_least_loaded:
+                host_preflights = getattr(self, "_last_remote_preflight", [])
+                preflights.extend(host_preflights)
             if decision == "done":
                 value._remote_preflight = preflights
                 value._remote_skipped = list(skipped)
@@ -2128,8 +2165,68 @@ class Executor:
         result._remote_artifact_error = ""
         return result
 
+    def _preflight_remote_host(self, host, workspace: Path, task_id: str,
+                               remaining_budget: Callable) -> dict:
+        """Probe one host and return its load decision without staging it."""
+        self._use_host(host)
+        label = host.alias or host.host or "remote host"
+        timeout = remaining_budget()
+        if timeout is not None and timeout <= 0:
+            reason = "remote operation budget expired before staging load check"
+            load = None
+        else:
+            try:
+                load = self._remote_preflight(workspace, task_id, timeout)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                logger.warning("_run_remote_pytest: %s staging preflight failed: %s", label, exc)
+                load = None
+            if load is None:
+                reason = "SSH preflight failed or returned unusable load data"
+            else:
+                loadavg, nproc = load
+                ratio = loadavg / nproc if nproc > 0 else None
+                if ratio is None:
+                    reason = "SSH preflight returned unusable load data"
+                elif ratio > host.max_load_per_cpu:
+                    reason = (f"remote host overloaded before staging (load {loadavg:.2f} / "
+                              f"{nproc} CPUs = {ratio:.2f} > {host.max_load_per_cpu:.2f})")
+                else:
+                    reason = ""
+        return self._record_remote_preflight(host, load, reason)
+
+    @staticmethod
+    def _record_remote_preflight(host, load, reason: str) -> dict:
+        label = host.alias or host.host or "remote host"
+        check = {
+            "phase": "staging",
+            "host": label,
+            "destination": host.host,
+            "python": host.remote_python,
+            "python_check": "passed" if load is not None else "unverified",
+            "load_1m": load[0] if load is not None else None,
+            "logical_cpus": load[1] if load is not None else None,
+            "load_per_cpu": (load[0] / load[1]) if load is not None and load[1] > 0 else None,
+            "limit": host.max_load_per_cpu,
+            "decision": "use" if not reason else "skip",
+            "reason": reason,
+        }
+        if load is None:
+            logger.info("_run_remote_pytest: %s staging preflight: Python %r/load unavailable; %s",
+                        label, host.remote_python, reason)
+        else:
+            logger.info(
+                "_run_remote_pytest: %s staging preflight: Python %r executable; "
+                "load %.2f / %d CPUs = %.2f per CPU (limit %.2f) — %s",
+                label, host.remote_python, load[0], load[1], check["load_per_cpu"],
+                host.max_load_per_cpu, "eligible" if not reason else f"skipping ({reason})",
+            )
+        return check
+
     def _try_remote_host(self, command: str, workspace: Path, task_id: str, host,
-                         remaining_budget: Callable) -> "tuple[str, str | ExecutionResult, ExecutionResult | None]":
+                         remaining_budget: Callable, *,
+                         preflight_check: dict | None = None) -> "tuple[str, str | ExecutionResult, ExecutionResult | None]":
         """Run *command* on one configured SSH host (RUN-327).
 
         Returns ``("done", ExecutionResult, None)`` when the host returned a
@@ -2144,67 +2241,17 @@ class Executor:
         """
         self._use_host(host)
         label = host.alias or host.host or "remote host"
-        # Probe each candidate once per pytest invocation, before staging. The
-        # next queued pytest invocation probes the pool again with fresh load.
+        # Balanced judge runs preflighted every host before dispatch. Ordinary
+        # remote pytest keeps its current one-host-at-a-time failover behavior.
         preflights = []
         self._last_remote_preflight = preflights
-
-        def check_host_load(phase: str) -> tuple[str, dict]:
-            load = None
-            preflight_timeout = remaining_budget()
-            if preflight_timeout is not None and preflight_timeout <= 0:
-                reason = f"remote operation budget expired before {phase} load check"
-            else:
-                try:
-                    load = self._remote_preflight(workspace, task_id, preflight_timeout)
-                except KeyboardInterrupt:
-                    raise
-                except Exception as exc:  # preflight failures are infrastructure failures
-                    logger.warning("_run_remote_pytest: %s %s preflight failed: %s",
-                                   label, phase, exc)
-                if load is None:
-                    reason = "SSH preflight failed or returned unusable load data"
-                else:
-                    loadavg, nproc = load
-                    ratio = loadavg / nproc if nproc > 0 else None
-                    if ratio is None:
-                        reason = "SSH preflight returned unusable load data"
-                    elif ratio > host.max_load_per_cpu:
-                        reason = (f"remote host overloaded before {phase} (load {loadavg:.2f} / "
-                                  f"{nproc} CPUs = {ratio:.2f} > "
-                                  f"{host.max_load_per_cpu:.2f})")
-                    else:
-                        reason = ""
-            check = {
-                "phase": phase,
-                "host": label,
-                "destination": host.host,
-                "python": host.remote_python,
-                "python_check": "passed" if load is not None else "unverified",
-                "load_1m": load[0] if load is not None else None,
-                "logical_cpus": load[1] if load is not None else None,
-                "load_per_cpu": (load[0] / load[1]) if load is not None and load[1] > 0 else None,
-                "limit": host.max_load_per_cpu,
-                "decision": "use" if not reason else "skip",
-                "reason": reason,
-            }
+        if preflight_check is None:
+            check = self._preflight_remote_host(host, workspace, task_id, remaining_budget)
             preflights.append(check)
-            if load is None:
-                logger.info("_run_remote_pytest: %s %s preflight: Python %r/load unavailable; %s",
-                            label, phase, host.remote_python, reason)
-            else:
-                logger.info(
-                    "_run_remote_pytest: %s %s preflight: Python %r executable; "
-                    "load %.2f / %d CPUs = %.2f per CPU (limit %.2f) — %s",
-                    label, phase, host.remote_python, load[0], load[1],
-                    check["load_per_cpu"], host.max_load_per_cpu,
-                    "starting" if not reason else f"skipping ({reason})",
-                )
-            return reason, check
-
-        reason, _initial_preflight = check_host_load("staging")
-        if reason:
-            return ("skip", reason, None)
+        else:
+            check = preflight_check
+        if check["decision"] != "use":
+            return ("skip", check["reason"], None)
 
         # 2. Unique per-invocation remote staging directory on this host.
         remote_dir = self._remote_unique_dir(task_id)
@@ -2999,6 +3046,7 @@ def make_executor(
     pytest_remote_python: str = "python3",
     pytest_remote_activate: str = "",
     pytest_remote_hosts: tuple = (),
+    pytest_remote_least_loaded: bool = False,
 ) -> Executor:
     """Create and return an :class:`Executor` with the given configuration.
 
@@ -3038,6 +3086,9 @@ def make_executor(
         327: the ordered remote host pool (a sequence of
         :class:`RemotePytestHost`). When non-empty it wins over the scalar
         single-host settings; empty keeps the legacy one-host behaviour.
+    pytest_remote_least_loaded:
+        Preflight the complete pool and try eligible hosts in ascending
+        load-per-CPU order. Enabled for cross-judge cells; off by default.
     """
     return Executor(
         base_dir       = base_dir,
@@ -3053,4 +3104,5 @@ def make_executor(
         pytest_remote_python = pytest_remote_python,
         pytest_remote_activate = pytest_remote_activate,
         pytest_remote_hosts = pytest_remote_hosts,
+        pytest_remote_least_loaded = pytest_remote_least_loaded,
     )

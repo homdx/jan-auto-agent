@@ -490,6 +490,7 @@ def _run_cross_pytest(code_root, files, basetemp, timeout, workers,
         pytest_remote_max_load_per_cpu=settings.max_load_per_cpu,
         pytest_remote_python=settings.remote_python,
         pytest_remote_activate=settings.remote_activate,
+        pytest_remote_least_loaded=True,
     )
     result = executor.run_pytest_in_directory(
         shlex.join(argv), cwd=code_root, task_id="cross-" + Path(code_root).name)

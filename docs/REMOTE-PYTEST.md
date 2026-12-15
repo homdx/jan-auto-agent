@@ -64,8 +64,9 @@ python = /opt/project-b/venv/bin/python3
 activate = source /opt/project-b/venv/bin/activate
 ```
 
-The hosts are tried in the order written. Each host's configured Python and
-load are checked once before staging for that pytest invocation. The log records
+For normal remote pytest commands, hosts are tried in the order written. Each
+host's configured Python and load are checked once before staging for that
+pytest invocation. The log records
 the Python check, load average, logical CPU count, load-per-CPU ratio, configured
 limit, and whether the host will be used or skipped. A staging or SSH failure
 before a valid result marker cleans that host's staging directory and moves to
@@ -79,6 +80,17 @@ own thresholds. A missing profile, duplicate alias, malformed threshold, or
 profile without a host fails open to local pytest with a configuration
 diagnostic. With `pytest_remote_hosts` absent, the scalar settings above form a
 one-host pool.
+
+The cross-judge matrix uses the same host profiles with a load-aware selector:
+before staging a cell, it preflights every configured VM, skips unavailable or
+overloaded hosts, then tries eligible hosts from lowest to highest load per
+CPU. Equal loads keep the configured order. If no host is eligible, or eligible
+hosts fail before returning a valid pytest result, the cell runs locally. This
+preflight also checks SSH access and the configured Python. An unreachable VM
+is skipped for that cell and the pool is checked afresh for the next cell, so a
+VM that comes back after reboot can be selected later. This selector is limited
+to cross-judge cells; normal remote pytest commands retain the ordered behavior
+described above.
 
 To verify that **each** configured profile actually runs pytest remotely, use
 the name-independent [remote pytest smoke test](kilo-contest/REMOTE-PYTEST-SMOKE-TEST.md)

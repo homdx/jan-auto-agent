@@ -745,8 +745,8 @@ def test_remote_cross_does_not_assume_local_pytest_timeout_plugin(tmp_path):
     seen = {}
 
     class CaptureExecutor:
-        def __init__(self, **_kwargs):
-            pass
+        def __init__(self, **kwargs):
+            seen["executor_kwargs"] = kwargs
 
         def run_pytest_in_directory(self, command, cwd, task_id):
             seen["command"] = command
@@ -765,6 +765,7 @@ def test_remote_cross_does_not_assume_local_pytest_timeout_plugin(tmp_path):
     assert rc == 0 and "1 passed" in out
     assert "--timeout" not in seen["command"]
     assert "-n 3" in seen["command"]
+    assert seen["executor_kwargs"]["pytest_remote_least_loaded"] is True
     assert execution["runner"] == "remote" and execution["host"] == "vm1"
 
 
