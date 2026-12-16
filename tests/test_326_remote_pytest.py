@@ -842,6 +842,39 @@ def test_remote_timeout_budget_is_shared_across_phases(tmp_path, monkeypatch):
     assert copyback_timeouts == [pytest.approx(5)]
 
 
+@pytest.mark.parametrize("elapsed", [4.0, 10.0])
+def test_remote_fallback_uses_only_remaining_budget(tmp_path, monkeypatch, elapsed):
+    """A failed remote attempt must not restart the local pytest timeout."""
+    import tools.auto.executor as executor_module
+
+    ex = make_executor(_repo(tmp_path), pytest_remote=True, pytest_remote_host="ssh@hp",
+                       timeout_sec=10)
+    now = [100.0]
+    monkeypatch.setattr(executor_module.time, "monotonic", lambda: now[0])
+
+    def failed_attempt(*args, **kwargs):
+        now[0] += elapsed
+        return "skip", "remote pytest timed out", None
+
+    monkeypatch.setattr(ex, "_try_remote_host", failed_attempt)
+    monkeypatch.setattr(ex, "_preflight_remote_host",
+                        lambda *a, **k: {"decision": "use", "reason": ""})
+    calls = []
+
+    def execute(command, **kwargs):
+        calls.append(kwargs.get("_timeout"))
+        return ExecutionResult(exit_code=0)
+
+    monkeypatch.setattr(ex, "_execute", execute)
+    result = ex._run_remote_pytest("python -m pytest", tmp_path, "T1")
+    if elapsed < 10:
+        assert calls == [pytest.approx(10 - elapsed)]
+        assert result.exit_code == 0
+    else:
+        assert calls == []
+        assert result.timed_out
+
+
 # ── 10. unique remote dirs and independent cleanup ────────────────────────────
 
 def test_concurrent_runs_get_distinct_remote_dirs(tmp_path):
@@ -1108,7 +1141,7 @@ def test_327_empty_pool_and_no_host_degrades_to_local(tmp_path, monkeypatch):
     # No configured host at all → the same pytest command runs locally.
     local = []
     monkeypatch.setattr(ex, "_execute_local_pytest",
-                        lambda command, *, cwd, task_id:
+                        lambda command, *, cwd, task_id, _timeout=None:
                         local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
     r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
     assert len(local) == 1
@@ -1246,7 +1279,7 @@ def test_327_valid_failure_on_first_host_stops_failover(tmp_path, monkeypatch):
     monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
     monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
     monkeypatch.setattr(ex, "_execute_local_pytest",
-                        lambda command, *, cwd, task_id:
+                        lambda command, *, cwd, task_id, _timeout=None:
                         local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
     r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
 
@@ -1273,7 +1306,7 @@ def test_327_all_hosts_overloaded_runs_locally_once_with_reason(tmp_path, monkey
     monkeypatch.setattr(ex, "_remote_preflight", preflight)
     monkeypatch.setattr(ex, "_remote_stage", lambda *a, **k: None)
     monkeypatch.setattr(ex, "_execute_local_pytest",
-                        lambda command, *, cwd, task_id:
+                        lambda command, *, cwd, task_id, _timeout=None:
                         local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
     r = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
 
@@ -1409,7 +1442,7 @@ def test_judge_balanced_pool_falls_back_locally_when_all_hosts_are_overloaded(tm
     monkeypatch.setattr(ex, "_remote_stage",
                         lambda *a, **k: staged.append(ex._pytest_remote_host))
     monkeypatch.setattr(ex, "_execute_local_pytest",
-                        lambda command, *, cwd, task_id:
+                        lambda command, *, cwd, task_id, _timeout=None:
                         local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
 
     result = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
@@ -1445,7 +1478,7 @@ def test_judge_rechecks_unavailable_host_on_later_cell(tmp_path, monkeypatch):
     monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
     monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
     monkeypatch.setattr(ex, "_execute_local_pytest",
-                        lambda command, *, cwd, task_id:
+                        lambda command, *, cwd, task_id, _timeout=None:
                         local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
 
     first = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "cell-1")
@@ -1498,7 +1531,7 @@ def test_327_overloaded_hp8_and_unavailable_hp_uz_fall_back_locally(tmp_path, mo
     monkeypatch.setattr(ex, "_remote_run_process",
                         lambda *a, **k: remote_runs.append(ex._pytest_remote_host))
     monkeypatch.setattr(ex, "_execute_local_pytest",
-                        lambda command, *, cwd, task_id:
+                        lambda command, *, cwd, task_id, _timeout=None:
                         local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
 
     result = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")
@@ -1531,7 +1564,7 @@ def test_327_next_pytest_invocation_rechecks_hosts_after_local_fallback(tmp_path
     monkeypatch.setattr(ex, "_remote_copy_back_outputs", lambda *a, **k: ([], [], ""))
     monkeypatch.setattr(ex, "_remote_cleanup", lambda *a, **k: None)
     monkeypatch.setattr(ex, "_execute_local_pytest",
-                        lambda command, *, cwd, task_id:
+                        lambda command, *, cwd, task_id, _timeout=None:
                         local.append(command) or ExecutionResult(exit_code=0, task_id=task_id))
 
     first = ex._run_remote_pytest("python -m pytest tests -q", tmp_path, "T1")

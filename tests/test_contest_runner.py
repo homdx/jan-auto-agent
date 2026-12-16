@@ -1654,6 +1654,19 @@ def test_the_terminal_branch_commits_a_dirty_stall_and_harvests_it(tmp_path):
     assert entry["commit"] == run.commit
 
 
+def test_deadline_commit_enters_harvesting_before_validation(tmp_path):
+    """A finished agent is shown as harvesting while its saved work is checked."""
+    sb = Sandbox(tmp_path)
+    work_dirty_ready(str(sb.ws("agent-a").path), "")
+    with _BenchFake({"turns": [{"events": [], "idle": False}]}) as fake:
+        harness = Harness(sb, fake, _stall_config())
+        run = harness.go()
+    assert run.deadline_commit
+    assert run.state is AgentState.READY
+    assert AgentState.HARVESTING in harness.transitions
+    assert harness.transitions.index(AgentState.HARVESTING) < harness.transitions.index(AgentState.READY)
+
+
 def test_a_clean_stall_is_untouched_by_the_deadline_commit(tmp_path, monkeypatch):
     """A `STALLED` turn with a clean worktree: no commit, no row, no harvest and
     no `deadline_commit` key anywhere — the pre-KC-41 path byte for byte. A

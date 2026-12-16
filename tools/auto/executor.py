@@ -608,7 +608,7 @@ class Executor:
         return self._execute_local_pytest(command, cwd=worktree, task_id=task_id)
 
     def _execute_local_pytest(self, command: str, *, cwd: Path,
-                              task_id: str) -> ExecutionResult:
+                              task_id: str, _timeout: float | None = None) -> ExecutionResult:
         """Run local pytest through Bash with ``pipefail`` on POSIX hosts.
 
         A common test command pipes pytest through ``tail`` for readable
@@ -621,7 +621,7 @@ class Executor:
             shell_command = command
         else:
             shell_command = f"bash -o pipefail -c {shlex.quote(command)}"
-        result = self._execute(shell_command, cwd=cwd, task_id=task_id)
+        result = self._execute(shell_command, cwd=cwd, task_id=task_id, _timeout=_timeout)
         result.command = _redact_command(command)
         return result
 
@@ -2149,13 +2149,23 @@ class Executor:
         # Every configured host was skipped — run locally once and say which
         # candidates were skipped and why.
         detail = "; ".join(f"{alias}: {reason}" for alias, reason in skipped)
-        logger.info(
-            "_run_remote_pytest: no remote host completed the run (%s) — running pytest locally",
-            detail,
-        )
-        result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id)
+        left = remaining_budget()
+        if left is not None and left <= 0:
+            logger.info("_run_remote_pytest: budget exhausted before local fallback (%s)", detail)
+            result = ExecutionResult(exit_code=124, timed_out=True, task_id=task_id,
+                                     command=_redact_command(command),
+                                     stderr="pytest operation budget exhausted before local fallback")
+            fallback_note = "pytest operation budget exhausted; local fallback not started"
+        else:
+            logger.info(
+                "_run_remote_pytest: no remote host completed the run (%s) — running pytest locally",
+                detail,
+            )
+            result = self._execute_local_pytest(command, cwd=workspace, task_id=task_id,
+                                                _timeout=left)
+            fallback_note = "pytest retried locally"
         result = self._with_remote_diagnostic(
-            result, f"remote pytest hosts unavailable ({detail}); pytest retried locally",
+            result, f"remote pytest hosts unavailable ({detail}); {fallback_note}",
             remote=last_remote,
         )
         result._remote_skipped = list(skipped)

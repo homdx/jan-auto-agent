@@ -5811,6 +5811,9 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                     if above:
                         # Stray processes are reaped before the harvest reads the tree (KC-48).
                         _record_reaped(run, spec.name, ws.path)
+                        # The model's turn has ended. Report the runner's queue and
+                        # tests while validating even a deadline-created commit.
+                        transition(AgentState.HARVESTING, note="tests on" if run_tests else "tests off")
                         verdict = _harvest(ws, ticket_path, run_tests, config,
                                            remote_pytest_settings=remote_pytest_settings)
                         turn["harvest"] = {
