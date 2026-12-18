@@ -24,6 +24,7 @@ Standard library only; the git call below goes through this repo's own
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import re
 import signal
@@ -34,6 +35,9 @@ import time
 from pathlib import Path
 
 from tools.git_run import run_git
+from tools.host_load import log_local_pytest_load, log_pytest_elapsed
+
+_log = logging.getLogger(__name__)
 
 __all__ = [
     "BRIDGE",
@@ -249,6 +253,17 @@ def _links_into_tests(cwd, root) -> bool:
 
 
 def _pytest(cwd, *args, budget: float = 0.0) -> subprocess.CompletedProcess:
+    """Run a local harvest root and record its load and exit status."""
+    task = "harvest:" + ",".join(map(str, args))
+    log_local_pytest_load(_log, task)
+    started = time.monotonic()
+    result = _run_local_pytest(cwd, *args, budget=budget)
+    log_pytest_elapsed(_log, "local", time.monotonic() - started, result.returncode)
+    _log.info("local harvest pytest completed: task=%s exit=%d", task, result.returncode)
+    return result
+
+
+def _run_local_pytest(cwd, *args, budget: float = 0.0) -> subprocess.CompletedProcess:
     """Run one pytest root, optionally bounded by the harvest's wall-clock budget.
 
     `budget <= 0` is today's direct `subprocess.run` — no session, no clock, the

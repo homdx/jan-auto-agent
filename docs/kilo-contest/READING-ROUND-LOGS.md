@@ -175,3 +175,40 @@ For example, the log line `harvest pytest dispatched to local fallback (exit
 prove why remote was skipped. Check the runner capture first, then the matching
 agent's records and session ID; do not infer the cause from a separate agent or
 a different pytest invocation.
+
+## 7. Summarize pytest hosts and load
+
+```bash
+python3 scripts/pytest_host_report.py /tmp/whatisee-0133
+python3 scripts/pytest_host_report.py /tmp/whatisee-0133 --runner-log /path/to/round.log
+python3 scripts/pytest_host_report.py /tmp/whatisee-0133 --runner-log /path/to/round.log --json
+```
+
+The round directory supplies agent dispatch results from `*/decisions.jsonl`.
+The captured runner log adds harvest results and remote preflight readings.
+A file can also be passed directly as the input. The Kilo server log usually
+lacks these runner messages. Automatic discovery checks `runner.log`,
+`contest.log`, and `round.log` in the round directory.
+
+Counts are completed pytest invocations, including failed invocations and
+local fallbacks. They are not counts of individual test cases. The time median
+uses pytest's printed summary where available, and `time n` shows how many
+summaries were available. Harvest dispatch lines do not include a duration.
+The load columns use the one-minute OS load average and load divided by logical
+CPU count. They are not CPU utilization percentages. The median includes all
+recorded preflight checks, including skipped remote hosts. `checks` is the
+number of load samples. Unrecorded values appear as a dash.
+
+Local executor runs and local harvest roots now log a load reading before
+pytest. This is diagnostic only and never changes scheduling or fallback.
+Kilo-owned commands run outside these paths when remote dispatch is disabled,
+so their local load is not captured here. Older logs cannot recover missing
+load readings.
+
+`pytest sum s` sums the pytest-reported durations available in agent decisions.
+`time n` shows their count. `exec sum s` sums elapsed execution times from
+the runner log, including SSH command overhead for remote executions.
+`exec n` shows how many executions were measured. These measurements include
+harvest runs. Remote staging and copy-back are outside the execution timer.
+Concurrent runs overlap, so host sums can exceed the round's elapsed time.
+Older logs lack execution timers and may contain only some pytest summaries.

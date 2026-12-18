@@ -107,6 +107,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from tools.agent_trace import tracer
+from tools.host_load import log_local_pytest_load, log_pytest_elapsed
 from tools.process_reap import stop_signals_held
 from tools.auto.utils import (   # RUN-3 / 326 remote pytest
     PYTEST_TOKENS, _basename, _command_word, is_pytest_command,
@@ -617,11 +618,14 @@ class Executor:
         runner, including for its infrastructure fallbacks; leave Windows
         shell behavior unchanged.
         """
+        log_local_pytest_load(logger, task_id)
         if os.name == "nt":
             shell_command = command
         else:
             shell_command = f"bash -o pipefail -c {shlex.quote(command)}"
+        started = time.monotonic()
         result = self._execute(shell_command, cwd=cwd, task_id=task_id, _timeout=_timeout)
+        log_pytest_elapsed(logger, "local", time.monotonic() - started, result.exit_code)
         result.command = _redact_command(command)
         return result
 
@@ -2300,6 +2304,7 @@ class Executor:
                                      stderr="remote pytest time budget expired before execution")
         else:
             try:
+                run_started = time.monotonic()
                 result = self._remote_run_process(argv, shell_cmd, cwd=workspace,
                                                   task_id=task_id, timeout=run_timeout,
                                                   marker=run_marker)
@@ -2322,6 +2327,7 @@ class Executor:
             return ("skip",
                     f"remote pytest failed before a valid result (rc={result.exit_code})",
                     result)
+        log_pytest_elapsed(logger, label, time.monotonic() - run_started, rc)
         # A valid completed pytest result (pass or fail) — cleanup, no retry.
         try:
             copied, deleted, copy_error = self._remote_copy_back_outputs(
