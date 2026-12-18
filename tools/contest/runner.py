@@ -281,7 +281,7 @@ RECENT_TOOLS = 8
 class _TestRunsLock:
     """The round's pytest lock, plus who is inside it and who is queued behind.
 
-    `_inner` is the mutual exclusion — one worktree's roots at a time. The
+    `_inner` bounds concurrent worktree roots. The
     bookkeeping is a dict under its own guard, so `turn["harvest"]` can carry
     `waited`, the heartbeat can say `HARVESTING (queued 12m, 2 ahead)` for a run
     that is still waiting and `HARVESTING (tests 3m)` for the one that holds the
@@ -292,10 +292,22 @@ class _TestRunsLock:
     """
 
     def __init__(self) -> None:
-        self._inner = threading.Lock()
+        self._limit = 1
+        self._inner = threading.Semaphore(self._limit)
         self._guard = threading.Lock()
         # Per agent: when it asked for the lock and when it got it; absent after it exits.
         self._entries: dict = {}
+
+    def configure(self, limit: int) -> None:
+        """Set the harvest limit before a round starts, while the lock is idle."""
+        limit = max(1, int(limit))
+        with self._guard:
+            if limit == self._limit:
+                return
+            if self._entries:
+                raise RuntimeError("cannot change harvest slots while harvests are active")
+            self._limit = limit
+            self._inner = threading.Semaphore(limit)
 
     def enter(self, agent: str = "") -> float:
         """Ask for the lock; the returned value is how long the wait took."""
@@ -317,7 +329,7 @@ class _TestRunsLock:
         """Leave the queue and give the lock back."""
         with self._guard:
             self._entries.pop(self._key(agent), None)
-        self._inner.release()
+            self._inner.release()
 
     def ahead(self, agent: str = "") -> int:
         """How many are in front of *agent*: the holder plus who asked before it."""
@@ -358,7 +370,7 @@ class _TestRunsLock:
         return count
 
 
-#: One worktree's pytest roots run at a time, since parallel suites are very slow (KC-50).
+#: Judge roots have a separate configurable cap, defaulting to one (KC-50).
 _TEST_RUNS_LOCK = _TestRunsLock()
 
 #: Git timeout per worktree for the heartbeat, short, since a late tick is not a failed one (KC-27).
@@ -6537,6 +6549,8 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
     check uses the events side alone and the line says `log ?`.
     """
     out_dir, ticket_path = Path(out_dir), Path(ticket_path)
+    _TEST_RUNS_LOCK.configure(getattr(config, "harvest_parallel_slots", 1))
+    _log.info("judge harvest parallel slots: %s", _TEST_RUNS_LOCK._limit)
     workspaces = list(workspaces)
     if carry is not None and resume is not None:
         raise ValueError("a leg starts from the leg before it or from a resumed state, not both")
@@ -6660,12 +6674,21 @@ def run_round(config: ContestConfig, round_no: int, ticket_path: Path, workspace
 def _lock_status(run: AgentRun) -> tuple | None:
     """The round's pytest lock, as this run sees it — or None when there is none.
 
-    `("queued", waited, ahead)` while it waits for the one pytest slot,
+    `("queued", waited, ahead)` while it waits for harvest or suite capacity,
     `("running", elapsed, 0)` while it holds it. Fail-open: an absent lock is no
     queue to report, and a resumed `state.json` cannot have had one.
     """
     try:
-        return _TEST_RUNS_LOCK.status(run.agent.name)
+        name = run.agent.name
+        status = _TEST_RUNS_LOCK.status(name)
+        if status and status[0] == "running":
+            try:
+                suite = _SUITE_SLOTS.status(f"{name}:harvest")
+            except (AttributeError, TypeError, ValueError):
+                suite = None
+            if suite and suite[0] in ("queued", "running"):
+                return suite
+        return status
     except (AttributeError, TypeError, ValueError):
         return None
 

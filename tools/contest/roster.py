@@ -115,6 +115,7 @@ CONTEST_KEYS = (
     "progress_every_sec",
     "kilo_silent_sec",
     "harvest_budget_sec",
+    "harvest_parallel_slots",
     "deadline_commit",
     "agent_suite_slots",
     "test_cache",
@@ -413,6 +414,8 @@ class ContestConfig:
     kilo_silent_sec: float = 600.0
     #: Wall-clock budget for one harvest's pytest roots (KC-57); 0 keeps it unbounded.
     harvest_budget_sec: int = 900
+    #: Concurrent judge harvests; 1 preserves the original serialized behavior.
+    harvest_parallel_slots: int = 1
     #: Commit a dirty tree of a stalled or errored turn, so it is harvested like any other (KC-41).
     deadline_commit: bool = True
     #: Whole pytest roots that may run at once, round-wide; 0 turns the queue off (KC-58).
@@ -866,6 +869,9 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
 
     # Suite slots: 0 means the queue is off; a negative count is refused (KC-58).
     agent_suite_slots = limit("agent_suite_slots", 1)
+    harvest_parallel_slots = limit("harvest_parallel_slots", 1)
+    if harvest_parallel_slots < 1:
+        raise RosterError("[contest] harvest_parallel_slots must be >= 1")
     test_cache_share = scalar("test_cache_share", "round")
     if test_cache_share not in ("round", "agent"):
         raise RosterError(f"[contest] test_cache_share must be round or agent, got {test_cache_share!r}")
@@ -959,6 +965,7 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
         # Absent is the 600 s default; negative or non-finite is 0 (off), and a bad key never raises (KC-81).
         kilo_silent_sec=_kilo_silent_sec(parser),
         harvest_budget_sec=max(0, limit("harvest_budget_sec", 900)),
+        harvest_parallel_slots=harvest_parallel_slots,
         deadline_commit=flag("deadline_commit", True),
         agent_suite_slots=agent_suite_slots,
         test_cache=flag("test_cache", False),
@@ -1045,5 +1052,22 @@ def load_roster(path, *, overlay=None, backend=None) -> ContestConfig:
     unread = [str(source) for source in sources if str(source) not in read]
     if unread:
         raise RosterError(f"roster source could not be read: {', '.join(unread)}")
+
+    # The shared executor setting is the default for harvest concurrency.
+    # Explicit contest settings and overlays retain their usual precedence.
+    if not parser.has_option("contest", "harvest_parallel_slots"):
+        agents_ini = roster.with_name("agents.ini")
+        if agents_ini.is_file():
+            executor = _new_parser()
+            try:
+                with agents_ini.open(encoding="utf-8-sig") as stream:
+                    executor.read_file(stream)
+            except (OSError, configparser.Error) as exc:
+                raise RosterError(f"cannot read {agents_ini}: {exc}") from exc
+            value = executor.get("executor", "harvest_parallel_slots", fallback=None)
+            if value is not None:
+                if not parser.has_section("contest"):
+                    parser.add_section("contest")
+                parser.set("contest", "harvest_parallel_slots", value)
 
     return _build(parser, backend)

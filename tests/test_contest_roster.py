@@ -1163,3 +1163,29 @@ def test_agent_suite_slots_and_agent_suite_max_sec_parse_and_default(tmp_path):
     for bad, default in (("agent_suite_slots = soon", 1), ("agent_suite_max_sec = soon", 900)):
         key = bad.split(" = ")[0]
         assert getattr(load_roster(write_ini(tmp_path, add_to_contest(MINIMAL, bad))), key) == default
+
+
+def test_harvest_parallel_slots_default_override_and_validation(tmp_path):
+    """Harvest slots default to one and accept a positive override."""
+    assert "harvest_parallel_slots" in CONTEST_KEYS
+    assert load_roster(write_ini(tmp_path, MINIMAL)).harvest_parallel_slots == 1
+    cfg = load_roster(write_ini(tmp_path, add_to_contest(MINIMAL, "harvest_parallel_slots = 3")))
+    assert cfg.harvest_parallel_slots == 3
+    for value in (0, -1):
+        with pytest.raises(RosterError, match="harvest_parallel_slots"):
+            load_roster(write_ini(tmp_path, add_to_contest(
+                MINIMAL, f"harvest_parallel_slots = {value}")))
+
+
+@pytest.mark.parametrize("comment", ["", " # parallel harvests", " ; parallel harvests"])
+def test_harvest_slots_use_executor_default_and_contest_overrides(tmp_path, comment):
+    """The shared executor default is overridden by explicit contest settings."""
+    path = write_ini(tmp_path, MINIMAL)
+    (tmp_path / "agents.ini").write_text(
+        f"[executor]\nharvest_parallel_slots = 3{comment}\n", encoding="utf-8")
+    assert load_roster(path).harvest_parallel_slots == 3
+    path.write_text(add_to_contest(MINIMAL, "harvest_parallel_slots = 2"), encoding="utf-8")
+    assert load_roster(path).harvest_parallel_slots == 2
+    (tmp_path / "contest.local.ini").write_text(
+        "[contest]\nharvest_parallel_slots = 4\n", encoding="utf-8")
+    assert load_roster(path).harvest_parallel_slots == 4

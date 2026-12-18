@@ -125,11 +125,33 @@ unknown key fails at load time with its name. Put local values in
 | `provider_retry_max_wait_sec`, `quota_patterns` | 300 | a reset further out than this on the first retry of a streak, a quota message, or a delay past four times this, ends the agent `ERROR provider_quota`; a later retry that only Kilo's own doubling pushed past it ends it `ERROR provider_unavailable` |
 | `harvest_budget_sec`, `deadline_commit` | 900, true | the harvest's clock; uncommitted work at the deadline is committed for the agent |
 | `agent_suite_slots`, `pytest_workers_*` | 1, auto | how many agents run pytest at once, and with how many workers |
+| `harvest_parallel_slots` | 1 | maximum concurrent judge harvests, from `agents.ini` `[executor]` |
 | `tmp_roots`, `deny_commands`, `ask_commands` | | the policy: paths allowed outside the worktree, commands always refused, commands sent to the gate |
 | `gate_llm_profile`, `draft_llm_profile` | | the profile sections for the gate and the drafter (keys in `contest.local.ini`) |
 | `variant` | highest | the reasoning variant of an agent that names none; `--variant` or `model@variant` |
 | `compact_at_percent`, `summary_at_percent` | 80, 90 | when a long session is compacted, and when a summary is asked for |
 | `out_dir`, `rounds_dir`, `workspace_kind` | contest-out, ../rounds, clone | where the output and the agents' checkouts go |
+
+To allow three judge harvests at once, set this in `agents.ini` before
+launching the round.
+
+```ini
+[executor]
+harvest_parallel_slots = 3
+```
+
+An explicit `[contest] harvest_parallel_slots` in `contest.ini` or
+`contest.local.ini` overrides the executor default. For example
+
+```ini
+[contest]
+harvest_parallel_slots = 2
+agent_suite_slots = 12
+```
+
+Each harvest also uses a suite slot when suite slots are enabled. The harvest
+limit defaults to 1 and must be positive. The runner logs the effective
+`judge harvest parallel slots` at the start of each leg.
 
 ---
 
