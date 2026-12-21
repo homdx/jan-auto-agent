@@ -2502,3 +2502,29 @@ def test_deny_commands_match_a_command_inside_a_compound_line(command, pattern):
 ])
 def test_deny_commands_leave_a_harmless_line_alone(command):
     assert policy_mod._deny_match(command, _DENY) is None
+
+
+def test_gate_recovers_from_retryable_provider_error_envelope(tmp_path, monkeypatch):
+    """The real completion adapter retries a 200/429 envelope before deciding."""
+    import io
+    import urllib.request
+    from tools.llm_stream import request_completion
+
+    replies = iter([
+        {"error": {"code": 429, "message": "rate limited"}},
+        {"choices": [{"message": {"content": json.dumps(ALLOW)}}]},
+    ])
+    calls, waits = [], []
+
+    def open_mock(*args, **kwargs):
+        calls.append(args[0])
+        return io.BytesIO(json.dumps(next(replies)).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", open_mock)
+    policy = Policy(make_config(), completion_fn=request_completion,
+                    clock=FakeClock(), sleep=waits.append)
+    decision = decide(policy, EXTERNAL_DIRECTORY_EVENT, tmp_path,
+                      tmp_roots=("/tmp/kilo/*",))
+    assert (decision.reply, decision.layer) == ("once", "gate")
+    assert len(calls) == 2
+    assert len(waits) == 1

@@ -2896,8 +2896,15 @@ def _stream_error_of(chunk) -> "tuple[str, int | None] | None":
         return None
     error = chunk.get("error")
     if isinstance(error, dict):
-        code = error.get("code")
-        code = code if isinstance(code, int) and not isinstance(code, bool) else None
+        code = None
+        for key in ("code", "status", "status_code"):
+            value = error.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                code = value
+                break
+            if isinstance(value, str) and value.isdigit():
+                code = int(value)
+                break
         message = None
         for key in ("message", "detail", "msg"):
             value = error.get(key)
@@ -3389,7 +3396,25 @@ def request_completion(url, headers, payload, timeout, stream=False, on_token=No
                 retry_after(msg, error_retry_wait_sec)
                 _read_attempt += 1
             else:
-                # Only read and parse are retried; a content-shape error reaches the caller at once.
+                # Some OpenAI-compatible gateways return HTTP 200 with an
+                # error envelope. Handle it before extracting choices, using
+                # the same status policy as an HTTP error. Unknown and
+                # permanent errors are reported without guessing or retrying.
+                provider_error = _stream_error_of(raw)
+                if provider_error is not None:
+                    message, code = provider_error
+                    message = " ".join(message.split())[:500]
+                    status = f"HTTP {code}" if code is not None else "unknown status"
+                    detail = f"provider error ({status}): {message}"
+                    used = _open_budget["used"] + _read_attempt
+                    if code is None or not _is_retryable_status(code) or used >= error_retries:
+                        raise RuntimeError(detail)
+                    msg = (f"{detail}, waiting {error_retry_wait_sec:.1f}s and retrying "
+                           f"(attempt {used + 1}/{error_retries})")
+                    retry_after(msg, error_retry_wait_sec)
+                    _open_budget["used"] += 1
+                    continue
+                # Other malformed content shapes remain non-retryable here.
                 text = _extract_content(raw, api_format)
                 # A blocking reply carries finish_reason and usage, so an empty reply is classifiable (RUN-9).
                 _notify_meta(on_meta, _response_meta(
