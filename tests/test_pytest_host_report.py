@@ -4,10 +4,11 @@ import json
 import logging
 import subprocess
 from collections import defaultdict
+from argparse import Namespace
 
 from scripts import pytest_host_report as report
 from tools import host_load
-from tools.contest import gates
+from tools.contest import cli, gates, pytest_report
 
 
 def test_decisions_and_runner_logs(tmp_path):
@@ -86,3 +87,57 @@ def test_local_harvest_logs_without_changing_result(monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
         assert gates._pytest(".", "tests") is expected
     assert "local harvest pytest completed: task=harvest:tests exit=1" in caplog.text
+
+
+def test_automatic_report_uses_events_and_leg_decisions(tmp_path):
+    leg = tmp_path / "round.1"
+    agent = leg / "agent"
+    agent.mkdir(parents=True)
+    (agent / "decisions.jsonl").write_text(json.dumps({
+        "layer": "remote-pytest",
+        "reason": "Contest runner executed this pytest command via remote host vm1; "
+                  "PASSED (exit 0). text\n\n3 passed in 2.00s",
+    }) + "\n", encoding="utf-8")
+    events = pytest_report.PytestEvents()
+    logger = logging.getLogger("test.pytest.events")
+    previous_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(events)
+    try:
+        logger.info("local pytest preflight: task=agent load 2.00 / 4 CPUs = 0.50 per CPU")
+        logger.info("local harvest pytest completed: task=harvest:tests exit=1")
+    finally:
+        logger.removeHandler(events)
+        logger.setLevel(previous_level)
+    out = tmp_path / "round"
+    pytest_report.write_report(out, events, [leg])
+    data = json.loads((out / "pytest-host-report.json").read_text())
+    assert data["vm1"]["passed"] == 1
+    assert data["local"]["failed"] == 1
+    assert data["local"]["median_load_per_cpu"] == 0.5
+    assert (out / "pytest-host-report.txt").is_file()
+    assert (out / "pytest-host-events.log").is_file()
+
+
+def test_report_failure_does_not_change_contest_exit(monkeypatch, tmp_path):
+    args = Namespace(resume=False)
+
+    def completed(parsed):
+        parsed._pytest_report_dir = tmp_path
+        parsed._pytest_report_legs = []
+        return 2
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cli, "_cmd_run", completed)
+    monkeypatch.setattr(pytest_report, "write_report", fail)
+    assert cli.cmd_run(args) == 2
+
+
+def test_missing_report_script_is_nonfatal(monkeypatch, tmp_path):
+    def fail(*args, **kwargs):
+        raise subprocess.TimeoutExpired("report", 60)
+
+    monkeypatch.setattr(pytest_report.subprocess, "run", fail)
+    pytest_report.write_report(tmp_path, pytest_report.PytestEvents())

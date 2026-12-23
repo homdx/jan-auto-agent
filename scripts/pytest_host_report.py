@@ -131,6 +131,8 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("path", type=Path, help="round output directory or captured runner log")
     parser.add_argument("--runner-log", type=Path, help="additional captured contest runner log")
+    parser.add_argument("--decisions-dir", type=Path, action="append", default=[],
+                        help="read agent decisions from this leg directory (repeatable)")
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
     args = parser.parse_args(argv)
     hosts = defaultdict(new_stats)
@@ -140,11 +142,12 @@ def main(argv=None):
                      args.path.parent if args.path.name == "kilo-serve.log"
                      and args.path.is_file() else None)
         if round_dir is not None:
-            decisions = sorted(round_dir.glob("*/decisions.jsonl"))
+            decisions = sorted({p for directory in (args.decisions_dir or [round_dir])
+                                for p in directory.glob("*/decisions.jsonl")})
             for path in decisions:
                 read_decisions(path, hosts)
             # Do not assume kilo-serve.log contains runner messages.
-            for name in ("runner.log", "contest.log", "round.log"):
+            for name in (() if args.runner_log else ("runner.log", "contest.log", "round.log")):
                 path = round_dir / name
                 if path.is_file():
                     logs.append(path)

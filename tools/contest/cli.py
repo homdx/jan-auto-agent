@@ -74,7 +74,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from tools.contest import context_memory, draft, export, gates, probe_memory
+from tools.contest import context_memory, draft, export, gates, probe_memory, pytest_report
 from tools.contest.backend import KiloBackend, OpenRouterBackend, drop_stale_kilo_file
 from tools.contest.kilo_client import (
     KiloClient,
@@ -2246,9 +2246,23 @@ def _dry_run(repo, result: Intake, config: ContestConfig, out_dir: Path, args, *
 
 def cmd_run(args: argparse.Namespace) -> int:
     """`_cmd_run`, with AR-3's base-only ticket copies removed when it returns."""
+    events = pytest_report.PytestEvents()
+    args._pytest_report_dir = None
+    root = logging.getLogger()
+    root.addHandler(events)
     try:
-        return _cmd_run(args)
+        result = _cmd_run(args)
+        report_dir = getattr(args, "_pytest_report_dir", None)
+        if report_dir is not None:
+            try:
+                pytest_report.write_report(report_dir, events, args._pytest_report_legs,
+                                           resume=getattr(args, "resume", False))
+            except Exception as exc:  # noqa: BLE001 — reporting must not change the result
+                logging.getLogger(__name__).warning("Could not write pytest host report: %s", exc)
+        return result
     finally:
+        root.removeHandler(events)
+        events.close()
         while _TEMP_TICKET_DIRS:
             shutil.rmtree(_TEMP_TICKET_DIRS.pop(), ignore_errors=True)
 
@@ -2418,6 +2432,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     prior: RoundState | None = None
     leg_records: dict = {}          # agent -> the leg records so far, newest first
     final_out = out_dir
+    completed_outs = []
     while True:
         leg_out = _leg_out_dir(out_dir, leg)
         leg_out.mkdir(parents=True, exist_ok=True)
@@ -2485,6 +2500,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             if agent_tmp_created:
                 shutil.rmtree(agent_tmp, ignore_errors=True)
         final_out = leg_out
+        completed_outs.append(leg_out)
         if not relay:
             break
 
@@ -2546,6 +2562,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     for patch in patches:
         print(f"patch: {patch}")
 
+    # Statistics run only after patch and summary exports have finished.
+    args._pytest_report_dir = final_out
+    args._pytest_report_legs = completed_outs if relay else []
     ready = sum(1 for run in state.agents if run.state is AgentState.READY)
     return EXIT_OK if ready else EXIT_NO_READY
 
