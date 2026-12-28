@@ -52,6 +52,10 @@ from tools.contest.gates import (
     run_tests_detail,
     _slow_tests,
 )
+from tools.contest.target_profile import (
+    TargetProfile,
+    TargetConfigError, run_profile_tests,
+)
 from tools.contest.workspace import Workspace
 from tools.git_run import run_git
 
@@ -401,6 +405,8 @@ def _any_root_ran(summary: str) -> bool:
     `links-to-tests` (only symlinks into `tests/`) did not run — when *every*
     root is one of those, nothing was scored and the run is not a pass.
     """
+    if summary in ("PASS", "FAIL", "TIMEOUT"):
+        return True
     for token in summary.split():
         _, _, status = token.partition(":")
         if status and status not in ("absent", "links-to-tests"):
@@ -456,12 +462,19 @@ def _uncommitted_reason(lines: list[str]) -> Reason:
 
 def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
             budget_sec: float = 0.0, waited: float = 0.0, ahead: int = 0,
-            test_lock=None, pytest_runner=None) -> Harvest:
+            test_lock=None, pytest_runner=None,
+            profile: TargetProfile | None = None) -> Harvest:
     """Score one worktree against its ticket and return the verdict.
 
     *ws* is the agent's checkout (`tools/contest/workspace.py`), *ticket_path*
-    its ticket file, and *run_tests* whether to run the four pytest roots —
-    kept off by default because it is the slow part of a round. With the roots
+    its ticket file, and *run_tests* whether to run the tests — kept off by
+    default because it is the slow part of a round. With *profile* the roots and
+    commands are the target's own (`tools/contest/target_profile.py`): the
+    scorecard counts files under those roots whatever their extension, and the
+    full command runs with the harvest budget, its structured status mapped to
+    `tests_slow`/`tests_failed`. An explicit profile never uses the fixed-root
+    pytest runner, the remote dispatch, the flake rerun or the tier-skipping
+    heuristic, and no spawn/timeout error becomes a pass. With the roots
     on they run on the claim's commit, checked out into a throwaway worktree
     that is removed again in `finally`: this tree is never stashed, cleaned or
     checked out, and whatever it holds beyond the commit is reported as the
@@ -554,8 +567,12 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
                 ))
 
     # ── the facts: the mechanical scorecard row ───────────────────────────
-    facts = judge_worktree(ws.agent, str(ws.path), ws.base_sha, list(declared),
-                           want_tests=False)
+    try:
+        facts = judge_worktree(ws.agent, str(ws.path), ws.base_sha, list(declared),
+                               want_tests=False, **({"profile": profile} if profile else {}))
+    except (TargetConfigError, subprocess.TimeoutExpired) as exc:
+        reasons.append(Reason("tests_failed", f"cannot score selected tests: {exc}"))
+        return Harvest("REWORK", tuple(reasons), None, {"tests_run": "NOT RUN"}, 0.0)
     # Whether the one commit is the runner's deadline commit, a fact for SUMMARY and the judge (KC-41).
     facts["deadline_commit"] = (
         facts.get("commits") == 1
@@ -580,10 +597,11 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
                 f"HEAD {facts['sha'][:12]} is reachable from a remote — delete the "
                 "remote ref before the round is scored",
             ))
-        if facts["test_files"] == 0:
+        if facts["test_files"] == 0 and (profile is None or profile.test_file_required):
+            roots = " / ".join(profile.roots()) if profile is not None else "tests"
             reasons.append(Reason(
                 "no_test_file",
-                f"{ticket} shipped no test file — add one under tests/ that fails "
+                f"{ticket} shipped no test file — add one under {roots} that fails "
                 "without the change",
             ))
         # A base with no bridge at all (external --target repo) has nothing to keep byte-identical (KC-76).
@@ -617,7 +635,7 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
             outside = _status_lines(ws)
             if "commits" in facts:
                 # No resolvable claim means HEAD is scored, with the blocking reason already listed.
-                standalone = pytest_runner is not None
+                standalone = pytest_runner is not None and profile is None
                 target, parent, error = _commit_worktree(
                     ws, resolved or "HEAD", standalone=standalone)
             else:
@@ -634,29 +652,61 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
             else:
                 try:
                     with (test_lock or contextlib.nullcontext()):
-                        test_kwargs = {"budget_sec": budget}
-                        if pytest_runner is not None:
-                            test_kwargs["pytest_runner"] = pytest_runner
-                        summary, tail = run_tests_detail(target, **test_kwargs)
+                        if profile is not None:
+                            # Explicit target contract: run the target's own full
+                            # command, locally, with the harvest budget. The
+                            # structured status decides; a token string never does.
+                            result = run_profile_tests(
+                                target, profile, budget_sec=budget or None)
+                            facts["tests_run"] = result.summary()
+                            if result.status == "TIMEOUT":
+                                reasons.append(Reason(
+                                    "tests_slow",
+                                    f"the suite used more than the {budget:g}s harvest "
+                                    f"budget — the profile command timed out after "
+                                    f"{result.duration:g}s",
+                                    blocking=True,
+                                ))
+                            elif result.status in ("SPAWN_ERROR", "NOT RUN",
+                                                   "NOT APPLICABLE"):
+                                reasons.append(Reason(
+                                    "tests_failed",
+                                    f"the tests could not run: {result.summary()}"
+                                    + (f" — {result.error}" if result.error else ""),
+                                ))
+                            elif result.status == "FAIL":
+                                output = (result.stdout or "") + (result.stderr or "")
+                                reasons.append(Reason(
+                                    "tests_failed",
+                                    f"the tests do not pass: {result.summary()}\n"
+                                    + "\n".join(output.strip().splitlines()[-20:]),
+                                ))
+                            # PASS: nothing to add.
+                        else:
+                            test_kwargs = {"budget_sec": budget}
+                            if pytest_runner is not None:
+                                test_kwargs["pytest_runner"] = pytest_runner
+                            summary, tail = run_tests_detail(target, **test_kwargs)
+                        if profile is None:
+                            facts["tests_run"] = summary
+                            if "budget✗" in summary:
+                                reasons.append(_tests_slow_reason(budget, tail))
+                            elif "✗" in summary:
+                                reasons.append(Reason(
+                                    "tests_failed",
+                                    f"the tests do not pass: {summary}\n"
+                                    + "\n".join(tail),
+                                ))
+                            elif not _any_root_ran(summary):
+                                # Every root was absent or only linked into tests/ — nothing
+                                # was scored, so a green tree with no tests is not a pass.
+                                reasons.append(Reason(
+                                    "tests_failed",
+                                    "no tests ran — every root was absent or only linked "
+                                    "into tests/, so nothing was scored",
+                                ))
                 finally:
                     _drop_worktree(ws, parent, standalone=standalone)
-                facts["tests_run"] = summary
-                if "budget✗" in summary:
-                    reasons.append(_tests_slow_reason(budget, tail))
-                elif "✗" in summary:
-                    reasons.append(Reason(
-                        "tests_failed",
-                        f"the tests do not pass: {summary}\n"
-                        + "\n".join(tail),
-                    ))
-                elif not _any_root_ran(summary):
-                    # Every root was absent or only linked into tests/ — nothing
-                    # was scored, so a green tree with no tests is not a pass.
-                    reasons.append(Reason(
-                        "tests_failed",
-                        "no tests ran — every root was absent or only linked "
-                        "into tests/, so nothing was scored",
-                    ))
             if outside:
                 reasons.append(_uncommitted_reason(outside))
 
@@ -672,7 +722,8 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
     )
 
 
-def rework_message(h: Harvest, attempt: int, max_rework: int) -> str:
+def rework_message(h: Harvest, attempt: int, max_rework: int,
+                   profile: TargetProfile | None = None) -> str:
     """The text the runner sends into the session for a REWORK verdict.
 
     A fixed header with the attempt counter, one bullet per blocking reason,
@@ -702,5 +753,13 @@ def rework_message(h: Harvest, attempt: int, max_rework: int) -> str:
     # An external --target base has no bridge (`shrink` is "?"), so there is no _shrink to keep (GYRO-01).
     if (h.facts or {}).get("shrink") != "?":
         lines.append("- `CollectBridge._shrink` stays byte-identical to the base.")
-    lines.append("- Ship a test that fails without the change.")
+    if profile is not None:
+        roots = " / ".join(profile.roots())
+        if profile.test_file_required:
+            lines.append(f"- Ship a test under {roots} that fails without the change.")
+        else:
+            lines.append(f"- A test file under {roots} is optional for this target "
+                         f"(test_file_required is false).")
+    else:
+        lines.append("- Ship a test that fails without the change.")
     return "\n".join(lines)

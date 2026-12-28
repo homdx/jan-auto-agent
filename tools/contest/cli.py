@@ -98,6 +98,13 @@ from tools.contest.roster import (
     RosterError,
     load_roster,
 )
+from tools.contest.target_profile import (  # noqa: E402 — the target-owned contract, not the host roster
+    BUILTIN_MODE,
+    TargetConfigError,
+    TargetProfile,
+    load_target_profile, verify_workspace,
+)
+
 from tools.contest.runner import (
     WORKERS_FILE,
     _age,
@@ -2194,7 +2201,8 @@ def _print_plan(result: Intake, config: ContestConfig, out_dir: Path, *, run_tes
                 print(line)
 
 
-def _first_prompt(config: ContestConfig, workspace, ticket_path) -> str:
+def _first_prompt(config: ContestConfig, workspace, ticket_path,
+                  target_profile: TargetProfile | None = None) -> str:
     """The prompt the runner would send *workspace*'s agent — `--dry-run` prints it.
 
     The same call the runner makes for a first turn: `round_prompt` with the agent's
@@ -2206,13 +2214,15 @@ def _first_prompt(config: ContestConfig, workspace, ticket_path) -> str:
     scratch_dir = agent_tmp_dir(tmp_roots, workspace.agent)
     return round_prompt(workspace.agent, ticket_path, workspace.base_sha,
                         tmp_dir=str(scratch_dir) if scratch_dir is not None else "",
-                        tmp_roots=tmp_roots, repo=workspace.path)
+                        tmp_roots=tmp_roots, repo=workspace.path,
+                        target_profile=target_profile)
 
 
 def _dry_run(repo, result: Intake, config: ContestConfig, out_dir: Path, args, *,
              run_tests: bool, workers: int, fixed: bool,
              agent_tmp: Path | None,
-             legs: int | None = None, legs_from: str | None = None) -> int:
+             legs: int | None = None, legs_from: str | None = None,
+             target_profile: TargetProfile | None = None) -> int:
     """KC-7: `run --dry-run` — the plan and the first prompt, then exit 0.
 
     `intake` has already run with its server checks skipped, so the only things
@@ -2238,7 +2248,7 @@ def _dry_run(repo, result: Intake, config: ContestConfig, out_dir: Path, args, *
         print("dry-run: no agent to prompt", file=sys.stderr)
         return EXIT_OK
     first = workspaces[0]
-    text = _first_prompt(config, first, result.ticket_path)
+    text = _first_prompt(config, first, result.ticket_path, target_profile=target_profile)
     print(f"prompt ({first.agent}):")
     print(text)
     return EXIT_OK
@@ -2359,6 +2369,77 @@ def _cmd_run(args: argparse.Namespace) -> int:
               "to run it in one leg", file=sys.stderr)
         return EXIT_FAILED
 
+    # Resolve before intake can contact model providers. A moving ref must not
+    # select a different tree during workspace creation or resume.
+    pinned_base = gates.git(str(repo), "rev-parse", "--verify", f"{args.base}^{{commit}}")
+    if not pinned_base:
+        # Preserve the aggregate error report, without contacting providers.
+        intake(repo, tasks_dir, args.ticket, args.base, config,
+               argv=getattr(args, "argv", None), dry_run=True)
+        return EXIT_FAILED
+    try:
+        target_profile = load_target_profile(
+            repo, pinned_base, external=bool(args.target),
+            warn=lambda message: print(f"intake: {message}", file=sys.stderr))
+    except TargetConfigError as exc:
+        print(f"intake: target profile refused: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    if getattr(args, "_draft_profile_sha256", target_profile.sha256) != target_profile.sha256:
+        print("intake: requested base differs from reviewed draft profile", file=sys.stderr)
+        return EXIT_FAILED
+    round_profile = None if target_profile.mode == BUILTIN_MODE else target_profile
+    if round_profile is not None:
+        # Keep report bookkeeping on the original namespace used by cmd_run.
+        args.base = pinned_base
+    out_dir = Path(args.out).resolve() if args.out else _round_out_dir(repo, config, args.ticket)
+    resume = None
+    if args.resume:
+        # A --resume without a readable state.json fails before the plan is printed (KC-65).
+        state_path = out_dir / "state.json"
+        if not state_path.is_file():
+            print(f"intake: --resume: no {state_path} — nothing to resume", file=sys.stderr)
+            return EXIT_FAILED
+        try:
+            resume = RoundState.from_dict(json.loads(state_path.read_text(encoding="utf-8")))
+        except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+            print(f"intake: --resume: {state_path} is unreadable: {exc}", file=sys.stderr)
+            return EXIT_FAILED
+        # WORKFLOW-1: refuse before probing when the base, the recorded profile and the
+        # profile at that base disagree, or the workspace is not the recorded target.
+        if getattr(resume, "target_path", None) and \
+                Path(resume.target_path).resolve() != repo.resolve():
+            print(f"intake: --resume: this state is for {resume.target_path}, not {repo}",
+                  file=sys.stderr)
+            return EXIT_FAILED
+        if getattr(resume, "profile_sha256", None) and \
+                resume.profile_sha256 != target_profile.sha256:
+            print(f"intake: --resume: the profile at {resume.base_sha} is "
+                  f"{target_profile.sha256[:12]}, the state recorded "
+                  f"{resume.profile_sha256[:12]} — the target changed under the round",
+                  file=sys.stderr)
+            return EXIT_FAILED
+        if getattr(resume, "profile_mode", None) and getattr(resume, "profile_mode", None) != \
+                target_profile.mode:
+            print(f"intake: --resume: the profile mode changed from "
+                  f"{resume.profile_mode} to {target_profile.mode}", file=sys.stderr)
+            return EXIT_FAILED
+
+        if (resume.round_no != args.ticket or resume.base_sha != pinned_base
+                or (round_profile and (resume.profile_path != target_profile.path
+                    or resume.profile_sha256 != target_profile.sha256 or not resume.target_path
+                    or resume.profile_mode != target_profile.mode or not resume.agents
+                    or resume.ticket != ticket_name))):
+            print("intake: --resume: round, base or profile identity mismatch", file=sys.stderr)
+            return EXIT_FAILED
+        if round_profile:
+            for run in resume.agents:
+                ws = run.workspace
+                ok, reasons = verify_workspace(run.agent.name, ws.path, ws.kind,
+                                                pinned_base, run.commit if run.terminal else None, repo)
+                if not ok or ws.agent != run.agent.name or ws.base_sha != pinned_base:
+                    print(f"intake: --resume: workspace mismatch {reasons}", file=sys.stderr)
+                    return EXIT_FAILED
+
     _roster_ini_path = str(_roster_path(repo, args.roster))
     result = intake(repo, tasks_dir, args.ticket, args.base, config,
                     argv=getattr(args, "argv", None),
@@ -2375,19 +2456,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve() if args.out else result.out_dir
     # KC-69: after `--out`, so the memory read is the one the runner writes to
     config, config_content = _with_remembered_limits(config, out_dir, result.config_content)
-
-    resume = None
-    if args.resume:
-        # A --resume without a readable state.json fails before the plan is printed (KC-65).
-        state_path = out_dir / "state.json"
-        if not state_path.is_file():
-            print(f"intake: --resume: no {state_path} — nothing to resume", file=sys.stderr)
-            return EXIT_FAILED
-        try:
-            resume = RoundState.from_dict(json.loads(state_path.read_text(encoding="utf-8")))
-        except (ValueError, KeyError, OSError) as exc:
-            print(f"intake: --resume: {state_path} is unreadable: {exc}", file=sys.stderr)
-            return EXIT_FAILED
 
     # Worker count the first prompts read, from the round's agents, capped at max_parallel (KC-65).
     live = min(int(config.max_parallel), round_live_agents(config, resume))
@@ -2410,7 +2478,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         # Intake already skipped every server check, so this is the plan and the prompt only (KC-7).
         return _dry_run(repo, result, config, out_dir, args, run_tests=run_tests,
                         workers=workers, fixed=fixed, agent_tmp=agent_tmp,
-                        legs=legs, legs_from=legs_from)
+                        legs=legs, legs_from=legs_from, target_profile=round_profile)
 
     _print_plan(result, config, out_dir, run_tests=run_tests, workers=workers,
                 workers_fixed=fixed, agent_tmp=agent_tmp,
@@ -2486,12 +2554,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
                                 carry=prior, records=leg_records, run_tests=run_tests,
                                 server_pid=server.pid if server else None,
                                 legs=legs, legs_from=legs_from,
-                                log_path=server_log)
+                                log_path=server_log, target_profile=round_profile)
             else:
                 # A one-leg round keeps the state it always had, with no legs keys (KC-44).
-                state = run_round(config, args.ticket, result.ticket_path, workspaces,
+                # run_round is a compatibility wrapper around run_leg. Dispatch
+                # explicitly so simultaneous rounds never share mutable policy.
+                run_one = run_round if round_profile is None else run_leg
+                state = run_one(config, args.ticket, result.ticket_path, workspaces,
+                                  **({"target_profile": round_profile} if round_profile else {}),
                                   make_backend=make_backend, out_dir=leg_out, resume=resume,
-                                  run_tests=run_tests, server_pid=server.pid if server else None,
+                                  run_tests=run_tests,
+                                  server_pid=server.pid if server else None,
                                   log_path=server_log)
         finally:
             if server is not None:
@@ -2545,8 +2618,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if target is not None:
             exports_written.append((export.ENTRANTS_FILE, target))
     try:
-        target = export.write_summary(final_out, state, state.base_sha, patches, repo=repo,
-                                      gate=_gate_plan_label(config))
+        target = export.write_summary(
+            final_out, state, state.base_sha, patches, repo=repo,
+            gate=_gate_plan_label(config),
+            # WORKFLOW-1: an external target's SUMMARY points the judge at the pinned
+            # state/target/tasks and the real cross-out; a host round keeps the old two commands.
+            target=str(repo) if round_profile else None,
+            profile=round_profile,
+            cross_out=str(final_out),
+            tasks=str(repo / "epic-tasks") if args.target else None)
     except Exception as exc:  # noqa: BLE001 — as above
         print(f"warn: could not write {export.SUMMARY_FILE}: {exc}", file=sys.stderr)
     else:
@@ -2674,6 +2754,15 @@ def cmd_draft(args: argparse.Namespace) -> int:
     if not repo.is_dir():
         print(f"draft: --target {repo} is not a directory", file=sys.stderr)
         return EXIT_FAILED
+    # WORKFLOW-1: load the target's contract before any draft/review model call. A
+    # malformed external profile refuses the draft; the host keeps its built-ins.
+    try:
+        draft_profile = load_target_profile(
+            repo, "HEAD", external=bool(args.target),
+            warn=lambda message: print(f"draft: {message}", file=sys.stderr))
+    except TargetConfigError as exc:
+        print(f"draft: target profile refused: {exc}", file=sys.stderr)
+        return EXIT_FAILED
     try:
         config = load_roster(_roster_path(repo, args.roster))
     except RosterError as exc:
@@ -2699,6 +2788,17 @@ def cmd_draft(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"draft: {exc}", file=sys.stderr)
         return EXIT_FAILED
+    # WORKFLOW-1: the draft may have switched branches and committed. Re-read the profile
+    # from the new HEAD; a draft that changed the contract is refused, not judged.
+    try:
+        after = load_target_profile(repo, "HEAD", external=bool(args.target))
+    except TargetConfigError as exc:
+        print(f"draft: target profile refused after the commit: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    if after.sha256 != draft_profile.sha256 or after.mode != draft_profile.mode:
+        print("draft: the profile at the new HEAD differs from the one the draft was "
+              "planned against; refusing to continue", file=sys.stderr)
+        return EXIT_FAILED
     if result.rejected:
         for problem in result.problems:
             print(f"draft: {problem}", file=sys.stderr)
@@ -2711,7 +2811,9 @@ def cmd_draft(args: argparse.Namespace) -> int:
     print(f"ticket {result.number} ready: {result.path} — check it, then: "
           f"python3 -m tools.contest run --ticket {result.number} --target {repo}")
     if getattr(args, "run", False):
-        return _run_after_draft(args, repo, result.number)
+        chained = copy.copy(args)
+        chained._draft_profile_sha256 = draft_profile.sha256
+        return _run_after_draft(chained, repo, result.number)
     return EXIT_OK
 
 

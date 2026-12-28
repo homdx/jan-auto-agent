@@ -54,6 +54,7 @@ so the contest runner can import it; this file is the operator CLI over it and
 keeps its CLI and its stdout/CSV bytes.
 """
 import argparse
+import atexit
 import configparser
 import csv
 import hashlib
@@ -78,8 +79,18 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.contest.gates import (  # noqa: E402
+    _declared_paths,
     judge_worktree,
     ticket_for_round,
+)
+from tools.contest.runner import RoundState  # noqa: E402 — the round identity read back from state.json
+from tools.contest.target_profile import (  # noqa: E402 — the target-owned contract
+    LEGACY_MODE, verify_workspace,
+    TargetConfigError,
+    TargetProfile,
+    load_target_profile,
+    run_profile_tests,
+    select_changed_files,
 )
 from tools.auto.executor import make_executor  # noqa: E402
 from tools.contest.remote_pytest import (  # noqa: E402
@@ -201,16 +212,30 @@ def _git(cwd, *args):
     return p.returncode, p.stdout.strip()
 
 
-def changed_tests(path, base):
+def changed_tests(path, base, roots=None, profile=None):
     """The test files *path* added or changed against *base* — `[]` if unreadable.
 
-    `git diff --name-only <base> -- tests/ tests_bugfix/`: base against the
-    worktree, so a test an agent left uncommitted is crossed too. A path in
-    neither root is not a test, and one root missing from the tree is not an
-    error — git ignores an unmatched pathspec — so a round whose whole suite
-    is in `tests_bugfix/` is still seen. Anything git cannot name is dropped,
-    which is the fail-open side of the ticket.
+    With a *profile* (or *roots*) the target's own root list is used and the
+    shared selector counts every present added/modified regular file under those
+    roots, whatever its extension, with NUL-delimited paths, rename detection
+    off and directory-boundary matching against the committed tree. Without either, this is today's
+    `tests/` + `tests_bugfix/` `.py` filter — a round whose whole suite is in
+    `tests_bugfix/` is still seen, and a root missing from the tree is not an
+    error. A git failure is `[]` (the fail-open side of the ticket); with an
+    explicit profile a git failure is a refusal the caller turns into `NOT RUN`.
     """
+    if isinstance(roots, TargetProfile):
+        profile, roots = roots, None
+    if profile is not None:
+        try:
+            return select_changed_files(path, base, profile.roots(), head=True)
+        except Exception as exc:  # noqa: BLE001 — reported by the cell, not a guess
+            raise TargetConfigError(f"cannot diff {path} against {base}: {exc}") from exc
+    if roots is not None:
+        try:
+            return select_changed_files(path, base, roots, head=False)
+        except Exception as exc:
+            raise TargetConfigError(f"cannot diff {path} against {base}: {exc}") from exc
     try:
         rc, out = _git(path, "diff", "--name-only", "--no-renames", base,
                        "--", *TEST_ROOTS)
@@ -250,7 +275,7 @@ def _materialize(repo, ref, dest):
         return False, f"git archive {ref} did not run: {type(e).__name__}"
     try:
         with tarfile.open(fileobj=proc.stdout, mode="r|") as t:
-            t.extractall(dest)
+            t.extractall(dest, filter="data")
         stderr = proc.stderr.read().decode("utf-8", "replace").strip().splitlines()
         rc = proc.wait(timeout=600)
     except (OSError, tarfile.TarError, ValueError, subprocess.SubprocessError) as e:
@@ -261,7 +286,39 @@ def _materialize(repo, ref, dest):
     return True, ""
 
 
-def _copy_tests(entry, files, dest, label):
+def _copy_pinned(entry, files, dest, label, roots, mode):
+    """Copy the whole selection or reject the cell. Never write via a link."""
+    from tools.contest.target_profile import pinned_bytes
+
+    used, out = set(), []
+    for rel in files:
+        root = next(r.rstrip("/") for r in roots if rel.startswith(r.rstrip("/") + "/"))
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise TargetConfigError(f"unsafe selected file: {rel}")
+        target = Path(dest) / rel
+        if mode != "command":
+            tag = _root_tag(root + "/")
+            stem = _modname(os.path.splitext(rel[len(root) + 1:])[0])
+            prefix = f"{_CROSS_NAME}{_modname(label)}_" + (f"{tag}_" if tag else "")
+            name = prefix + stem
+            index = 1
+            while name in used or (Path(dest) / root / (name + ".py")).exists():
+                index += 1
+                name = f"{prefix}{stem}_{index}"
+            used.add(name)
+            target = Path(dest) / root / (name + ".py")
+        cursor = Path(dest)
+        for part in target.relative_to(dest).parts:
+            cursor /= part
+            if cursor.is_symlink():
+                raise TargetConfigError(f"unsafe destination link: {cursor}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(pinned_bytes(entry, "HEAD", rel))
+        out.append(str(target.relative_to(dest)))
+    return out
+
+
+def _copy_tests(entry, files, dest, label, roots=None, cross_mode=None):
     """P's changed test files into a scratch I, keeping each one's own root.
 
     `tests/x.py` becomes `tests/_xcross_<P>_x.py`; `tests_bugfix/x.py` becomes
@@ -271,24 +328,32 @@ def _copy_tests(entry, files, dest, label):
     and one collection error without it. The directory the file came from is
     kept for the same reason.
 
+    With a profile whose `cross_mode` is `command`, the author's files are
+    copied to their original relative paths instead (no `_xcross_`, no root
+    tags), because the command reads the paths it was given. With *roots* (and
+    pytest mode) the same renaming is done against those roots, so a
+    `.smoke_tests`-only target is tagged like any other.
+
     Returns the relative paths copied — `[]` when none of them is readable,
     which is a cell that says so rather than an empty suite that says `0/0`.
     """
     out = []
+    if roots:
+        return _copy_pinned(entry, files, dest, label, roots, cross_mode)
     for rel in files:
         src = os.path.join(entry, rel)
         if not os.path.isfile(src):
-            continue  # the diff named a file the worktree does not carry
-        root, rest = next(((r, rel[len(r):]) for r in TEST_ROOTS if rel.startswith(r)),
+            continue
+        root, stem = next(((r, rel[len(r):]) for r in TEST_ROOTS if rel.startswith(r)),
                           (TEST_ROOT, rel))
-        # Keep the path below the root in the module name, so tests/a/test_x.py and tests/b/test_x.py stay distinct.
-        stem = rest
         tag = _root_tag(root)
         # Module names must be valid identifiers (no "." or "/"); the root is included when it is not the file's own.
         name = (f"{_CROSS_NAME}{_modname(label)}"
                 + (f"_{tag}_" if tag else "_")
                 + f"{_modname(os.path.splitext(stem)[0])}.py")
         dst = os.path.join(dest, root, name)
+        if Path(dst).is_symlink() or not Path(dst).resolve().is_relative_to(Path(dest).resolve()):
+            continue
         try:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             shutil.copyfile(src, dst)
@@ -634,7 +699,8 @@ def _cross_cell_id(p_name, i_name):
 def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, workers,
                 out_dir=None, remote_settings=None, local_only=False,
                 executor_factory=None, remote_pytest_settings=None,
-                cross_local_only=None):
+                cross_local_only=None, profile=None, roots=None,
+                cross_mode=None):
     """One cell, P's tests on I's code. A dict; never raises.
 
     `total` is `None` for a cell that could not be run at all — a ref git
@@ -646,6 +712,13 @@ def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, work
         remote_settings = remote_pytest_settings
     if cross_local_only is not None:
         local_only = bool(cross_local_only)
+    if not files:
+        # No selected files is NOT APPLICABLE, never an empty green matrix.
+        return {"passed": None, "total": None, "failures": [],
+                "note": "NOT APPLICABLE: no selected test files"}
+    if profile is not None:
+        return _cross_cell_profile(p_name, p_path, files, i_name, i_ref, i_repo,
+                                  cell_timeout, out_dir, profile)
     # The scratch dir name avoids xcross-, which a test of another entry may sweep (rc 127).
     scratch = tempfile.mkdtemp(prefix=f"judgecell-{_slug(p_name)}-{_slug(i_name)}-")
     basetemp = os.path.join(scratch, ".pytest_basetemp")
@@ -700,7 +773,65 @@ def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, work
                 "note": "", "artifacts": artifacts, "execution": execution, **cell_fields}
     except Exception as e:  # a cell that dies still reports, the run keeps going
         return {"passed": None, "total": None, "failures": [],
-                "note": f"{type(e).__name__}: {e}"}
+                "status": "NOT RUN", "note": f"{type(e).__name__}: {e}"}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _cross_cell_profile(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout,
+                        out_dir, profile):
+    """One cross cell for an explicit profile: P's files on I's code, profile command.
+
+    pytest mode keeps the collision-safe `_xcross_` renaming and root tags and
+    runs the profile's selected command (default `python3 -m pytest {test_files}`);
+    command mode copies the author's files to their original relative paths and
+    runs the profile's selected command with those exact paths. Exit zero is a
+    pass; an ordinary non-zero is a failed comparison needing review, without
+    pytest classification. A timeout, spawn failure, unreadable selection or
+    missing verdict is NOT RUN with the reason — never a green cell.
+    """
+    scratch = tempfile.mkdtemp(prefix=f"judgecell-{_slug(p_name)}-{_slug(i_name)}-")
+    basetemp = os.path.join(scratch, ".pytest_basetemp")
+    try:
+        ok, note = _materialize(i_repo, i_ref, scratch)
+        if not ok:
+            return {"passed": None, "total": None, "failures": [], "note": note, "status": "NOT RUN"}
+        copied = _copy_tests(p_path, files, scratch, _slug(p_name),
+                             roots=profile.roots(), cross_mode=profile.cross_mode)
+        if len(copied) != len(files):
+            raise TargetConfigError("incomplete test selection")
+        artifact_before = _cross_artifact_snapshot(scratch)
+        result = run_profile_tests(scratch, profile, timeout_sec=cell_timeout,
+                                  files=copied, repo=scratch)
+        artifacts = _save_cross_artifact_delta(
+            scratch, artifact_before, out_dir, _cross_cell_id(p_name, i_name))
+        execution = {"runner": "profile", "selected": profile.cross_mode,
+                     "timeout": cell_timeout}
+        output = result.stdout + "\n" + result.stderr
+        status = result.status
+        failures = []
+        passed = total = None
+        note = result.error
+        if status in ("PASS", "FAIL"):
+            if profile.cross_mode == "command":
+                passed, total = int(result.passed), 1
+                if not result.passed:
+                    failures = [{"node": f"exit {result.exit_code}", "line": output.strip()[-500:]}]
+            else:
+                passed, total = _counts(output)
+                failures = [{"node": n, "line": line} for n, line in _pair(_fails(output), output)]
+                if not total or (not result.passed and not failures):
+                    status, note = "NOT RUN", "missing pytest verdict"
+                    passed = total = None
+        else:
+            note = f"{status}: {note}"
+            status = "NOT RUN"
+        return {"passed": passed, "total": total, "failures": failures,
+                "status": status, "exit_code": result.exit_code, "diagnostic": output[-2000:],
+                "note": note, "artifacts": artifacts, "execution": execution}
+    except Exception as e:  # a cell that dies still reports, the run keeps going
+        return {"passed": None, "total": None, "failures": [],
+                "status": "NOT RUN", "note": f"{type(e).__name__}: {e}"}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -902,7 +1033,8 @@ def _render_markdown(providers, impls, by, base, ideal, ticket=None, round_no=No
 def cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOUT,
                 workers=CROSS_WORKERS, out_dir=None, round_no=None, ticket=None,
                 log=_say, remote_settings=None, local_only=False,
-                executor_factory=None, provider=None):
+                executor_factory=None, provider=None, profile=None,
+                roots=None, cross_mode=None):
     """Run every entry's own tests against every implementation, and print the matrix.
 
     *trees* is `[(name, path)]`, *base* the ref every entry started from and
@@ -921,14 +1053,16 @@ def cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOUT
                             cell_timeout=cell_timeout, workers=workers,
                             out_dir=out_dir, round_no=round_no, ticket=ticket, log=log,
                             remote_settings=remote_settings, local_only=local_only,
-                            executor_factory=executor_factory, provider=provider)
+                            executor_factory=executor_factory, provider=provider,
+                            profile=profile, roots=roots, cross_mode=cross_mode)
     except Exception as e:  # the cross phase never takes the run down with it
         log(f"cross: the phase did not finish — {type(e).__name__}: {e}")
         return {"round": round_no, "ticket": ticket, "base": base, "ideal": ideal,
+                "status": "NOT RUN", "note": str(e), "nothing_crossed": True,
                 "skipped": {}, "tests": [], "impls": [], "cells": []}
 
 
-def _append_summary(out_dir):
+def _append_summary(out_dir, message=NOTHING_CROSSED):
     """Add the one line to `SUMMARY.md` in *out_dir*, when one is there: `""` otherwise.
 
     The round's runner owns that file, so it is only ever appended to, never
@@ -940,16 +1074,17 @@ def _append_summary(out_dir):
     try:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
-        if NOTHING_CROSSED in text:
+        if message in text:
             return ""
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write("\n" + NOTHING_CROSSED + "\n")
+            fh.write("\n" + message + "\n")
         return ", SUMMARY.md"
     except OSError:
         return ""
 
 
-def _cross_empty(impls, skipped, base, ideal, out_dir, round_no, ticket, log):
+def _cross_empty(impls, skipped, base, ideal, out_dir, round_no, ticket, log,
+                 nothing=None):
     """No entry changed a test the judge can see: nothing was crossed.
 
     Not a clean matrix — a matrix that ran and failed nothing prints "no cell
@@ -957,13 +1092,14 @@ def _cross_empty(impls, skipped, base, ideal, out_dir, round_no, ticket, log):
     judged round. The line goes to stdout twice, into cross.md and, when one is
     there, into the round's SUMMARY.md; the exit code is 2.
     """
-    log(NOTHING_CROSSED)
+    text = nothing or NOTHING_CROSSED
+    log(text)
     data = {"round": round_no, "ticket": ticket, "base": base, "ideal": ideal,
             "skipped": skipped,
             "tests": [], "impls": [i[0] for i in impls],
             "leads": {"behaviour": [], "discriminating": []}, "leads_count": 0,
-            "nothing_crossed": True, "note": NOTHING_CROSSED, "cells": []}
-    md = _render_markdown([], impls, {}, base, ideal, ticket, round_no, skipped)
+            "nothing_crossed": True, "status": "NOT APPLICABLE", "note": text, "cells": []}
+    md = _render_markdown([], impls, {}, base, ideal, ticket, round_no, skipped).replace(NOTHING_CROSSED, text)
     if out_dir:
         try:
             os.makedirs(out_dir, exist_ok=True)
@@ -973,25 +1109,28 @@ def _cross_empty(impls, skipped, base, ideal, out_dir, round_no, ticket, log):
             with open(os.path.join(out_dir, "cross.md"), "w", encoding="utf-8") as fh:
                 fh.write(md + "\n")
             log(f"\ncross -> {os.path.join(out_dir, 'cross.json')}, "
-                f"{os.path.join(out_dir, 'cross.md')}{_append_summary(out_dir)}")
+                f"{os.path.join(out_dir, 'cross.md')}{_append_summary(out_dir, text)}")
         except OSError as e:
             log(f"cross: could not write {out_dir} — {e} (the matrix above stands)")
     data["markdown"] = md
     log("")
-    log(NOTHING_CROSSED)
+    log(text)
     return data
 
 
 def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOUT,
                  workers=CROSS_WORKERS, out_dir=None, round_no=None, ticket=None,
                  log=_say, remote_settings=None, local_only=False,
-                 executor_factory=None, provider=None):
+                 executor_factory=None, provider=None, profile=None,
+                 roots=None, cross_mode=None):
     repos = [p for _, p in trees if os.path.isdir(os.path.join(str(p), ".git"))
              or os.path.exists(os.path.join(str(p), ".git"))]
 
+    effective_roots = tuple(profile.roots()) if profile is not None else tuple(roots or ())
+    effective_mode = profile.cross_mode if profile is not None else cross_mode
     providers = []
     for name, path in trees:
-        files = changed_tests(path, base)
+        files = changed_tests(path, base, roots=effective_roots or None, profile=profile)
         if files and (provider is None or name == provider):
             providers.append((name, str(path), files))
 
@@ -1000,7 +1139,7 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
     named = {name for name, _ in trees}
     # Refs are looked up in the entries' checkouts, then the judge's own repo; a ref found nowhere is reported, not dropped.
     homes = list(repos)
-    if os.path.isdir(REPO_ROOT) and not any(
+    if profile is None and os.path.isdir(REPO_ROOT) and not any(
             os.path.realpath(str(r)) == os.path.realpath(REPO_ROOT) for r in homes):
         homes.append(REPO_ROOT)
     skipped = {}
@@ -1017,6 +1156,7 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
 
     log(f"\nCross — every entry's own tests, run on every implementation "
         f"(cells: {len(providers)} × {len(impls)})")
+    local_only = local_only or profile is not None
     remote_settings = remote_settings or RemotePytestSettings()
     if local_only:
         log("cross: local-only mode; remote pytest is bypassed")
@@ -1029,7 +1169,14 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
     else:
         log("cross: remote pytest disabled or no usable host; using local pytest")
     if not providers:
-        return _cross_empty(impls, skipped, base, ideal, out_dir, round_no, ticket, log)
+        if profile is not None:
+            nothing = (f"NOT APPLICABLE: no entry changed a test under "
+                      f"{' or '.join(profile.roots())} — nothing was crossed")
+        else:
+            nothing = NOTHING_CROSSED
+        data = _cross_empty(impls, skipped, base, ideal, out_dir, round_no, ticket, log,
+                            nothing=nothing)
+        return data
 
     # One line per finished cell, so a long run does not look hung.
     total = len(providers) * len(impls)
@@ -1070,7 +1217,9 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
         with ThreadPoolExecutor(max_workers=jobs) as ex:
             futs = [(p[0], i[0], ex.submit(_cross_cell, p[0], p[1], p[2], i[0], i[1], i[2],
                                            cell_timeout, workers, out_dir, remote_settings,
-                                           local_only, executor_factory))
+                                           local_only, executor_factory, profile=profile,
+                                           roots=effective_roots or None,
+                                           cross_mode=effective_mode))
                     for p in providers for i in impls]
             for pn, in_, f in futs:
                 _done(pn, in_, f.result())
@@ -1079,7 +1228,9 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
             for i in impls:
                 _done(p[0], i[0], _cross_cell(p[0], p[1], p[2], i[0], i[1], i[2],
                                               cell_timeout, workers, out_dir, remote_settings,
-                                              local_only, executor_factory))
+                                              local_only, executor_factory, profile=profile,
+                                              roots=effective_roots or None,
+                                              cross_mode=effective_mode))
 
     by = {(pn, in_): c for pn, in_, c in cells}
 
@@ -1089,7 +1240,10 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
     for pn, in_, c in cells:
         kinds = set()
         for f in c["failures"]:
-            f["kind"] = _classify(f["node"], f["line"], on_base.get(pn, ()))
+            if profile is not None and effective_mode == "command":
+                f["kind"] = BEHAVIOUR
+            else:
+                f["kind"] = _classify(f["node"], f["line"], on_base.get(pn, ()))
             kinds.add(f["kind"])
         c["kinds"], c["tests"], c["code"] = sorted(kinds), pn, in_
 
@@ -1116,6 +1270,8 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
             "nothing_crossed": False,
             "cells": [{"tests": pn, "code": in_, "passed": c["passed"], "total": c["total"],
                        "note": c["note"], "kinds": c["kinds"],
+                       **({"status": c.get("status", "NOT RUN"), "exit_code": c.get("exit_code"),
+                           "diagnostic": c.get("diagnostic", c["note"])} if profile else {}),
                        "artifacts": c.get("artifacts", {}),
                        "execution": c.get("execution", {"runner": "local"}),
                        "failures": c["failures"]}
@@ -1708,13 +1864,109 @@ def _claims_phase(rows, base_ref, claims, *, voters, runs=1, repo_root=REPO_ROOT
     return data
 
 
+_TASKS_DIR = "epic-tasks"
+
+
+def _ticket_at_base(repo, base, tasks, round_no):
+    """`(name, title, declared)` for the round's ticket as it exists at *base*.
+
+    Returns `(None, "", [])` when the ticket is not in that commit, so the judge
+    refuses instead of scoring a round against a ticket from another commit.
+    """
+    names = _git(repo, "ls-tree", "--name-only", f"{base}:{_TASKS_DIR}")[1].splitlines()
+    matching = [n for n in names if re.fullmatch(rf"0*{round_no}-.+\.md", n)]
+    name = matching[0] if len(matching) == 1 else None
+    if not name:
+        return None, "", []
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "show", f"{base}:{_TASKS_DIR}/{name}"],
+                           capture_output=True, text=True, errors="replace", timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None, "", []
+    if r.returncode:
+        return None, "", []
+    body = r.stdout
+    lines = body.splitlines()
+    title = lines[0].lstrip("# ").strip() if lines else ""
+    return name, title, list(_declared_paths(body))
+
+
+def _state_path(value) -> Path:
+    """`--state` is a state.json or the folder that holds it."""
+    p = Path(value).expanduser()
+    return p / "state.json" if p.is_dir() else p
+
+
+def _profile_for_state(state, target_repo, base):
+    """(profile, pinned) for a state, refusing a mismatch instead of guessing.
+
+    A state that recorded the profile hash must be scored against that exact
+    blob; an older state has no hash and needs an explicit `--target`, from
+    which the contract is derived and printed as UNPINNED LEGACY when the target
+    has no profile. Never falls back to the host repository.
+    """
+    recorded_sha = getattr(state, "profile_sha256", None)
+    recorded_mode = getattr(state, "profile_mode", None)
+    if recorded_sha:
+        if target_repo is None:
+            raise TargetConfigError(
+                "the state records a profile hash but no target repository was given "
+                "(pass --target REPO or keep state.target_path)")
+        profile = load_target_profile(target_repo, base, external=True)
+        if profile.sha256 != recorded_sha or profile.mode != recorded_mode or profile.path != state.profile_path:
+            raise TargetConfigError(
+                f"the profile at {base} is {profile.sha256[:12]} ({profile.mode}), "
+                f"but the state recorded {recorded_sha[:12]} ({recorded_mode}) — "
+                f"the target changed under the round")
+        if profile.mode == LEGACY_MODE:
+            print(f"judge: LEGACY_DEFAULTS — {target_repo}@{base} has no profile; "
+                  f"this target is not fully verified", file=sys.stderr)
+        return profile, True
+    if target_repo is None:
+        raise TargetConfigError(
+            "this state carries no pinned profile and no --target was given; pass "
+            "--target REPO so the contract can be derived, or re-run the round with a profile")
+    profile = load_target_profile(target_repo, base, external=True,
+                                 warn=lambda message: print(f"judge: {message}", file=sys.stderr))
+    if profile.mode == LEGACY_MODE:
+        print(f"judge: UNPINNED LEGACY — the state has no profile hash; deriving the "
+              f"legacy defaults from {target_repo}@{base}", file=sys.stderr)
+    return profile, False
+
+
+def _materialize_entry(ws_path, commit, parent, name):
+    """A disposable checkout of *commit* in *parent*, or None.
+
+    The scorecard and the cross cells must not read an entrant's dirty worktree:
+    the pinned object is the commit, so a linked worktree is created at it and
+    removed again by the caller. Returns the path, or None when git cannot make
+    it (a clone-only commit is fine when the clone holds it).
+    """
+    target = Path(parent) / name
+    try:
+        r = subprocess.run(["git", "-C", str(ws_path), "worktree", "add", "-q",
+                            "--detach", str(target), commit],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or not target.is_dir():
+        return None
+    return target
+
+
+def _drop_entry(ws_path, target: Path) -> None:
+    subprocess.run(["git", "-C", str(ws_path), "worktree", "remove", "--force", str(target)],
+                   capture_output=True, text=True, timeout=120)
+    shutil.rmtree(target, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--round", type=int, required=True, help="round number, matches NN- prefix")
-    ap.add_argument("--tasks", default="epic-tasks", help="folder of NN-*.md tickets")
+    ap.add_argument("--tasks", default=None, help="folder of NN-*.md tickets")
     ap.add_argument("--runs", default=None, help="folder whose subdirs are one worktree per agent")
     ap.add_argument("--worktree", action="append", default=[], metavar="NAME=PATH")
-    ap.add_argument("--base", default="competition", help="the tree every agent started from")
+    ap.add_argument("--base", default=None, help="the tree every agent started from")
     ap.add_argument("--tests", action="store_true", help="run the four pytest roots in each worktree")
     ap.add_argument("--csv", default=None, help="also write the scorecard here")
     ap.add_argument("--cross", action="store_true",
@@ -1739,38 +1991,183 @@ def main():
                     help="the voters of the claims phase ([claim_vote] llm_profiles when unset)")
     ap.add_argument("--claims-runs", type=int, default=1, metavar="N",
                     help="voter runs per side of the claims phase (the default 1)")
+    ap.add_argument("--state", default=None, metavar="PATH",
+                    help="score a round from its state.json (or the folder holding it): "
+                         "the recorded base, workspaces and profile identity are validated "
+                         "and the ticket is checked against the base")
+    ap.add_argument("--target", default=None, metavar="REPO",
+                    help="the target repo the profile and base refs are read from; with an "
+                         "older state that carries no profile hash this is required")
     a = ap.parse_args()
 
-    name, title, declared = ticket_for_round(a.tasks, a.round)
-    if not name:
-        print(f"no ticket numbered {a.round} in {a.tasks}/", file=sys.stderr)
-        return 1
-    if not title:
-        # An empty ticket file has no title: the round cannot be named, and its
-        # declared paths are empty, so it is refused here, naming the file.
-        print(f"{a.tasks}/{name} is empty — the round needs a ticket with a title",
-              file=sys.stderr)
-        return 1
+    # ── the round identity ─────────────────────────────────────────────────
+    # With --state the recorded base, workspaces and profile hash are the contract:
+    # the ticket is read from the base, each entry is verified and its commit is
+    # materialized into a disposable checkout (dirty files cannot change a pinned
+    # result), and the profile is read from the target at that same base. Without
+    # either flag the manual path is unchanged: the worktrees given, the base given,
+    # the profile read from the CWD/target when one is named.
+    state = None
+    state_file = None
+    if a.state:
+        state_file = _state_path(a.state)
+        if not state_file.is_file():
+            print(f"judge: --state {a.state}: no state.json there", file=sys.stderr)
+            return 1
+        try:
+            state = RoundState.from_dict(
+                json.loads(state_file.read_text(encoding="utf-8")))
+        except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+            print(f"judge: --state {state_file}: unreadable: {exc}", file=sys.stderr)
+            return 1
 
-    trees = []
-    for spec in a.worktree:
-        n, _, p = spec.partition("=")
-        trees.append((n, p))
-    if a.runs and os.path.isdir(a.runs):
-        for d in sorted(os.listdir(a.runs)):
-            p = os.path.join(a.runs, d)
-            if os.path.isdir(p) and os.path.exists(os.path.join(p, ".git")):
-                trees.append((d, p))
-    if not trees:
-        print("nothing to score — pass --runs or --worktree", file=sys.stderr)
-        return 1
+    target_repo = Path(a.target).resolve() if a.target else None
+    if target_repo is None and state is not None:
+        recorded = getattr(state, "target_path", None)
+        if recorded:
+            target_repo = Path(recorded).resolve()
+
+    # `--target` alone may name the round folder that holds the state.
+    if state is None and a.target and not (a.worktree or a.runs):
+        cand = Path(a.target) / "contest-out" / f"{a.round:02d}" / "state.json"
+        if cand.is_file():
+            state_file = cand
+            try:
+                state = RoundState.from_dict(
+                    json.loads(state_file.read_text(encoding="utf-8")))
+            except (ValueError, KeyError, OSError, TypeError, AttributeError) as exc:
+                print(f"judge: {cand}: unreadable: {exc}", file=sys.stderr)
+                return 1
+
+    a.tasks = a.tasks or str((target_repo or Path(".")) / "epic-tasks")
+    profile = None
+    pinned = False
+    if state is not None:
+        # An older state (no recorded profile hash) needs an explicit target: no
+        # workspace and no host repository may stand in for the target.
+        if not state.profile_sha256 and (state.profile_path or state.profile_mode):
+            print("judge: incomplete pinned profile identity", file=sys.stderr)
+            return 1
+        if not getattr(state, "profile_sha256", None) and not a.target:
+            print("judge: this state carries no pinned profile and no --target was given; "
+                  "pass --target REPO so the contract can be derived (never the host repo)",
+                  file=sys.stderr)
+            return 1
+        if (state.round_no != a.round or not target_repo or a.runs
+                or (state.target_path and Path(state.target_path).resolve() != target_repo)
+                or Path(a.tasks).resolve() != target_repo / "epic-tasks"):
+            print("judge: round, target or tasks disagree with state", file=sys.stderr)
+            return 1
+        recorded = {a.agent.name: str(a.workspace.path) for a in state.agents}
+        if (len(recorded) != len(state.agents) or len(set(recorded.values())) != len(recorded)
+                or any(item not in {f"{n}={p}" for n, p in recorded.items()} for item in a.worktree)):
+            print("judge: workspace override or duplicate entry disagrees with state", file=sys.stderr)
+            return 1
+        try:
+            profile, pinned = _profile_for_state(state, target_repo, state.base_sha)
+        except TargetConfigError as exc:
+            print(f"judge: {exc}", file=sys.stderr)
+            return 1
+        if not pinned:
+            print("judge: the profile is derived, not recorded in this state — "
+                  "re-run the round with a profile to pin it", file=sys.stderr)
+        base = state.base_sha
+        if a.base not in (None, base):
+            print(f"judge: --base {a.base} disagrees with the recorded base {base}",
+                  file=sys.stderr)
+            return 1
+        tasks = Path(a.tasks) if a.tasks else (
+            target_repo / "epic-tasks" if target_repo else Path("epic-tasks"))
+        tname, ttitle, tdeclared = _ticket_at_base(target_repo, base, tasks, a.round)
+        if tname is None or tname != Path(state.ticket).name or not ttitle:
+            print(f"judge: the ticket {a.round} is not in the base {base[:12]} of "
+                  f"{target_repo} — the round's ticket is not pinned there",
+                  file=sys.stderr)
+            return 1
+        name, title, declared = tname, ttitle, tdeclared
+        tmp = tempfile.mkdtemp(prefix="judge-state-")
+        atexit.register(shutil.rmtree, tmp, True)
+        trees = []
+        diagnostics = []
+        for run in state.agents:
+            ws = getattr(run, "workspace", None)
+            if ws is None or not getattr(run, "commit", None):
+                diagnostics.append(f"{run.agent.name}: no commit — diagnostic only, not scored")
+                continue
+            if ws.agent != run.agent.name or ws.base_sha != base:
+                print("judge: workspace agent/base mismatch", file=sys.stderr)
+                return 1
+            ok, reasons = verify_workspace(run.agent.name, ws.path, ws.kind, base,
+                                           run.commit, target_repo)
+            if not ok:
+                print(f"judge: {run.agent.name}: refused — {'; '.join(reasons)}", file=sys.stderr)
+                return 1
+            materialized = _materialize_entry(ws.path, run.commit, tmp, f"entry-{len(trees)}")
+            if materialized is None:
+                print(f"judge: cannot materialize {run.commit} — refused", file=sys.stderr)
+                return 1
+            atexit.register(_drop_entry, ws.path, materialized)
+            trees.append((run.agent.name, str(materialized)))
+        if not trees:
+            print("nothing to score — no workspace verified (see below)", file=sys.stderr)
+            for line in diagnostics:
+                print(f"  {line}", file=sys.stderr)
+            return 1
+    else:
+        name, title, declared = ticket_for_round(a.tasks, a.round)
+        if not name:
+            print(f"no ticket numbered {a.round} in {a.tasks}/", file=sys.stderr)
+            return 1
+        if not title:
+            # An empty ticket file has no title: the round cannot be named, and its
+            # declared paths are empty, so it is refused here, naming the file.
+            print(f"{a.tasks}/{name} is empty — the round needs a ticket with a title",
+                  file=sys.stderr)
+            return 1
+        trees = []
+        for spec in a.worktree:
+            n, _, p = spec.partition("=")
+            trees.append((n, p))
+        if a.runs and os.path.isdir(a.runs):
+            for d in sorted(os.listdir(a.runs)):
+                p = os.path.join(a.runs, d)
+                if os.path.isdir(p) and os.path.exists(os.path.join(p, ".git")):
+                    trees.append((d, p))
+        if not trees:
+            print("nothing to score — pass --runs or --worktree", file=sys.stderr)
+            return 1
+        base = a.base or "competition"
+        if a.target:
+            base = _git(target_repo, "rev-parse", "--verify", f"{base}^{{commit}}")[1]
+            if not base:
+                print("judge: base does not resolve in target", file=sys.stderr)
+                return 1
+            try:
+                profile = load_target_profile(target_repo, base, external=True)
+            except TargetConfigError as exc:
+                print(f"judge: target profile refused: {exc}", file=sys.stderr)
+                return 1
 
     print(f"\nRound {a.round}: {title}")
-    print(f"ticket: {a.tasks}/{name}")
+    print(f"ticket: {tasks if state is not None else a.tasks}/{name}")
     print(f"declared files: {', '.join(f'`{d}`' for d in declared) or '—'}")
-    print(f"base: {a.base}\n")
+    print(f"base: {base}")
+    if profile is not None:
+        print(f"profile: {profile.mode} {profile.sha256[:12]} "
+              f"roots={list(profile.roots())} cross={profile.cross_mode}")
+    if 'diagnostics' in locals():
+        for line in diagnostics:
+            print(f"  diagnostic: {line}")
+    print()
 
-    rows = [judge_worktree(n, p, a.base, declared, a.tests) for n, p in trees]
+    if profile is not None and profile.mode == LEGACY_MODE:
+        profile = None
+    try:
+        rows = [judge_worktree(n, p, base, declared, a.tests, profile=profile)
+                for n, p in trees]
+    except (TargetConfigError, subprocess.TimeoutExpired) as exc:
+        print(f"judge: NOT RUN — {exc}", file=sys.stderr)
+        return 1
 
     cols = ["agent", "gate", "shrink", "commits", "files", "+/-", "test_files",
             "test_funcs", "off_ticket", "pushed", "sha"]
@@ -1790,18 +2187,28 @@ def main():
     crossed = True
     if a.cross:
         # Zero-padded like contest-out/<NN>, so cross.json sits next to SUMMARY.md.
-        out_dir = a.cross_out or os.path.join("contest-out", f"{a.round:02d}")
-        data = cross_tests(trees, a.base, ideal=a.ideal, jobs=a.jobs,
+        if a.cross_out:
+            out_dir = a.cross_out
+        elif state is not None:
+            out_dir = str(state_file.parent)
+        elif target_repo is not None:
+            out_dir = os.path.join(str(target_repo), "contest-out", f"{a.round:02d}")
+        else:
+            out_dir = os.path.join("contest-out", f"{a.round:02d}")
+        data = cross_tests(trees, base, ideal=a.ideal, jobs=a.jobs,
                            cell_timeout=a.cell_timeout, out_dir=out_dir,
                            round_no=a.round, ticket=name,
-                           remote_settings=(RemotePytestSettings() if a.cross_local_only
+                           remote_settings=(RemotePytestSettings() if a.cross_local_only or profile
                                             else load_remote_pytest_settings()),
-                           local_only=a.cross_local_only, provider=a.cross_provider)
-        crossed = not data.get("nothing_crossed", False)
+                           local_only=a.cross_local_only, provider=a.cross_provider,
+                           profile=profile)
+        crossed = not data.get("nothing_crossed", False) and not any(
+            c.get("status") == "NOT RUN" for c in data.get("cells", []))
 
     claims_status = "off"
     if a.claims is not None:
-        claims, where, refuse = _claims_input(a.tasks, name, a.claims)
+        claims, where, refuse = _claims_input(str(tasks if state is not None else a.tasks),
+                                             name, a.claims)
         if refuse:
             print(f"claims: {where}: {refuse}", file=sys.stderr)
             return 2
@@ -1817,8 +2224,9 @@ def main():
         else:
             # The base side of the claims is voted once, so the same --cross-out that holds cross.md
             # holds claims.md: one folder to read when the round ends.
-            out_dir = a.cross_out or (os.path.join("contest-out", f"{a.round:02d}") if a.cross else None)
-            data = claims_phase(rows, a.base, claims, voters=a.claims_profiles,
+            out_dir = a.cross_out or (str(state_file.parent) if state is not None and state_file is not None
+                                      else (os.path.join("contest-out", f"{a.round:02d}") if a.cross else None))
+            data = claims_phase(rows, base, claims, voters=a.claims_profiles,
                                 runs=a.claims_runs, repo_root=Path.cwd(), out_dir=out_dir,
                                 round_no=a.round, ticket=name)
             if data.get("status") == "refused":

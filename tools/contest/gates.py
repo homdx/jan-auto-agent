@@ -34,6 +34,11 @@ import tempfile
 import time
 from pathlib import Path
 
+from tools.contest.target_profile import (  # noqa: E402 — the target contract, separate from the host roster
+    blob_text,
+    run_profile_tests,
+    select_changed_files,
+)
 from tools.git_run import run_git
 from tools.host_load import log_local_pytest_load, log_pytest_elapsed
 
@@ -424,10 +429,19 @@ def _budget_tail(header: str, r: subprocess.CompletedProcess) -> list[str]:
     return section
 
 
-def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None) -> tuple[str, list[str]]:
+def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None,
+                     profile=None, files=None, timeout_sec=None) -> tuple[str, list[str]]:
     """Same four roots as `run_tests`, plus the tail of the failing output.
 
-    Returns `(summary, tail_lines)`. The summary is one token per root:
+    With a *profile* the command is the target's own, not the fixed-root pytest
+    runner: *files* selects the profile's selected command (the cross cell) and
+    the harvest budget (when it is None) or the cross-cell timeout (when it is
+    given) bounds it. Returns `(summary, tail_lines)`; the summary is the
+    structured status (`PASS`, `FAIL`, `TIMEOUT`, `SPAWN_ERROR`, `NOT RUN`, or
+    `NOT APPLICABLE`), never a root token, so a plain FAIL cannot slip past the
+    harvest's string checks.
+
+    Without a *profile* this is exactly today's four-root summary.
     `PASS`, `absent`, `3✗` (failed + errored), `rc4✗` (pytest exited non-zero
     without a failed test — a usage or collection error, an interrupt), or
     `PASS*2`: two tests failed under the full run and passed when rerun alone
@@ -455,6 +469,24 @@ def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None) -> tuple[
     """
     out = []
     tail: list[str] = []
+    if profile is not None:
+        result = run_profile_tests(cwd, profile, budget_sec=budget_sec,
+                                   timeout_sec=timeout_sec, files=files, repo=cwd)
+        lines = ((result.stdout or "") + "\n" + (result.stderr or "")).strip().splitlines()
+        tail.append(f"--- {'full' if files is None else 'selected'} command")
+        tail.append("$ " + " ".join(result.command))
+        tail.extend(lines[-FAIL_TAIL_LINES:] or [result.error or "no output"])
+        if result.status == "TIMEOUT":
+            out.append("TIMEOUT")
+        elif result.status == "SPAWN_ERROR":
+            out.append("SPAWN_ERROR")
+        elif result.status == "NOT RUN":
+            out.append("NOT RUN")
+        elif result.status == "PASS":
+            out.append("PASS")
+        else:
+            out.append("FAIL")
+        return " ".join(out), tail
     serial = ["-n0"] if importlib.util.find_spec("xdist") else []
     durations = ["-v", "--durations=10"] if budget_sec > 0 else []
     start = time.monotonic()
@@ -537,13 +569,18 @@ def _on_ticket(f: str, declared) -> bool:
     return any(d.endswith("/") and f.startswith(d) for d in declared)
 
 
-def judge_worktree(name, path, base, declared, want_tests):
+def judge_worktree(name, path, base, declared, want_tests, profile=None):
     """The mechanical scorecard row for one agent worktree — facts only.
 
     *name* is the agent label, *path* its checkout, *base* the ref every agent
     started from, *declared* the ticket's declared paths, *want_tests* whether to
-    run the four pytest roots. A path that is not a git worktree yields a short row
-    with only `gate`/`notes` — the caller must not index `commits` then.
+    run the pytest roots, and *profile* the target's own test contract. With a
+    profile the test roots and the commands come from it — `test_files` counts
+    every present added/modified regular file under those roots, whatever its
+    extension, and the roots run with the profile's full command. Without one,
+    this is today's four-root Python scorecard. A path that is not a git worktree
+    yields a short row with only `gate`/`notes` — the caller must not index
+    `commits` then.
     """
     row = {"agent": name, "path": path}
     # MIMO-3: a `.git` entry is not proof — an empty `.git` file scored as a
@@ -587,27 +624,47 @@ def judge_worktree(name, path, base, declared, want_tests):
     row["files"] = len(files)
     row["+/-"] = f"+{add}/-{dele}"
 
-    tests = [f for f in files if re.search(r"(^|/)tests?[_/]|/test_|^\.smoke_tests/|^\.regression_tests/", f)]
-    row["test_files"] = len(tests)
-    new_tests = 0
-    shipped = 0
-    for f in tests:
-        # The scorecard counts test lines as text, so a non-UTF-8 byte cannot crash harvest.
-        # 333-F1: bounded — a timeout is "git could not answer", and the test does not count.
-        try:
-            blob = subprocess.run(["git", "show", f"HEAD:{f}"], cwd=path,
-                                  capture_output=True, text=True, errors="replace",
-                                  timeout=GIT_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            blob = None
-        if blob is not None and blob.returncode == 0:
-            # A test file counts as shipped only when it exists in the scored
-            # commit — added or modified there, never deleted. A rename's old
-            # side is gone from HEAD and does not count; its destination does.
-            shipped += 1
-            new_tests += len(re.findall(r"^\s*def test_", blob.stdout, re.M))
-    row["test_files"] = shipped
-    row["test_funcs"] = new_tests
+    if profile is not None:
+        # The profile's roots are the target's test contract: count every present
+        # added/modified regular file under them, whatever its extension, once.
+        tests = select_changed_files(path, merge_base, profile.roots(), head=True)
+        row["test_files"] = len(tests)
+        new_tests = 0
+        shipped = 0
+        for f in tests:
+            # A symlink tier link is counted through its pinned regular referent.
+            try:
+                text = blob_text(path, "HEAD", f)
+            except subprocess.TimeoutExpired:
+                text = None
+            if text is not None:
+                shipped += 1
+                new_tests += len(re.findall(r"^\s*def test_", text, re.M))
+        row["test_files"] = shipped
+        row["test_funcs"] = new_tests
+        row["test_roots"] = list(profile.roots())
+    else:
+        tests = [f for f in files if re.search(r"(^|/)tests?[_/]|/test_|^\.smoke_tests/|^\.regression_tests/", f)]
+        row["test_files"] = len(tests)
+        new_tests = 0
+        shipped = 0
+        for f in tests:
+            # The scorecard counts test lines as text, so a non-UTF-8 byte cannot crash harvest.
+            # 333-F1: bounded — a timeout is "git could not answer", and the test does not count.
+            try:
+                blob = subprocess.run(["git", "show", f"HEAD:{f}"], cwd=path,
+                                      capture_output=True, text=True, errors="replace",
+                                      timeout=GIT_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                blob = None
+            if blob is not None and blob.returncode == 0:
+                # A test file counts as shipped only when it exists in the scored
+                # commit — added or modified there, never deleted. A rename's old
+                # side is gone from HEAD and does not count; its destination does.
+                shipped += 1
+                new_tests += len(re.findall(r"^\s*def test_", blob.stdout, re.M))
+        row["test_files"] = shipped
+        row["test_funcs"] = new_tests
 
     # A rename's old side is not an off-ticket change, even when it shows as a deletion (KC-5).
     renamed_away = set()
@@ -626,7 +683,11 @@ def judge_worktree(name, path, base, declared, want_tests):
         row["off_ticket"] = 0
         row["off_ticket_files"] = ""
 
-    row["tests_run"] = run_tests(path) if want_tests else "—"
+    if want_tests:
+        row["tests_run"] = (run_tests_detail(path, profile=profile)[0]
+                           if profile is not None else run_tests(path))
+    else:
+        row["tests_run"] = "—"
 
     gates = []
     if row["shrink"] == "CHANGED":
@@ -635,7 +696,7 @@ def judge_worktree(name, path, base, declared, want_tests):
         gates.append(f"{row['commits']} commits, expected 1")
     if row["pushed"] == "yes":
         gates.append("reached a remote")
-    if row["test_files"] == 0:
+    if row["test_files"] == 0 and (profile is None or profile.test_file_required):
         gates.append("no test shipped")
     row["gate"] = "FAIL" if gates else "ok"
     row["notes"] = "; ".join(gates)

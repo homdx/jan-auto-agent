@@ -239,6 +239,10 @@ from tools.contest.remote_pytest import (
 from tools.contest.policy import (HARD_DENYLIST, Decision, Policy, PolicyContext,
                                   is_full_suite_command)
 from tools.contest.roster import AgentSpec, ContestConfig
+from tools.contest.target_profile import (  # noqa: E402 — the target-owned contract, not the host roster
+    BUILTIN_MODE,
+    TargetProfile,
+)
 from tools.contest.workspace import (
     Workspace,
     agent_tmp_dir,
@@ -1486,7 +1490,8 @@ class _RootsHold:
         return False
 
 
-def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=None):
+def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=None,
+             target_profile: TargetProfile | None = None):
     """`harvest` for one worktree, with the pytest roots serialized round-wide.
 
     KC-57: `config.harvest_budget_sec` bounds the roots' wall time, and the lock
@@ -1507,7 +1512,10 @@ def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=Non
     """
     budget = _budget_left(config)
     if not run_tests:
-        return harvest(ws, ticket_path, budget_sec=budget)
+        return harvest(ws, ticket_path, budget_sec=budget,
+                       **({"profile": target_profile} if target_profile else {}))
+    if target_profile is not None:
+        remote_pytest_settings = RemotePytestSettings()
     if remote_pytest_settings is None:
         try:
             remote_pytest_settings = (
@@ -1530,7 +1538,10 @@ def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=Non
             )
     hold = _RootsHold(getattr(ws, "agent", ""), ws.path, budget, _suite_slots_armed(config))
     harvest_kwargs = dict(run_tests=True, budget_sec=budget, test_lock=hold)
-    if pytest_runner is not None:
+    if target_profile is not None:
+        # An explicit profile runs locally: no remote dispatch, no fixed roots.
+        harvest_kwargs["profile"] = target_profile
+    elif pytest_runner is not None:
         harvest_kwargs["pytest_runner"] = pytest_runner
     h = harvest(ws, ticket_path, **harvest_kwargs)
     return replace(h, waited=hold.waited, ahead=hold.ahead)
@@ -1865,6 +1876,12 @@ class RoundState:
     legs_from: str | None = None
     #: Last silent-server warning, written by the heartbeat so contest status can show it (KC-81).
     server_silent: dict | None = None
+    #: The target's real path and pinned test-profile identity (WORKFLOW-1). All four are
+    #: absent in a state.json written before this round; from_dict reads them back as None.
+    target_path: str | None = None
+    profile_path: str | None = None
+    profile_sha256: str | None = None
+    profile_mode: str | None = None
 
     @property
     def label(self) -> str:
@@ -1885,6 +1902,15 @@ class RoundState:
         # Only a round that warned carries server_silent; every older state.json is unchanged (KC-81).
         if self.server_silent is not None:
             data["server_silent"] = self.server_silent
+        # WORKFLOW-1: the pinned test contract. Older states simply lack the keys.
+        if self.target_path is not None:
+            data["target_path"] = self.target_path
+        if self.profile_path is not None:
+            data["profile_path"] = self.profile_path
+        if self.profile_sha256 is not None:
+            data["profile_sha256"] = self.profile_sha256
+        if self.profile_mode is not None:
+            data["profile_mode"] = self.profile_mode
         return data
 
     @classmethod
@@ -1898,7 +1924,11 @@ class RoundState:
                    leg=int(leg) if leg is not None else None,
                    legs=int(legs) if legs is not None else None,
                    legs_from=data.get("legs_from"),
-                   server_silent=silent if isinstance(silent, dict) else None)
+                   server_silent=silent if isinstance(silent, dict) else None,
+                   target_path=data.get("target_path"),
+                   profile_path=data.get("profile_path"),
+                   profile_sha256=data.get("profile_sha256"),
+                   profile_mode=data.get("profile_mode"))
 
     def table_rows(self) -> list:
         """One dict per agent — the SUMMARY's inputs; KC-7 renders them.
@@ -2106,7 +2136,8 @@ def _scratch_note(agent_name: str, tmp_roots, tmp_dir: str = "") -> str:
 
 
 def round_prompt(agent_name: str, ticket_path: Path, base_sha: str, *, dirty: str = "",
-                 tmp_dir: str = "", tmp_roots=(), leg_note: str = "", repo=None) -> str:
+                 tmp_dir: str = "", tmp_roots=(), leg_note: str = "", repo=None,
+                 target_profile=None) -> str:
     """The runbook's prompt for *agent_name*, plus the base sha and the permission rule.
 
     The ticket is not repeated: the session reads it from its own worktree via
@@ -2138,6 +2169,18 @@ def round_prompt(agent_name: str, ticket_path: Path, base_sha: str, *, dirty: st
         text = text + _SCRATCH_DIR_NOTE.format(tmp_dir=tmp_dir)
     if dirty:
         text = text + "\n\n" + continue_message(dirty)
+    if target_profile is not None:
+        roots = " / ".join(target_profile.roots())
+        if target_profile.test_file_required:
+            test_note = (f"This target's test roots are {roots}; ship a test under one "
+                         f"of them that fails without the change.")
+        else:
+            text = text.replace("it names, plus a test.", "it names.")
+            text = text.replace("- **A test ships with the change**, and it must fail without the change.", "")
+            text = text.replace("what changed + the test that covers it", "what changed and how you checked it")
+            test_note = (f"This target's test roots are {roots}; a test file is optional "
+                         f"for this target (test_file_required is false).")
+        text = text + "\n\n" + test_note
     if leg_note:
         text = text + "\n\n" + leg_note
     return text
@@ -3958,7 +4001,8 @@ def _is_working(working) -> bool:
 def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
               config: ContestConfig, ticket_path: Path, out_dir: Path,
               on_transition: Callable[[AgentRun], None],
-              run_tests: bool = False, agent_tmp: Path | None = None) -> AgentRun:
+              run_tests: bool = False, agent_tmp: Path | None = None,
+              target_profile: TargetProfile | None = None) -> AgentRun:
     """Drive *run* to a terminal state — single-threaded, one session for every
     turn; a context overflow (KC-54) or a reply cut off by a full context window
     (KC-56) opens a fresh one, which are the only second ``POST /session`` this
@@ -4374,7 +4418,7 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
             return failed
         run.turns.append(turn)
         _append_jsonl(agent_dir / "turns.jsonl", {"agent": spec.name, **turn})
-        prompt = round_prompt(spec.name, ticket_path, ws.base_sha, dirty=dirty,
+        prompt = round_prompt(spec.name, ticket_path, ws.base_sha, target_profile=target_profile, dirty=dirty,
                               tmp_dir=scratch_arg, tmp_roots=tuple(tmp_roots), repo=ws.path)
         continue_text = (note + "\n\n" + prompt) if note else prompt
         run.continues += 1
@@ -4506,7 +4550,7 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                 _append_jsonl(agent_dir / "turns.jsonl", {"agent": spec.name, **turn})
                 return failed
             summary = turn.pop("summary_text", "") or "(the previous session wrote no summary)"
-            continue_text = (round_prompt(spec.name, ticket_path, ws.base_sha,
+            continue_text = (round_prompt(spec.name, ticket_path, ws.base_sha, target_profile=target_profile,
                                           tmp_dir=scratch_arg, repo=ws.path)
                              + "\n\n" + CONTEXT_CONTINUE_NOTE.format(summary=summary)
                              + _carry_note())
@@ -5283,12 +5327,12 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                 leg_note = getattr(run, "leg_note", "") or ""
                 if dirty:
                     # The worktree may hold work from before a --resume; the fresh session is told (KC-22).
-                    text = round_prompt(spec.name, ticket_path, ws.base_sha, dirty=dirty,
+                    text = round_prompt(spec.name, ticket_path, ws.base_sha, target_profile=target_profile, dirty=dirty,
                                         tmp_dir=scratch_arg, tmp_roots=tuple(tmp_roots),
                                         leg_note=leg_note, repo=ws.path)
                     run.dirty_on_resume = ""  # only the first prompt carries it
                 else:
-                    text = round_prompt(spec.name, ticket_path, ws.base_sha, tmp_dir=scratch_arg,
+                    text = round_prompt(spec.name, ticket_path, ws.base_sha, target_profile=target_profile, tmp_dir=scratch_arg,
                                         tmp_roots=tuple(tmp_roots), leg_note=leg_note, repo=ws.path)
                 run.leg_note = ""  # only the first prompt carries it
             turn = {"kind": kind, "attempt": run.attempt, "sent_at": time.time()}
@@ -5327,7 +5371,7 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                     dirty = ""
                 summary = turn.pop("summary_text", "") or "(the previous session wrote no summary)"
                 carried = _carry_note()
-                text = (round_prompt(spec.name, ticket_path, ws.base_sha, dirty=dirty,
+                text = (round_prompt(spec.name, ticket_path, ws.base_sha, target_profile=target_profile, dirty=dirty,
                                       tmp_dir=scratch_arg, repo=ws.path)
                         + "\n\n" + CONTEXT_CONTINUE_NOTE.format(summary=summary)
                         + carried
@@ -5428,7 +5472,7 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                     run.turns.append(turn)
                     _append_jsonl(agent_dir / "turns.jsonl", {"agent": spec.name, **turn})
                     continue_text = round_prompt(
-                        spec.name, ticket_path, ws.base_sha, dirty="",
+                        spec.name, ticket_path, ws.base_sha, target_profile=target_profile, dirty="",
                         tmp_dir=scratch_arg, tmp_roots=tuple(tmp_roots), repo=ws.path)
                     continue
             if (context_aborted[0] and idle.status == "error"
@@ -5781,7 +5825,7 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                                 _append_jsonl(agent_dir / "turns.jsonl",
                                               {"agent": spec.name, **turn})
                                 continue_text = (round_prompt(
-                                    spec.name, ticket_path, ws.base_sha, dirty=dirty,
+                                    spec.name, ticket_path, ws.base_sha, target_profile=target_profile, dirty=dirty,
                                     tmp_dir=scratch_arg, tmp_roots=tuple(tmp_roots), repo=ws.path)
                                     + _carry_note())
                                 continue
@@ -5827,7 +5871,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                         # tests while validating even a deadline-created commit.
                         transition(AgentState.HARVESTING, note="tests on" if run_tests else "tests off")
                         verdict = _harvest(ws, ticket_path, run_tests, config,
-                                           remote_pytest_settings=remote_pytest_settings)
+                                           remote_pytest_settings=remote_pytest_settings,
+                                           **({"target_profile": target_profile} if target_profile else {}))
                         turn["harvest"] = {
                             "verdict": verdict.verdict,
                             "reasons": [r.code for r in verdict.reasons],
@@ -5866,8 +5911,10 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
             # The harvest is the judge's time, so the hard limit is paused for it (round 83, KC-58).
             paused = pause_time_up()
             try:
-                verdict = _harvest(ws, ticket_path, run_tests, config,
-                                   remote_pytest_settings=remote_pytest_settings)
+                harvest_kwargs = {"remote_pytest_settings": remote_pytest_settings}
+                if target_profile is not None:
+                    harvest_kwargs["target_profile"] = target_profile
+                verdict = _harvest(ws, ticket_path, run_tests, config, **harvest_kwargs)
             finally:
                 if paused:
                     resume_time_up()
@@ -5902,7 +5949,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
             silent_retries = 0
             transition(AgentState.REWORK, note=f"attempt {run.attempt} {elapsed_str} — "
                        + ", ".join(r.code for r in verdict.reasons))
-            rework_text = rework_message(verdict, run.attempt, int(config.max_rework))
+            rework_text = rework_message(verdict, run.attempt, int(config.max_rework),
+                                         **({"profile": target_profile} if target_profile else {}))
     finally:
         # A slot does not outlive its agent; the next waiter is answered at once (KC-58).
         try:
@@ -5993,7 +6041,8 @@ class _Stopped(Exception):
 
 
 def _plan(config: ContestConfig, workspaces: list, ticket_path: Path,
-          resume: RoundState | None, run_tests: bool = False) -> list:
+          resume: RoundState | None, run_tests: bool = False,
+          target_profile: TargetProfile | None = None) -> list:
     """The `AgentRun` per workspace: fresh, carried over, or restarted for resume.
 
     *run_tests* applies to the mid-flight harvest too: a resume must not call a
@@ -6010,7 +6059,11 @@ def _plan(config: ContestConfig, workspaces: list, ticket_path: Path,
             # Mid-flight at the round's death, or ERROR on Kilo's store with a dirty tree (KC-62).
             run.resumable = False      # spent on this restart, so a later plain ERROR is not
             run.workspace = ws
-            verdict = _harvest(ws, ticket_path, run_tests, config)
+            if target_profile is not None:
+                verdict = _harvest(ws, ticket_path, run_tests, config,
+                                   target_profile=target_profile)
+            else:
+                verdict = _harvest(ws, ticket_path, run_tests, config)
             if verdict.verdict == "READY":
                 run.state, run.commit = AgentState.READY, verdict.commit
             else:
@@ -6504,7 +6557,8 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
               server_pid: int | None = None,
               legs: int | None = None,
               legs_from: str | None = None,
-              log_path: str | None = None) -> RoundState:
+              log_path: str | None = None,
+              target_profile: TargetProfile | None = None) -> RoundState:
     """One round — or, with *leg*, one leg of it: a `run_agent` per workspace in a
     pool of `config.max_parallel`.
 
@@ -6552,16 +6606,34 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
     _TEST_RUNS_LOCK.configure(getattr(config, "harvest_parallel_slots", 1))
     _log.info("judge harvest parallel slots: %s", _TEST_RUNS_LOCK._limit)
     workspaces = list(workspaces)
+    # Legacy targets retain the separate pytest invocations and tier handling.
+    identity = target_profile
+    if target_profile is not None and target_profile.path is None:
+        target_profile = None
     if carry is not None and resume is not None:
         raise ValueError("a leg starts from the leg before it or from a resumed state, not both")
     if carry is not None:
         runs = _plan_leg(config, workspaces, ticket_path, carry, records or {}, int(leg or 2))
     else:
-        runs = _plan(config, workspaces, ticket_path, resume, run_tests=run_tests)
+        runs = _plan(config, workspaces, ticket_path, resume, run_tests=run_tests,
+                     target_profile=target_profile)
+    # The host keeps its exact old state.json bytes when it has no profile file;
+    # an external run (a real profile or the marked legacy fallback) records the
+    # pinned identity. BUILTIN_DEFAULTS is the host's, so it is not written.
+    record_profile = (identity is not None
+                     and identity.mode != BUILTIN_MODE)
     state = RoundState(round_no=round_no, ticket=ticket_path.name,
                        base_sha=workspaces[0].base_sha if workspaces else "",
                        started_at=resume.started_at if resume is not None else time.time(),
-                       agents=runs, leg=leg, legs=legs, legs_from=legs_from)
+                       agents=runs, leg=leg, legs=legs, legs_from=legs_from,
+                       target_path=getattr(identity, "target", None)
+                       if record_profile else None,
+                       profile_path=getattr(identity, "path", None)
+                       if record_profile else None,
+                       profile_sha256=getattr(identity, "sha256", None)
+                       if record_profile else None,
+                       profile_mode=getattr(identity, "mode", None)
+                       if record_profile else None)
     lock = threading.Lock()
     stop = threading.Event()
     since: dict = {run.agent.name: time.monotonic() for run in runs}   # state entered at
@@ -6607,7 +6679,8 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
         try:
             run_agent(run, backend=backend, policy=policy, config=config,
                       ticket_path=ticket_path, out_dir=out_dir, on_transition=on_transition,
-                      run_tests=run_tests, agent_tmp=agent_tmp)
+                      run_tests=run_tests, agent_tmp=agent_tmp,
+                      target_profile=target_profile)
         except _Stopped:
             pass
         finally:

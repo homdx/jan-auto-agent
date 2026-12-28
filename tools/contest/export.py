@@ -26,6 +26,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shlex
 import sys
 import time
 from datetime import datetime, timezone
@@ -620,7 +621,37 @@ def _gate_lines(out_dir, state) -> list:
     return lines
 
 
-def write_summary(out_dir, state, base_sha, paths, *, repo=None, gate="") -> Path:
+def _external_next_commands(out_dir, state, base_sha, paths, repo, profile,
+                           cross_out, tasks):
+    """The Next commands for an external-target round: absolute host scripts, quoted.
+
+    `setup_worktrees.py` re-applies the patches and can change SHAs, so it is
+    only the setup; the judge is given the original `state.json`, the target,
+    the ticket folder, the original workspaces and the actual `--cross-out`
+    (the round's own out folder, including an `--out` override). Nothing here
+    substitutes the setup's output for the original evidence.
+    """
+    out = Path(out_dir)
+    judge_script = _JUDGE_SCRIPT.resolve()
+    setup_script = (Path(__file__).resolve().parents[2] / "contest-bench" /
+                    "harness" / "setup_worktrees.py").resolve()
+    entrants = (out / ENTRANTS_FILE).resolve()
+    wt = (out / "wt").resolve()
+    judge = [sys.executable, str(judge_script), "--round", str(state.round_no),
+             "--state", str((out / "state.json").resolve()),
+             "--target", str(Path(repo).resolve()),
+             "--tasks", str(Path(tasks).resolve()),
+             "--cross-out", str(Path(cross_out).resolve())]
+    for name, path in paths:
+        judge += ["--worktree", f"{name}={Path(path).resolve()}"]
+    setup = [sys.executable, str(setup_script), str(entrants),
+             "--repo", str(Path(repo).resolve()), "--wt", str(wt)]
+    return [" ".join(shlex.quote(part) for part in setup),
+            " ".join(shlex.quote(part) for part in judge)]
+
+
+def write_summary(out_dir, state, base_sha, paths, *, repo=None, gate="",
+                  target=None, profile=None, cross_out=None, tasks=None) -> Path:
     """Write `<out_dir>/SUMMARY.md` — the round's facts, table, gate decisions, next commands.
 
     Three parts, in order: a header of the ticket, the base, the gate model, the
@@ -681,17 +712,29 @@ def write_summary(out_dir, state, base_sha, paths, *, repo=None, gate="") -> Pat
     decision_part.append("")
 
     entrants = _display_of(out / ENTRANTS_FILE, root)
-    judge_parts = [f"{_JUDGE} --round {round_no}", f"--base {base_sha or '-'}"]
-    for name, path in worktrees:
-        judge_parts.append(f"--worktree {name}={path}")
-    # The claims phase is the question the round ends with, so it is named only when the ticket
-    # carries the section: a ticket without it would print a flag the phase would judge nothing.
-    if ticket_has_claims(out, ticket, repo):
-        judge_parts.append("--claims")
-    next_part = ["## Next", "", "```bash"]
-    if paths:
-        next_part.append(f"{_SETUP_WORKTREES} {entrants} --wt {_display_of(out, root)}/wt")
-    next_part += [" ".join(judge_parts), "```", ""]
+    if target is not None or profile is not None:
+        # WORKFLOW-1: an external target's Next commands carry the pinned state,
+        # the target, the ticket folder and the real cross-out; the host's two
+        # commands stay exactly as they were.
+        next_part = ["## Next", "", "```bash"]
+        if paths:
+            next_part.extend(_external_next_commands(
+                out, state, base_sha, worktrees, repo or Path.cwd(), profile,
+                cross_out or out, tasks or (Path(repo or ".").resolve() / "epic-tasks")))
+        next_part.append("```")
+        next_part.append("")
+    else:
+        judge_parts = [f"{_JUDGE} --round {round_no}", f"--base {base_sha or '-'}"]
+        for name, path in worktrees:
+            judge_parts.append(f"--worktree {name}={path}")
+        # The claims phase is the question the round ends with, so it is named only when the ticket
+        # carries the section: a ticket without it would print a flag the phase would judge nothing.
+        if ticket_has_claims(out, ticket, repo):
+            judge_parts.append("--claims")
+        next_part = ["## Next", "", "```bash"]
+        if paths:
+            next_part.append(f"{_SETUP_WORKTREES} {entrants} --wt {_display_of(out, root)}/wt")
+        next_part += [" ".join(judge_parts), "```", ""]
 
     out.mkdir(parents=True, exist_ok=True)
     target = out / SUMMARY_FILE
