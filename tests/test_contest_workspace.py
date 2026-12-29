@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -752,6 +754,57 @@ def test_prepare_round_defaults_to_a_clone_per_agent(repo, clone_config):
     # the repo holds no worktree of the round and no branch of it
     assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
     assert _git(repo, "branch", "--list", "contest/40/*").strip() == ""
+
+
+@pytest.mark.parametrize("force_fallback", [False, True], ids=["precheck", "race-fallback"])
+def test_prepare_round_clones_when_object_store_and_rounds_are_on_different_filesystems(
+    repo, tmp_path, monkeypatch, force_fallback
+):
+    """A /tmp host repo must prepare clones under a separate mount without hardlinking.
+
+    This is an integration reproduction, not an asserted Git error string or a pinned
+    commit: source and base are created by the fixture, and the test only requires that
+    Git objects and the rounds directory really have different ``st_dev`` values.
+    """
+    separate_fs = Path("/dev/shm")
+    if not separate_fs.is_dir():
+        pytest.skip("no second filesystem mount is available")
+    try:
+        rounds_parent = Path(tempfile.mkdtemp(prefix="contest-workspace-exdev-",
+                                              dir=str(separate_fs)))
+    except OSError as exc:
+        pytest.skip(f"cannot create fixture on /dev/shm: {exc}")
+    try:
+        common = Path(_git(repo, "rev-parse", "--git-common-dir").strip())
+        if not common.is_absolute():
+            common = repo / common
+        objects = common.resolve() / "objects"
+        if os.stat(objects).st_dev == os.stat(rounds_parent).st_dev:
+            pytest.skip("available temp directories share one filesystem")
+        if force_fallback:
+            # Simulate the filesystem changing after the device check (or an
+            # object alternate on another mount) without baking Git's error
+            # wording into the test. The first real clone attempts hardlinks;
+            # its failure must fall back to copied objects.
+            monkeypatch.setattr(workspace_mod, "_clone_needs_object_copies",
+                                lambda *_args: False)
+
+        config = _cfg(tmp_path, rounds_dir=str(rounds_parent / "rounds"), tmp_roots=())
+        base = _base_sha(repo)
+        workspaces = prepare_round(repo, config, 41, base)
+
+        assert len(workspaces) == len(config.agents)
+        for ws in workspaces:
+            assert ws.kind == "clone"
+            assert (ws.path / ".git").is_dir()
+            assert _git(ws.path, "rev-parse", "HEAD").strip() == base
+            assert _git(ws.path, "config", "--get", "remote.origin.url").strip() == str(repo)
+            object_rel = Path(base[:2]) / base[2:]
+            assert (objects / object_rel).is_file()
+            assert (objects / object_rel).stat().st_ino != \
+                ((ws.path / ".git" / "objects" / object_rel).stat().st_ino)
+    finally:
+        shutil.rmtree(rounds_parent, ignore_errors=True)
 
 
 def test_two_clones_have_independent_stash_stacks(repo, clone_config):

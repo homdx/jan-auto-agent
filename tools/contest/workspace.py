@@ -25,8 +25,10 @@ one repository, and every worktree shares that repository's single ``refs/stash`
 so two agents that both ran "stash my change, run the tests, pop" popped each
 other's work (round 103: ``hy3``'s tree was, byte for byte, another agent's file,
 and ``hy3``'s own work survived only as an unreachable stash commit). A clone made
-by ``git clone --local`` costs about the same — the objects are hard links — and
-keeps its own ``refs/stash``, index, ``HEAD``, branches and config, so a ``git
+by ``git clone --local`` costs about the same when source objects and destination
+share a filesystem — the objects are hard links. Across filesystems it uses
+``--no-hardlinks`` and copies the objects instead, while keeping its own
+``refs/stash``, index, ``HEAD``, branches and config, so a ``git
 stash``, a ``git checkout`` and a ``git branch -D`` stay inside the agent. The
 clone's push URL is cut at the same time, so ``git push origin HEAD`` fails in git
 itself rather than in the LLM gate's prompt. The worktree path is unchanged and
@@ -507,14 +509,69 @@ def _copy_hooks_path(repo: Path, clone: Path) -> None:
                      type(exc).__name__, exc)
 
 
+def _clone_needs_object_copies(repo: Path, destination_root: Path) -> bool:
+    """Whether the source object store and clone destination are on different filesystems.
+
+    ``git clone --local`` hard-links object files by default. A host checkout can
+    be a linked worktree whose common object store is under the host filesystem,
+    while a target's ``rounds_dir`` is under ``/tmp`` or another mount. Comparing
+    the actual common object directory with the nearest existing destination
+    ancestor lets us keep the fast hard-link path on one filesystem and select
+    Git's copy mode before a cross-device link can fail.
+
+    If Git cannot resolve its common directory or either path cannot be statted,
+    prefer copies: this costs more but does not make workspace creation depend on
+    hard links being available.
+    """
+    common = _git(repo, ["rev-parse", "--git-common-dir"], check=False)
+    if common.returncode != 0 or not common.stdout.strip():
+        return True
+    common_path = Path(common.stdout.strip())
+    if not common_path.is_absolute():
+        common_path = repo / common_path
+    objects = common_path.resolve() / "objects"
+
+    destination = destination_root
+    while not destination.exists() and destination != destination.parent:
+        destination = destination.parent
+    try:
+        return os.stat(objects).st_dev != os.stat(destination).st_dev
+    except OSError:
+        return True
+
+
+def _remove_failed_clone(path: Path, repo: Path) -> None:
+    """Remove only a partial clone that identifies *repo* as its origin."""
+    if not path.exists():
+        return
+    if path.is_symlink() or not path.is_dir():
+        raise WorkspaceError(
+            f"failed clone left {path} as a non-directory or symlink — refusing cleanup"
+        )
+    origin = _clone_origin(path)
+    try:
+        ours = origin is not None and Path(origin).resolve() == repo
+    except (OSError, RuntimeError):
+        ours = False
+    if not ours:
+        raise WorkspaceError(
+            f"failed clone left {path} without a verified origin for {repo} — "
+            f"refusing cleanup of an unowned directory"
+        )
+    shutil.rmtree(path)
+
+
 def reset_clone(repo, rounds_dir, round_no: int, agent: str, base_sha: str,
                 *, force: bool = False) -> Workspace:
     """A fresh, idempotent local clone for *agent* at *base_sha*.
 
     Path ``<rounds_dir>/<NN>-<agent>``, branch ``contest/<NN>/<agent>``. Built
-    with ``git clone --local --no-checkout`` — the clone hard-links the repo's
-    objects, so it costs about what a worktree does — then checked out onto its
-    own branch at the base. KC-59: a clone has its own ``refs/stash``, index,
+    with ``git clone --local --no-checkout`` when the common object store and
+    destination are on one filesystem; across filesystems it adds
+    ``--no-hardlinks`` and copies Git objects. This retains the cheap hard-link
+    path where it is safe and avoids ``EXDEV`` on a host checkout whose objects
+    and target rounds directory live on different mounts. Then checked out onto
+    its own branch at the base. KC-59: a clone has its own ``refs/stash``, index,
     ``HEAD``, branches and config, so a ``git stash`` in this agent's checkout
     can never pop another agent's work off the repo's shared worktree stack, and
     its push URL is cut while the clone is ours to shape.
@@ -577,8 +634,31 @@ def reset_clone(repo, rounds_dir, round_no: int, agent: str, base_sha: str,
             # --fresh drops the edits; without -f a checkout refuses on a conflicting file.
             _git(path, ["checkout", *(["-f"] if force else []), "-B", branch, base_sha])
     if not path.exists():
-        _git(repo_path, ["clone", "--local", "--no-checkout", "-q", str(repo_path),
-                         str(path)])
+        clone_args = ["clone", "--local", "--no-checkout", "-q", str(repo_path), str(path)]
+        needs_copies = _clone_needs_object_copies(repo_path, root)
+        if needs_copies:
+            clone_args.insert(2, "--no-hardlinks")
+        try:
+            _git(repo_path, clone_args)
+        except WorkspaceError as local_error:
+            if needs_copies:
+                raise
+            # A same-device check can miss an alternate object store or a mount
+            # change between stat and clone. Retry once with copies, without
+            # matching Git's localized stderr or depending on one error string.
+            _remove_failed_clone(path, repo_path)
+            _log.warning("local clone for %s failed; retrying with copied Git objects: %s",
+                         path, local_error)
+            copy_args = ["clone", "--local", "--no-hardlinks", "--no-checkout", "-q",
+                         str(repo_path), str(path)]
+            try:
+                _git(repo_path, copy_args)
+            except WorkspaceError as copy_error:
+                _remove_failed_clone(path, repo_path)
+                raise WorkspaceError(
+                    f"local clone failed ({local_error}); retry with copied Git objects "
+                    f"also failed ({copy_error})"
+                ) from copy_error
         _git(path, ["checkout", "-q", "-B", branch, base_sha])
 
     _disable_push(path)
