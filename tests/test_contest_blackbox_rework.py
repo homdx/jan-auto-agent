@@ -156,7 +156,7 @@ def test_pack_correction_new_digest_requires_approval(tmp_path):
     target, base = t.init_target(tmp_path)
     t.tmp_target = (target, base)
     cand, sha = t.clone_candidate(tmp_path, target, "c1", t.FIXED)
-    state_path = t.make_state(tmp_path, target, base,
+    state_path = t.make_state(target, target, base,
                               [t.agent_entry("c1", cand, sha, "clone", base)])
     acceptance = t.make_acceptance(tmp_path)
     private = tmp_path / "host-private"
@@ -215,3 +215,12 @@ def test_observer_state_refuses_stale_reuse():
     state.pin(base_sha="a" * 40)
     with pytest.raises(ic.IdentityError, match="stale reuse"):
         state.pin(base_sha="b" * 40)
+
+
+def test_rework_queue_refuses_wrong_round_leg_and_boolean_attempt(tmp_path):
+    state = _round_state()
+    queue = RunnerReworkQueue(tmp_path / "queue.json")
+    request = dict(agent="c1", old_sha=state.agents[0].commit, attempt=1, pack_digest="p")
+    for change in (dict(round=state.round_no + 1), dict(leg=99), dict(attempt=True)):
+        with pytest.raises(ValueError):
+            queue.enqueue({**request, **change}, state)

@@ -66,7 +66,7 @@ def make_observer(tmp_path, *, event_source=None, candidates=None, monkeypatch=N
         active = tmp_path / "active"
         active.mkdir()
         agents.append(t.agent_entry("c2", active, None, "clone", base, state="PROMPTED"))
-    state_path = t.make_state(tmp_path, target, base, agents)
+    state_path = t.make_state(target, target, base, agents)
     acceptance = t.make_acceptance(tmp_path)
     private_dir = tmp_path / "host-private"
     inputs = bo.ObserverInputs(
@@ -155,7 +155,7 @@ def test_author_receives_only_approved_inputs(tmp_path, monkeypatch):
     # Candidate-only canaries in the worktree and in a candidate-only log/result.
     (cand / "canary.txt").write_text("CANDIDATE_ONLY_SECRET")
     (cand / "result-canary.json").write_text("CANDIDATE_RESULT_SECRET")
-    state_path = t.make_state(tmp_path, target, base,
+    state_path = t.make_state(target, target, base,
                               [t.agent_entry("c1", cand, sha, "clone", base)])
     acceptance = t.make_acceptance(tmp_path)
     private_dir = tmp_path / "host-private"
@@ -224,7 +224,7 @@ def test_candidate_ready_during_review_queued_and_runs_once(tmp_path, monkeypatc
     target, base = t.init_target(tmp_path)
     t.tmp_target = (target, base)
     c1, sha1 = t.clone_candidate(tmp_path, target, "c1", t.FIXED)
-    state_path = t.make_state(tmp_path, target, base,
+    state_path = t.make_state(target, target, base,
                               [t.agent_entry("c1", c1, sha1, "clone", base)])
     acceptance = t.make_acceptance(tmp_path)
     private_dir = tmp_path / "host-private"
@@ -262,7 +262,7 @@ def test_terminal_round_without_ready_ends_without_model_call(tmp_path, monkeypa
     empty.mkdir()
     target2, base2 = t.init_target(empty)
     t.tmp_target = (target2, base2)
-    state_path = t.make_state(tmp_path, target2, base2, [
+    state_path = t.make_state(target2, target2, base2, [
         t.agent_entry("c1", target2, None, "clone", base2, state="GAVE_UP")])
     acceptance2 = t.make_acceptance(tmp_path)
     private_dir = tmp_path / "host-private2"
@@ -299,7 +299,7 @@ def test_resume_runs_only_missing_work(tmp_path, monkeypatch):
     # c2 is still working when the observer first checks c1, so the observer
     # must stay RUNNING and never go terminal before the round ends.
     c2, _ = t.clone_candidate(tmp_path, target, "c2", t.FIXED)
-    state_path = t.make_state(tmp_path, target, base, [
+    state_path = t.make_state(target, target, base, [
         t.agent_entry("c1", c1, sha1, "clone", base),
         t.agent_entry("c2", c2, None, "clone", base, state="PROMPTED")])
     acceptance = t.make_acceptance(tmp_path)
@@ -415,3 +415,181 @@ def test_observer_cli_matches_operator_command_contract(capsys):
     assert "--state" in status and "--json" in status
     approve = help_text(["observe", "approve", "--help"])
     assert all(flag in approve for flag in ("--state", "--digest", "--actor"))
+
+
+def test_blinded_before_approval_and_rechecks_isolation_on_resume(tmp_path, monkeypatch):
+    observer, target, base, state, acceptance, private = make_observer(tmp_path)
+    monkeypatch.setattr(ic, "eligible_candidates", lambda *a: pytest.fail("read workspace"))
+    assert observer.step().stage == bo.STAGE_AWAITING_APPROVAL
+    review = ic.read_review(Path(observer.state.pack_path) / ic.REVIEW_FILE)
+    assert review.acceptance_map_sha256 == ic.load_acceptance_map(acceptance)[1]
+    approve_observed(observer, target, base, acceptance)
+    observer.inputs.isolation = None
+    assert bo.BlackBoxObserver(observer.inputs).step().stage == bo.STAGE_NOT_RUN
+
+
+def test_private_storage_and_bad_round_pins_stop_before_authoring(tmp_path):
+    observer, target, base, state, acceptance, private = make_observer(
+        tmp_path, author_call=lambda _: pytest.fail("model called"))
+    observer.inputs.private_dir = target / "private"
+    assert bo.BlackBoxObserver(observer.inputs).step().stage == bo.STAGE_NOT_RUN
+    assert not (target / "private").exists()
+    observer.inputs.private_dir = private
+    data = json.loads(state.read_bytes())
+    data["profile_sha256"] = "0" * 64
+    state.write_text(json.dumps(data))
+    assert observer.step().stage == bo.STAGE_NOT_RUN
+
+
+def test_model_failure_stops_and_restart_does_not_repeat_draft(tmp_path):
+    calls = []
+
+    def unavailable(prompt):
+        calls.append(1)
+        raise ValueError("provider unavailable")
+
+    observer, *_ = make_observer(tmp_path, author_call=unavailable)
+    assert observer.step().stage == bo.STAGE_PACK_REVIEW_REQUIRED
+    assert bo.BlackBoxObserver(observer.inputs).step().stage == bo.STAGE_PACK_REVIEW_REQUIRED
+    assert calls == [1, 1]
+
+
+def test_two_observers_share_one_draft_and_reject_pack_drift(tmp_path):
+    calls = []
+    observer, target, base, state, acceptance, private = make_observer(
+        tmp_path, author_call=lambda prompt: calls.append(1) or _author_reply(prompt))
+    second = bo.BlackBoxObserver(observer.inputs)
+    observer.step()
+    second.step()
+    assert calls == [1]
+    approve_observed(observer, target, base, acceptance)
+    (Path(observer.state.pack_path) / "probes/check.py").write_text("raise Exception()")
+    assert observer.step().stage == bo.STAGE_PACK_REVIEW_REQUIRED
+    assert not observer._results_dir().exists()
+
+
+def test_verified_failures_get_individual_budgets_and_fresh_confirmation(tmp_path, monkeypatch):
+    from tools.contest.runner import RunnerReworkQueue
+
+    observer, target, base, state, acceptance, private = make_observer(tmp_path)
+    data = json.loads(state.read_bytes())
+    for name in ("bad1", "bad2"):
+        path, sha = t.clone_candidate(tmp_path, target, name, t.BROKEN)
+        data["agents"].append(t.agent_entry(name, path, sha, "clone", base))
+    state.write_text(json.dumps(data))
+    queue = RunnerReworkQueue(private / "queue.json")
+    observer.inputs.runner_queue = queue
+    seen = []
+    real = ic.run_probe
+
+    def counted(*args, **kwargs):
+        seen.append(kwargs["extra_env"]["CANDIDATE_SHA"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ic, "run_probe", counted)
+    observer.step()
+    approve_observed(observer, target, base, acceptance)
+    for _ in range(6):
+        observer.step()
+    requests = queue.drain(observer.state_reader(), expected_digest=observer.state.pack_digest)
+    assert {q["agent"] for q in requests} == {"bad1", "bad2"}
+    assert len(requests) == 2
+    assert seen.count(data["agents"][0]["commit"]) == 1
+    for request in requests:
+        assert seen.count(request["old_sha"]) == 2
+        assert request["attempt"] == 1
+        assert "add returns the sum" in request["message"]
+        assert "black-box" not in request["message"]
+
+
+def test_unreproduced_failure_never_enqueues(tmp_path, monkeypatch):
+    from tools.contest.runner import RunnerReworkQueue
+
+    observer, target, base, state, acceptance, private = make_observer(tmp_path)
+    path, sha = t.clone_candidate(tmp_path, target, "flaky", t.BROKEN)
+    state.write_text(json.dumps({**json.loads(state.read_bytes()),
+                                 "agents": [t.agent_entry("flaky", path, sha, "clone", base)]}))
+    observer.inputs.runner_queue = RunnerReworkQueue(private / "queue.json")
+    real = ic.run_probe
+    attempts = []
+
+    def flaky(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if kwargs["extra_env"]["CANDIDATE_SHA"] == sha:
+            attempts.append(1)
+            if len(attempts) == 2:
+                result["checks"][0]["status"] = result["status"] = "PASS"
+        return result
+
+    monkeypatch.setattr(ic, "run_probe", flaky)
+    observer.step()
+    approve_observed(observer, target, base, acceptance)
+    assert observer.step().stage == bo.STAGE_PACK_REVIEW_REQUIRED
+    assert len(attempts) == 2
+    assert not (private / "queue.json").exists()
+
+
+def test_cli_host_adapter_approval_and_verified_run(tmp_path, monkeypatch):
+    from tools.contest import cli, draft
+
+    observer, target, base, state, acceptance, private = make_observer(tmp_path)
+    host = tmp_path / "host"
+    host.mkdir()
+    roster = host / "contest.ini"
+    roster.write_text("""[contest]
+backend = openrouter
+openrouter_llm_profile = sim
+gate_llm_profile = writer
+draft_llm_profile = writer
+blackbox_review_llm_profile = critic
+[sim]
+model = m
+base_url = https://fixture.invalid/v1
+api_key = unused
+provider_id = p
+[writer]
+model = author
+base_url = https://author.invalid/v1
+provider_id = author
+[critic]
+model = reviewer
+base_url = https://review.invalid/v1
+provider_id = reviewer
+[contest.agent.c1]
+model = p/m
+""")
+    (host / "contest.local.ini").write_text("[writer]\napi_key=x\n[critic]\napi_key=y\n")
+    proof = host / "verify"
+    proof.write_text("#!/bin/sh\ncat >/dev/null\necho ISOLATED\n")
+    proof.chmod(0o700)
+    calls = []
+
+    def model(settings, system):
+        def answer(prompt):
+            calls.append(settings.model)
+            assert "add returns the sum" in prompt
+            if settings.model == "author":
+                assert "fixture contract" in prompt and "RESULT_FILE" in prompt
+                return _author_reply(prompt)
+            return _reviewer_reply(prompt)
+        return answer
+
+    monkeypatch.setattr(draft, "llm_call_for", model)
+    contract = host / "contract"
+    contract.write_text("fixture contract")
+    common = ["--target", str(target), "--state", str(state), "--observer-dir", str(private),
+              "--acceptance-map", str(acceptance), "--roster", str(roster), "--max-steps", "1",
+              "--contract", str(contract), "--isolation-check", str(proof)]
+    assert cli.main(["observe", "start", *common]) == 2
+    saved = bo._read_state(private)
+    assert saved.stage == bo.STAGE_AWAITING_APPROVAL
+    assert not (private / "results").exists()
+    approve = ["observe", "approve", "--state", str(private), "--actor", "op|https://op.invalid|u",
+               "--roster", str(roster), "--digest"]
+    assert cli.main([*approve, "wrong"]) == 1
+    assert cli.main([*approve, saved.pack_digest]) == 0
+    assert cli.main(["observe", "resume", *common]) == 0
+    assert calls == ["author", "reviewer"]
+    report = json.loads((private / "results" / saved.pack_digest / "comparison.json").read_bytes())
+    assert report["candidates"][0]["status"] == "PASS"
+    assert not (target / "workflow").exists()

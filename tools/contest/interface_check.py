@@ -1194,6 +1194,10 @@ def build_review_prompt(ticket_text, acceptance_ids, pack, probe_sources=None):
             lines.append("```")
             lines.append("")
     lines.extend([
+        "Verify that all probe sources are under probes/, read CANDIDATE_ROOT, "
+        "and write version 1 JSON to RESULT_FILE with matching probe_id and checks "
+        "containing exactly id, status (PASS or FAIL), and string detail. "
+        "Require exit zero even for check failures.",
         "## Answer",
         "",
         'Reply with one JSON object: {"verdict": "approve" | "revise", '
@@ -1274,6 +1278,13 @@ def _write_pack_and_probes(pack, bundle, sources=None):
     input, and an empty ``probes/`` gets a README so the bundle still loads.
     """
     bundle = Path(bundle)
+    if bundle.is_symlink() or (bundle.exists() and any(bundle.iterdir())):
+        raise DraftPackError("use a fresh directory for each draft revision")
+    if not isinstance(sources, Mapping) or any(
+            not isinstance(name, str) or not name.startswith("probes/")
+            or ".." in PurePosixPath(name).parts or not isinstance(text, str)
+            for name, text in sources.items()):
+        raise DraftPackError("draft sources must be text under probes/")
     bundle.mkdir(parents=True, exist_ok=True)
     _write_json_atomic(bundle / PACK_FILE, pack.to_dict())
     referenced = set()
@@ -1334,7 +1345,14 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
         'Reply with one JSON object: {"pack_id": "...", "probes": [{"id": "...", '
         '"argv": ["...", "..."], "timeout_sec": 5, "needs_port": false, '
         '"checks": [{"id": "...", "expectation": "...", "acceptance_ids": ["..."]}]}], '
-        '"sources": {"probe.py": "#!/usr/bin/env python3\\n..."}}.',
+        '"sources": {"probes/check.py": "#!/usr/bin/env python3\\n..."}}.',
+        "Provide complete UTF-8 sources under probes/. Use argv such as "
+        '["python3","probes/check.py"]. Run from the bundle directory. '
+        "Read CANDIDATE_ROOT, CANDIDATE_SHA, SCRATCH_DIR and RESULT_FILE from the environment. "
+        "Write exactly one JSON object to RESULT_FILE and exit zero even for check failures. "
+        'Use {"version":1,"probe_id":"<probe id>","checks":[{"id":"<check id>",'
+        '"status":"PASS","detail":"..."}]} with PASS or FAIL for each declared check. '
+        "Use the same probe and check IDs in the manifest and result.",
         "argv is an executable plus arguments, not a shell string. Every check must "
         "state observable public behavior and the Acceptance IDs it covers. "
         "Put any probe source the argv names under \"sources\" with its bundle-relative path.",
@@ -2341,7 +2359,7 @@ def _terminal_handler(signum):
 
 def run_blackbox(state, pack, *, target, output=None, approval_path=None,
                  review_path=None, roster=None, runner_version=RUNNER_VERSION,
-                 timeout_scale=1.0, acceptance_map=None):
+                 timeout_scale=1.0, acceptance_map=None, only_candidate=None):
     """Run one pack against the base and every eligible candidate.
 
     Validates the state/profile identity, the approval pins and the entrant set
@@ -2363,7 +2381,7 @@ def run_blackbox(state, pack, *, target, output=None, approval_path=None,
                                  approval_path=approval_path, review_path=review_path,
                                  roster=roster, runner_version=runner_version,
                                  timeout_scale=timeout_scale,
-                                 acceptance_map=acceptance_map)
+                                 acceptance_map=acceptance_map, only_candidate=only_candidate)
     finally:
         for sig, handler in old_handlers.items():
             try:
@@ -2374,7 +2392,7 @@ def run_blackbox(state, pack, *, target, output=None, approval_path=None,
 
 def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                  review_path=None, roster=None, runner_version=RUNNER_VERSION,
-                 timeout_scale=1.0, acceptance_map=None):
+                 timeout_scale=1.0, acceptance_map=None, only_candidate=None):
     state_obj, state_path = _resolve_state_file(state)
     if isinstance(pack, BlackBoxPack):
         raise ApprovalError("execution requires a bundle with verified probe sources")
@@ -2525,6 +2543,13 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
         return {"status": "NOT RUN",
                 "reason": "no eligible candidate: zero READY entries with one commit above the base",
                 "eligible": [], "skipped": skipped, "output": str(output_path)}
+
+    # A confirmation run still validates the complete roster and every READY
+    # workspace, then exports only the requested immutable commit and baseline.
+    if only_candidate is not None:
+        eligible = [e for e in eligible if (e["name"], e["commit"]) == only_candidate]
+        if len(eligible) != 1:
+            raise ApprovalError("confirmation candidate changed")
 
     # 4. cells
     scratch_root = output_path / SCRATCH_DIRNAME

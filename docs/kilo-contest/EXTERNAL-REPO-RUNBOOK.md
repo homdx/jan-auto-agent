@@ -362,6 +362,33 @@ continues.
 - Status reports reveal only the stage and stable digests — never pack source,
   pack path, probe input or detailed output.
 
+### Host configuration
+
+Configure `[contest] draft_llm_profile` (or its existing `gate_llm_profile`
+fallback) and `blackbox_review_llm_profile` in the host roster. Give each
+profile an explicit provider ID, model and endpoint. Put keys and local
+overrides in the adjacent `contest.local.ini`. The two model identities must
+differ and the reviewer must be independent of all entrant routes. See the
+327 instructions above for Kilo endpoints. The CLI reads the host roster,
+so a model set only in `agents.ini` needs a corresponding roster profile.
+
+Pass a trusted host executable as `--isolation-check`. This is a verifier of
+an **existing runtime boundary**. It does not create a sandbox. The verifier
+must be outside the private directory, round output, target and every
+candidate checkout. It receives JSON on stdin containing `private_dir`,
+`target`, `state` and `workspaces`. It must independently establish that
+contestant tools and programs cannot access private materials, credentials
+or other cells. Only then may it exit zero and print exactly `ISOLATED`.
+A timeout (10 seconds), missing verifier or any other response refuses hidden
+work. Never substitute an unconditional success script. Use a host adapter
+with an actual isolated execution environment for untrusted code.
+
+Pass the approved public contract with `--contract`. The profile comes from
+the committed base. Optional `--profile` checks the supplied file against that
+pin. The full digest for the human decision is in `observe status --json`.
+Inspect sources and review privately before approving. Exit 2 means the
+observer did not finish, including an approval hold or refusal.
+
 ### Durable state and resume
 
 The observer persists `observer.state.json` atomically under a lock with the
@@ -371,13 +398,20 @@ pinned round identity (target/common dir, round/leg/state path, ticket blob,
 base SHA, profile and Acceptance-map digests, pack digest, reviewer, approval
 actor/time, candidate SHA, result digest, rework attempt).  Resume reconciles
 the state and the atomic pack artifacts; duplicate log lines, truncation,
-rotation, a restart and an interruption at each transition resume idempotently.
+rotation and restart trigger reconciliation. A model transport failure gets
+one retry. If a call was interrupted and its outcome is unknown, stop for
+operator review. Use a fresh observer directory for an explicitly revised
+pack and preserve the preceding directory as evidence.
 A changed ticket, base, profile, pack or candidate SHA refuses stale reuse.
 
 ### Rework
 
-Only a reproducible approved `FAIL` mapped to an explicit Acceptance ID sends one
-sanitized rework prompt to that candidate; `ERROR`, `NOT RUN`, a timeout,
+A failure must repeat on the same check in a separate confirmation run of
+the baseline and the exact candidate SHA. Each agent has its own budget.
+The observer records the sanitized request in private `rework.json`. The
+runner integration must explicitly consume the queue and recheck identity
+before dispatch. Observation alone does not reopen a terminal agent.
+`ERROR`, `NOT RUN`, a timeout,
 malformed output and an ambiguous Acceptance mapping never blame the candidate.
 The message carries the Acceptance ID and a short public-contract mismatch
 summary, never probe source, pack path, secret inputs or raw artifact contents.
@@ -394,13 +428,15 @@ that requires fresh review and approval and preserves the prior evidence.
 python3 -m tools.contest observe start \
   --target REPO --state contest-out/NN/state.json \
   --observer-dir ~/.kilo-contest/blackbox-observer/NN \
-  --acceptance-map acceptance.json --roster contest.ini --log contest.log
+  --acceptance-map acceptance.json --roster contest.ini --log contest.log \
+  --contract public-contract.txt --isolation-check /opt/contest/bin/verify-isolation
 
 # Resume the same observer from its durable state.
 python3 -m tools.contest observe resume \
   --target REPO --state contest-out/NN/state.json \
   --observer-dir ~/.kilo-contest/blackbox-observer/NN \
-  --acceptance-map acceptance.json --roster contest.ini --log contest.log
+  --acceptance-map acceptance.json --roster contest.ini --log contest.log \
+  --contract public-contract.txt --isolation-check /opt/contest/bin/verify-isolation
 
 # Redacted status (stage and stable digests only).
 python3 -m tools.contest observe status \

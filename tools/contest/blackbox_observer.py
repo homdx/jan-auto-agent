@@ -35,9 +35,10 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
@@ -83,8 +84,8 @@ REWORK_STAGES = (STAGE_REWORKING, STAGE_RUNNING)
 #: Names of the fields a human may pin in a redacted status digest.
 REDACTED_KEYS = (
     "round_no", "leg", "stage", "pack_digest", "approval_digest", "base_sha",
-    "profile_digest", "acceptance_map_digest", "ticket_digest", "actor",
-    "approved_at", "candidate", "candidate_sha", "attempt", "isolated",
+    "profile_sha256", "acceptance_map_sha256", "ticket_blob_sha256",
+    "approved_at", "isolated",
 )
 
 #: A stable idempotency namespace for the observer's own journal.
@@ -185,6 +186,9 @@ class ObserverState:
     rework_summary: str = ""
     cell_input_digest: str = ""
     result_digest: str = ""
+    attempts: dict = field(default_factory=dict)
+    roster_digest: str = ""
+    pending_model: str = ""
     rework_attempt: int = 0
     rework_budget: int = 0
     isolated: bool = False
@@ -222,6 +226,9 @@ class ObserverState:
             "rework_summary": self.rework_summary,
             "cell_input_digest": self.cell_input_digest,
             "result_digest": self.result_digest,
+            "attempts": self.attempts,
+            "roster_digest": self.roster_digest,
+            "pending_model": self.pending_model,
             "rework_attempt": self.rework_attempt,
             "rework_budget": self.rework_budget,
             "isolated": self.isolated,
@@ -246,7 +253,11 @@ class ObserverState:
             "cell_input_digest", "result_digest", "rework_attempt", "rework_budget",
             "isolated", "isolation_reason", "reason", "updated_at",
         )}
-        known["stage"] = known.get("stage") or STAGE_WAITING
+        if known["stage"] not in STAGES or known["version"] != OBSERVER_VERSION:
+            raise ValueError("unrecognized observer state")
+        known["attempts"] = dict(data.get("attempts", {}))
+        known["roster_digest"] = data.get("roster_digest", "")
+        known["pending_model"] = data.get("pending_model", "")
         known["round_no"] = int(known.get("round_no") or 0)
         leg = known.get("leg")
         known["leg"] = int(leg) if leg not in (None, "") else None
@@ -297,11 +308,11 @@ def _lock_path(state_dir):
 
 
 @contextlib.contextmanager
-def _state_lock(state_dir):
+def _state_lock(state_dir, *, worker=False):
     """A cross-process lock for the atomic state write (never a round lock)."""
     state_dir = Path(state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
-    lock = _lock_path(state_dir)
+    lock = state_dir / "worker.lock" if worker else _lock_path(state_dir)
     fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         import fcntl
@@ -330,13 +341,9 @@ def _read_state(state_dir) -> Optional[ObserverState]:
     if not Path(path).is_file():
         return None
     try:
-        data = ic._read_json_strict(path)
-    except ic.PackError:
-        return None
-    try:
-        return ObserverState.from_dict(data)
-    except (ValueError, TypeError):
-        return None
+        return ObserverState.from_dict(ic._read_json_strict(path))
+    except (ValueError, TypeError) as exc:
+        raise ic.PackError("invalid observer state, reconciliation required") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -379,18 +386,16 @@ class RuntimeIsolation(IsolationPolicy):
 def check_isolation(private_dir, candidate_paths, policy: Optional[IsolationPolicy] = None):
     """True only when *policy* proves candidate tools are denied *private_dir*.
 
-    Also refuses when *private_dir* is inside the target, a candidate workspace
-    or the round output: file mode bits are not isolation when contestant
-    processes share the host UID.
+    Also refuses when *private_dir* overlaps a candidate workspace in either
+    direction: a candidate inside the private directory can read it just as
+    surely as a private directory inside the candidate. File mode bits are not
+    isolation when contestant processes share the host UID.
     """
     private_dir = Path(private_dir).resolve()
     candidate_paths = [Path(p).resolve() for p in candidate_paths]
     for candidate in candidate_paths:
-        try:
-            private_dir.relative_to(candidate)
-            return False, f"private bundle is inside candidate workspace {candidate}"
-        except ValueError:
-            pass
+        if private_dir.is_relative_to(candidate) or candidate.is_relative_to(private_dir):
+            return False, f"private and candidate workspace overlap at {candidate}"
     policy = policy or IsolationPolicy()
     ok, reason = policy.prove_candidate_denied(private_dir, candidate_paths)
     if not ok:
@@ -427,7 +432,7 @@ def rework_message(acceptance_id: str, summary: str = "") -> str:
     """
     aid = _sanitize_acceptance(acceptance_id)
     text = (
-        f"The black-box check for Acceptance {aid!r} fails against your commit. "
+        f"The public requirement for Acceptance {aid!r} fails against your commit. "
         "Make the public behaviour of that acceptance hold."
     )
     summary = _sanitize_summary(summary)
@@ -439,14 +444,6 @@ def rework_message(acceptance_id: str, summary: str = "") -> str:
 # ---------------------------------------------------------------------------
 # Rework eligibility
 # ---------------------------------------------------------------------------
-
-def _acceptance_map(acceptance_path):
-    try:
-        ids, digest = ic.load_acceptance_map(acceptance_path)
-    except Exception as exc:  # noqa: BLE001 — fail open to "no map"
-        return [], "", str(exc)
-    return list(ids), digest, ""
-
 
 def rework_eligible(comparison, pack, candidate_name, *,
                     require_reproducible=True):
@@ -472,7 +469,7 @@ def rework_eligible(comparison, pack, candidate_name, *,
     by_check = {}
     for probe in pack.probes:
         for check in probe.checks:
-            by_check.setdefault(check.id, []).extend(check.acceptance_ids)
+            by_check[(probe.id, check.id)] = check.acceptance_ids
     # The comparison rows are the authoritative per-check verdicts for the
     # candidate, and they bind to the exact candidate SHA.
     found = []
@@ -485,7 +482,12 @@ def rework_eligible(comparison, pack, candidate_name, *,
         check_id = row.get("check")
         if not check_id:
             continue
-        ids = [item for item in by_check.get(check_id, []) if item]
+        probe_id = row.get("probe_id")
+        if not probe_id and len(pack.probes) == 1:
+            probe_id = pack.probes[0].id
+        if row.get("artifact_id") != f"bb:{pack.pack_id}:{probe_id}:{candidate_name}:{candidate['commit']}":
+            continue
+        ids = [item for item in by_check.get((probe_id, check_id), []) if item]
         if len(ids) != 1:
             # Ambiguous / unmapped: never blame the candidate.
             continue
@@ -530,6 +532,7 @@ class ObserverInputs:
     require_reproducible: bool = True
     timeout_scale: float = 1.0
     sleep: Callable[[float], None] = time.sleep
+    log_path: Optional[Path] = None
 
 
 class BlackBoxObserver:
@@ -551,7 +554,7 @@ class BlackBoxObserver:
         self.approval_store = approval_store or inputs.approval_store
         self.state_dir = inputs.private_dir
         self._state = _read_state(self.state_dir) or ObserverState(
-            round_no=0, target=str(inputs.target.resolve()),
+            round_no=0, rework_budget=max(0, inputs.rework_budget), target=str(inputs.target.resolve()),
             state_path=str(inputs.state_path))
 
     # -- state helpers ------------------------------------------------------
@@ -571,16 +574,61 @@ class BlackBoxObserver:
 
     def _set_stage(self, stage, *, reason=""):
         self._state.stage = stage
+        if stage in (STAGE_AWAITING_APPROVAL, STAGE_PACK_REVIEW_REQUIRED):
+            self._state.pending_model = ""
         if reason:
             self._state.reason = reason
         self._state.updated_at = time.time()
         self._save()
+
+    def _model_call(self, role, call):
+        """Journal model intent. Retry a failed transport once, never a verdict."""
+        def ask(prompt):
+            if self._state.pending_model:
+                raise ic.PackError("interrupted model operation requires reconciliation")
+            self._state.pending_model = role
+            self._save()
+            for attempt in range(2):
+                try:
+                    reply = call(prompt)
+                except Exception:
+                    if attempt:
+                        raise
+                    continue
+                if isinstance(reply, str) and reply.strip():
+                    return reply
+            return ""
+        return ask
 
     def _pin_round(self, state):
         from tools.contest.runner import RoundState
         if not isinstance(state, RoundState):
             state = RoundState.from_dict(dict(state))
         target = self.inputs.target.resolve()
+        profile, problems = ic.verify_identity(target, state.base_sha, state)
+        if problems:
+            raise ic.IdentityError("invalid or unverified round profile")
+        if self._state.round_no and self._state.leg != state.leg:
+            raise ic.IdentityError("round leg changed")
+        if self.inputs.ticket_path and self.inputs.ticket_path != ic._expected_ticket_rel(state, target):
+            raise ic.IdentityError("round ticket changed")
+        if not ic._expected_ticket_blob(state, target):
+            raise ic.IdentityError("missing committed ticket")
+        self.inputs.profile = profile
+        if self.inputs.roster is not None:
+            config = self.inputs.roster
+            if not isinstance(config, ContestConfig):
+                config = self.inputs.roster = load_roster(config)
+            digest = _roster_digest(config)
+            if self._state.roster_digest and digest != self._state.roster_digest:
+                raise ic.IdentityError("review or entrant identity changed")
+            actual = {identity.key for identity in ic.entrants_from_state(state)}
+            expected = {(e.key[0], "", e.key[2]) for e in ic.entrants_from_config(config)}
+            if actual != expected:
+                raise ic.IdentityError("state entrants differ from roster")
+            self._state.roster_digest = digest
+        elif self._state.roster_digest:
+            raise ic.IdentityError("missing pinned roster")
         self._state.pin(
             round_no=state.round_no, leg=state.leg, target=str(target),
             git_common_dir=ic._common_dir(target),
@@ -594,12 +642,38 @@ class BlackBoxObserver:
         self._save()
 
     def _acceptance_digest(self) -> str:
-        _ids, digest, _err = _acceptance_map(self.inputs.acceptance_map)
+        _ids, digest = ic.load_acceptance_map(self.inputs.acceptance_map)
         return digest
 
     # -- the step machine ---------------------------------------------------
 
     def step(self) -> ObserverState:
+        # Serialize observers for this revision only. Neither the round lock
+        # nor the short state-file lock is held during external operations.
+        try:
+            private = self.state_dir.resolve()
+            protected = (self.inputs.target, self.inputs.state_path.parent)
+            if any(private.is_relative_to(path.resolve())
+                   or path.resolve().is_relative_to(private) for path in protected):
+                raise ic.IdentityError("private directory overlaps target or round output")
+            snapshot = self.state_reader()
+            if any(private.is_relative_to(path.resolve())
+                   or path.resolve().is_relative_to(private)
+                   for path in self._candidate_paths(snapshot)):
+                raise ic.IdentityError("private directory overlaps a candidate")
+            with _state_lock(self.state_dir, worker=True):
+                self._state = _read_state(self.state_dir) or self._state
+                try:
+                    return self._advance(snapshot)
+                except Exception as exc:
+                    self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
+                                    reason=f"observer operation failed ({type(exc).__name__})")
+        except Exception as exc:
+            self._state.stage = STAGE_NOT_RUN
+            self._state.reason = f"observer preflight refused ({type(exc).__name__})"
+        return self._state
+
+    def _advance(self, round_state) -> ObserverState:
         """One reconcile + advance.  Never raises into a round.
 
         Reads the validated round state, then performs the single next pending
@@ -608,15 +682,12 @@ class BlackBoxObserver:
         atomically.
         """
         state = self._state
-        if state.terminal:
+        if state.terminal and state.stage != STAGE_COMPLETE:
             return state
-        try:
-            round_state = self.state_reader()
-        except Exception as exc:  # noqa: BLE001 — fail open to a named stage
-            state.reason = f"cannot read round state: {exc}"
-            state.updated_at = time.time()
-            self._save()
-            return state
+        if state.stage == STAGE_COMPLETE:
+            # A later rework may have replaced a READY SHA since the previous
+            # process exited. Reconcile from the validated cell cache.
+            state.stage = STAGE_RUNNING
         try:
             self._pin_round(round_state)
         except Exception as exc:  # noqa: BLE001 — fail open to a named refusal
@@ -626,6 +697,19 @@ class BlackBoxObserver:
             self._save()
             return state
 
+        if state.stage != STAGE_WAITING and not self._isolated(round_state):
+            return state
+        if state.pack_digest:
+            bundle = Path(state.pack_path)
+            if (bundle.resolve().parent != self.state_dir.resolve()
+                    or ic.pack_content_hash(bundle) != state.pack_digest):
+                raise ic.ApprovalError("frozen pack changed")
+        if state.stage in (STAGE_RUNNING, STAGE_REWORKING):
+            approval = self._read_approval(Path(state.pack_path))
+            if (not approval or approval.pinned_digest() != state.approval_digest
+                    or approval.approver.canonical != state.approver
+                    or approval.approved_at != state.approved_at):
+                raise ic.ApprovalError("approval changed since the previous step")
         if state.stage == STAGE_WAITING:
             self._wait_for_ready(round_state)
         elif state.stage == STAGE_DRAFTING:
@@ -650,8 +734,8 @@ class BlackBoxObserver:
         return eligible, skipped
 
     def _wait_for_ready(self, round_state):
-        eligible, skipped = self._ready_candidates(round_state)
-        if not eligible:
+        # No Git access to contestant workspaces until the pack is frozen.
+        if not any(run.state.value == "READY" for run in round_state.agents):
             # Terminal round without a READY: end visibly, never call a model.
             if not any(not run.terminal for run in round_state.agents):
                 self._set_stage(STAGE_NOT_RUN,
@@ -659,8 +743,19 @@ class BlackBoxObserver:
             return
         # First READY: begin authoring.  The pack inputs come only from the
         # approved ticket blob, Acceptance map, base contract and profile.
+        if not self._isolated(round_state):
+            return
         self._set_stage(STAGE_DRAFTING)
         self._draft(round_state)
+
+    def _isolated(self, round_state):
+        ok, reason = check_isolation(self.state_dir, self._candidate_paths(round_state),
+                                     self.inputs.isolation)
+        self._state.isolated = ok
+        self._state.isolation_reason = reason
+        if not ok:
+            self._set_stage(STAGE_NOT_RUN, reason="hidden execution refused: " + reason)
+        return ok
 
     def _draft(self, round_state):
         if self._state.pack_digest:
@@ -671,34 +766,32 @@ class BlackBoxObserver:
             self._set_stage(STAGE_NOT_RUN,
                             reason="missing author callable: no pack can be drafted")
             return
-        # Isolation must be proven before authoring, never after.
-        ok, reason = check_isolation(
-            self.inputs.private_dir, self._candidate_paths(round_state),
-            self.inputs.isolation)
-        self._state.isolated = ok
-        self._state.isolation_reason = reason
-        if not ok:
-            self._set_stage(STAGE_NOT_RUN,
-                            reason=f"hidden execution refused: {reason}")
-            return
         try:
             ticket_bytes = self._ticket_blob_bytes()
         except Exception as exc:  # noqa: BLE001
             self._set_stage(STAGE_NOT_RUN, reason=f"cannot read ticket: {exc}")
             return
         ids = self._acceptance_ids()
+        # Never overwrite an earlier revision or its approval.
+        revision = self.state_dir / "bundle"
+        if revision.exists():
+            if not self._state.pack_path:
+                raise ic.PackError("interrupted draft requires reconciliation")
+            revision = Path(tempfile.mkdtemp(prefix="revision-", dir=self.state_dir))
         draft = ic.draft_pack(
             ticket_bytes, acceptance_ids=ids, contract=self.inputs.contract,
-            profile=self.inputs.profile, llm_call=self.inputs.author_call,
-            out=self.inputs.private_dir / "bundle",
+            profile=self.inputs.profile, llm_call=self._model_call("author", self.inputs.author_call),
+            out=revision,
             base_sha=self._state.base_sha,
             ticket_sha=self._state.ticket_blob_sha256,
             target_profile_sha256=self._state.profile_sha256,
         )
+        ic.require_acceptance_ids(ic.load_pack(draft.bundle), ids)
         self._state.pack_digest = ic.pack_content_hash(draft.bundle)
         self._state.pack_path = str(draft.bundle)
-        self._state.author = str(self.inputs.author_call.__name__ if hasattr(
-            self.inputs.author_call, "__name__") else "author")
+        self._state.pending_model = ""
+        self._state.author = (ic.author_identity(self.inputs.roster).canonical
+                              if self.inputs.roster else "injected")
         self._set_stage(STAGE_REVIEWING)
         self._review(round_state)
 
@@ -708,6 +801,12 @@ class BlackBoxObserver:
             self._set_stage(STAGE_NOT_RUN, reason="no drafted bundle to review")
             return
         if (bundle / ic.REVIEW_FILE).is_file():
+            review = ic.read_review(bundle / ic.REVIEW_FILE)
+            if (review.pack_content_hash != self._state.pack_digest or review.verdict != "approve"
+                    or review.findings or review.acceptance_map_sha256 != self._state.acceptance_map_sha256
+                    or not review.reviewer or review.reviewer.key != self._reviewer_identity().key):
+                raise ic.ApprovalError("saved review cannot authorize this pack")
+            self._state.reviewer = review.reviewer.canonical
             self._set_stage(STAGE_AWAITING_APPROVAL)
             return
         if self.inputs.reviewer_call is None:
@@ -718,14 +817,15 @@ class BlackBoxObserver:
             ticket_bytes = self._ticket_blob_bytes()
             reviewer = self._reviewer_identity()
             review = ic.review_pack(
-                bundle, self.inputs.reviewer_call, ticket=ticket_bytes,
+                bundle, self._model_call("reviewer", self.inputs.reviewer_call), ticket=ticket_bytes,
                 acceptance_ids=self._acceptance_ids(), reviewer=reviewer,
                 out=bundle / ic.REVIEW_FILE)
         except Exception as exc:  # noqa: BLE001
             self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
                             reason=f"pack review required: {exc}")
             return
-        if review.verdict != "approve" or review.findings:
+        if (review.pack_content_hash != self._state.pack_digest or review.verdict != "approve"
+                or review.findings or review.acceptance_map_sha256 != self._state.acceptance_map_sha256):
             self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
                             reason=f"pack review required: verdict={review.verdict}")
             return
@@ -761,11 +861,14 @@ class BlackBoxObserver:
             self._set_stage(STAGE_NOT_RUN, reason="no frozen pack to run")
             return
         eligible, skipped = self._ready_candidates(round_state)
+        if isinstance(skipped, str) or any(e.get("state") == "READY" for e in skipped):
+            self._set_stage(STAGE_NOT_RUN, reason="READY workspace verification failed")
+            return
         if not eligible:
             active = any(not getattr(run, "terminal", True)
                          for run in round_state.agents)
             if not active:
-                self._set_stage(STAGE_COMPLETE, reason="no READY candidate ran")
+                self._set_stage(STAGE_NOT_RUN, reason="no READY candidate ran")
             return
         try:
             summary = ic.run_blackbox(
@@ -785,17 +888,22 @@ class BlackBoxObserver:
             summary.get("comparison", {})))
         self._save()
         # Look for reproducible FAILs mapped to an Acceptance ID.
-        next_rework = self._find_rework(summary, eligible)
+        comparison = summary.get("comparison", {})
+        if any(c.get("status") not in ("PASS", "FAIL") for c in comparison.get("candidates", [])):
+            self._set_stage(STAGE_NOT_RUN, reason="unavailable baseline or candidate evidence")
+            return
+        next_rework = self._find_rework(comparison, eligible, round_state)
         if next_rework is not None:
             self._state.candidate = next_rework["name"]
             self._state.candidate_sha = next_rework["sha"]
+            self._state.rework_attempt = self._state.attempts.get(self._state.candidate, {}).get("count", 0)
             self._state.acceptance_id = next_rework["acceptance"]
             self._state.rework_summary = next_rework["summary"]
             self._set_stage(STAGE_REWORKING)
             return
         # A candidate READY after the last run is checked as soon as approval
         # completes; cells are reused by input digest, so only missing work runs.
-        if self._pending_candidates(round_state, eligible):
+        if self._pending_candidates(comparison, eligible):
             self._set_stage(STAGE_RUNNING)
             return
         # Stay RUNNING while other entrants are still working, so a later READY
@@ -805,31 +913,52 @@ class BlackBoxObserver:
             return
         self._set_stage(STAGE_COMPLETE, reason="all READY candidates checked")
 
-    def _pending_candidates(self, round_state, eligible):
-        """A candidate READY after the last run that has no cell for this pack."""
-        comparison = self._load_comparison()
-        if comparison is None:
-            return True
-        done = {c.get("name") for c in comparison.get("candidates", [])}
-        return any(e["name"] not in done for e in eligible)
+    def _pending_candidates(self, comparison, eligible):
+        done = {(c.get("name"), c.get("commit")) for c in comparison.get("candidates", [])}
+        return any((e["name"], e["commit"]) not in done for e in eligible)
 
-    def _find_rework(self, summary, eligible):
-        comparison = summary.get("comparison") or self._load_comparison()
-        if comparison is None:
-            return None
-        if self._state.rework_attempt >= self._state.rework_budget:
-            return None
+    def _find_rework(self, comparison, eligible, round_state):
+        """A second independent observation must fail the exact same public check."""
+        identities = {(entry["name"], entry["commit"]) for entry in eligible}
         for candidate in comparison.get("candidates", []):
             if candidate.get("status") != "FAIL":
                 continue
-            name = candidate.get("name")
-            if not self._candidate_has_cell(comparison, name):
+            name, sha = candidate["name"], candidate["commit"]
+            previous = self._state.attempts.get(name, {})
+            if (previous.get("count", 0) >= self._state.rework_budget
+                    or previous.get("sha") == sha):
                 continue
-            pairs = rework_eligible(comparison, self._load_pack(), name,
-                                    require_reproducible=self.inputs.require_reproducible)
-            if pairs:
-                return {"name": name, "sha": candidate.get("commit"),
-                        "acceptance": pairs[0][0], "summary": pairs[0][1]}
+            if (name, sha) not in identities:
+                raise ic.IdentityError("stale comparison")
+            pack = self._load_pack()
+            pairs = rework_eligible(comparison, pack, name)
+            if not pairs:
+                raise ic.PackError("failure has no unambiguous Acceptance mapping")
+            if self.inputs.runner_queue is None:
+                continue
+            # The confirmation directory is separate from the primary cache.
+            # A restart may recover this confirmation, never the first result.
+            output = self._results_dir() / "confirmations" / name / sha
+            confirmation = ic.run_blackbox(
+                round_state, Path(self._state.pack_path), target=self.inputs.target,
+                output=output, roster=self.inputs.roster, only_candidate=(name, sha),
+                timeout_scale=self.inputs.timeout_scale, acceptance_map=self.inputs.acceptance_map)
+            second = confirmation.get("comparison", {})
+            if confirmation.get("status") != "RUN" or not rework_eligible(second, pack, name):
+                raise ic.PackError("candidate failure was not reproduced")
+            def failures(report):
+                return {row["check_id"] for row in report.get("rows", [])
+                        if row["artifact_id"].endswith(f":{name}:{sha}")
+                        and row["candidate"] == "FAIL" and row["base"] in ("PASS", "FAIL")}
+            repeated = failures(comparison) & failures(second)
+            for probe in pack.probes:
+                for check in probe.checks:
+                    check_id = f"bb:{pack.pack_id}:{probe.id}:{name}:{sha}#{check.id}"
+                    if check_id in repeated and len(check.acceptance_ids) == 1:
+                        aid = check.acceptance_ids[0]
+                        return {"name": name, "sha": sha, "acceptance": aid,
+                                "summary": self._acceptance_ids()[aid]}
+            raise ic.PackError("repeated failure did not identify the same check")
         return None
 
     def _rework(self, round_state):
@@ -844,6 +973,15 @@ class BlackBoxObserver:
         if not self._state.candidate or not self._state.candidate_sha:
             self._set_stage(STAGE_RUNNING)
             return
+        eligible, _ = ic.eligible_candidates(round_state, self.inputs.target)
+        if not any((e["name"], e["commit"]) == (self._state.candidate, self._state.candidate_sha)
+                   for e in eligible):
+            self._set_stage(STAGE_RUNNING)
+            return
+        comparison = self._load_comparison()
+        if ic.sha256_bytes(ic.canonical_bytes(comparison)) != self._state.result_digest:
+            raise ic.PackError("rework evidence changed")
+        aid = self._state.acceptance_id
         request = {
             "round": self._state.round_no,
             "leg": self._state.leg,
@@ -851,9 +989,8 @@ class BlackBoxObserver:
             "old_sha": self._state.candidate_sha,
             "pack_digest": self._state.pack_digest,
             "attempt": self._state.rework_attempt + 1,
-            "acceptance_id": self._state.acceptance_id or self._state.candidate,
-            "message": rework_message(self._state.acceptance_id or self._state.candidate,
-                                      self._state.rework_summary),
+            "acceptance_id": aid,
+            "message": rework_message(aid, self._acceptance_ids()[aid]),
         }
         try:
             self.inputs.runner_queue.enqueue(request, round_state)
@@ -862,6 +999,8 @@ class BlackBoxObserver:
                             reason=f"cannot enqueue rework: {exc}")
             return
         self._state.rework_attempt += 1
+        self._state.attempts[self._state.candidate] = {
+            "count": self._state.rework_attempt, "sha": self._state.candidate_sha}
         self._set_stage(STAGE_RUNNING)
 
     # -- helpers ------------------------------------------------------------
@@ -879,10 +1018,12 @@ class BlackBoxObserver:
         target = self.inputs.target
         blob = self._state.ticket_blob_sha256 or _ic._expected_ticket_blob(
             self.state_reader(), target)
-        return _ic._git_out(target, "cat-file", "blob", blob).encode("utf-8")
+        return subprocess.check_output(["git", "-C", str(target), "cat-file", "blob", blob])
 
     def _acceptance_ids(self):
-        ids, _digest, _err = _acceptance_map(self.inputs.acceptance_map)
+        ids, digest = ic.load_acceptance_map(self.inputs.acceptance_map)
+        if digest != self._state.acceptance_map_sha256:
+            raise ic.IdentityError("acceptance map changed")
         return ids
 
     def _reviewer_identity(self):
@@ -895,15 +1036,19 @@ class BlackBoxObserver:
 
     def _read_approval(self, bundle):
         path = bundle / ic.APPROVAL_FILE
-        if not Path(path).is_file():
+        if self.approval_store is not None:
+            approval = self.approval_store(self._state.pack_digest)
+            if approval is not None:
+                if approval.pack_content_hash != self._state.pack_digest:
+                    raise ic.ApprovalError("approval store returned the wrong pack")
+                if not path.exists():
+                    ic.write_approval(path, approval)
+        if not path.is_file():
             return None
-        try:
-            return ic.read_approval(path)
-        except ic.PackError:
-            return None
+        return ic.read_approval(path)
 
     def _results_dir(self):
-        return self.inputs.private_dir / "results"
+        return self.inputs.private_dir / "results" / self._state.pack_digest
 
     def _load_comparison(self):
         path = self._results_dir() / ic.COMPARISON_JSON
@@ -923,13 +1068,33 @@ class BlackBoxObserver:
         except ic.PackError:
             return None
 
-    def _candidate_has_cell(self, comparison, name):
-        for candidate in comparison.get("candidates", []):
-            if candidate.get("name") == name:
-                return candidate.get("probes", []) is not None
-        return False
-
     # -- the loop -----------------------------------------------------------
+
+    def _wait_for_event(self, interval):
+        """A missed, rotated or truncated log only delays us until the next poll."""
+        path = self.inputs.log_path
+        if path is None:
+            self.inputs.sleep(interval)
+            return
+        end = time.monotonic() + interval
+        while time.monotonic() < end:
+            try:
+                with path.open("rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    identity = (info.st_dev, info.st_ino)
+                    previous, offset = getattr(self, "_log_cursor", (None, 0))
+                    if previous != identity or info.st_size < offset:
+                        offset = 0
+                    stream.seek(max(offset, info.st_size - 65536))
+                    data = stream.read(65536)
+                    complete = data[:data.rfind(b"\n") + 1]
+                    self._log_cursor = identity, stream.tell() - len(data) + len(complete)
+                    if any(parse_contest_event(line.decode("utf-8", "replace"))
+                           for line in complete.splitlines()):
+                        return
+            except OSError:
+                pass
+            self.inputs.sleep(max(0, min(0.25, end - time.monotonic())))
 
     def run(self, *, max_steps: Optional[int] = None, deadline: Optional[float] = None,
             idle_poll: float = 5.0) -> ObserverState:
@@ -939,6 +1104,8 @@ class BlackBoxObserver:
         a callable returning the next line or ``None``, or ``None`` (poll the
         state reader on a fixed interval).
         """
+        if self._state.stage == STAGE_COMPLETE:
+            return self.step()
         steps = 0
         source = self.event_source
         if source is None:
@@ -949,7 +1116,8 @@ class BlackBoxObserver:
                     break
                 if deadline is not None and time.time() >= deadline:
                     break
-                self.inputs.sleep(idle_poll)
+                if not self._state.terminal:
+                    self._wait_for_event(idle_poll)
             return self._state
         if callable(source) and not hasattr(source, "read") and not hasattr(source, "__iter__"):
             source = iter(_repeated(source))
@@ -1025,8 +1193,7 @@ def add_observer_command(sub):
         def run(args):
             try:
                 return function(args)
-            except (ic.PackError, ic.IdentityError, ic.ApprovalError,
-                    ic.ResultError) as exc:
+            except (ic.PackError, OSError, ValueError) as exc:
                 print(f"blackbox observer: error: {exc}", file=os.sys.stderr)
                 return 1
         return run
@@ -1038,6 +1205,8 @@ def add_observer_command(sub):
         p.add_argument("--acceptance-map", required=True, metavar="MAP.json")
         p.add_argument("--ticket-path", default=None, metavar="epic-tasks/NN.md")
         p.add_argument("--roster", default=None, metavar="contest.ini")
+        p.add_argument("--isolation-check", type=Path, metavar="HOST_EXECUTABLE",
+                       help="trusted host runtime verifier of the existing isolation boundary")
         p.add_argument("--contract", default=None, metavar="FILE")
         p.add_argument("--profile", default=None, metavar="FILE")
         p.add_argument("--log", default=None, metavar="contest.log",
@@ -1095,37 +1264,78 @@ def _observer_from_args(args, *, require_author=True):
         state_path = state_path / "state.json"
     private_dir = Path(args.observer_dir).resolve()
     acceptance_map = Path(args.acceptance_map)
+    isolation = None
+    if args.isolation_check:
+        verifier = args.isolation_check.resolve(strict=True)
+
+        def verify(private, candidates):
+            # The host provides this adapter. Never discover it in a target,
+            # contestant checkout, or pack supplied by an author.
+            if any(verifier.is_relative_to(path.resolve()) for path in
+                   [target, state_path.parent, private, *candidates]):
+                return False, "verifier is not on the host"
+            result = subprocess.run(
+                [str(verifier)], input=ic.canonical_bytes({
+                    "private_dir": str(private), "target": str(target),
+                    "state": str(state_path.resolve()), "workspaces": list(map(str, candidates))}),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+                cwd=verifier.parent, env=ic._minimal_env({}, False))
+            if result.returncode or result.stdout.strip() != b"ISOLATED":
+                return False, "host runtime cannot prove isolation"
+            return True, ""
+
+        isolation = RuntimeIsolation(verify)
+    if args.profile:
+        state = ic._resolve_state(state_path)
+        if ic.sha256_file(Path(args.profile)) != state.profile_sha256:
+            raise ic.IdentityError("profile differs from pinned profile")
     inputs = ObserverInputs(
         target=target,
         state_path=state_path,
         private_dir=private_dir,
         acceptance_map=acceptance_map,
         ticket_path=args.ticket_path or "",
+        isolation=isolation,
+        contract=Path(args.contract).read_text(encoding="utf-8") if args.contract else "",
+        log_path=Path(args.log) if args.log else None,
         roster=load_roster(args.roster) if args.roster else None,
         rework_budget=args.rework_budget,
     )
     return BlackBoxObserver(inputs, approval_store=None), target, state_path
 
 
+def _roster_digest(config: ContestConfig) -> str:
+    author = ic.author_identity(config)
+    reviewer = ic.reviewer_identity(config)
+    entrants = ic.entrants_from_config(config)
+    ic._require_distinct(reviewer, author)
+    ic._require_distinct(reviewer, *entrants)
+    return ic.sha256_bytes(ic.canonical_bytes({
+        "author": author.key, "reviewer": reviewer.key,
+        "entrants": sorted(e.key for e in entrants)}))
+
+
+def _wire_models(inputs: ObserverInputs, config: ContestConfig) -> None:
+    """Resolve the actual profile names, including the host's local overrides."""
+    from tools.contest.draft import llm_call_for
+    author = config.draft_llm_profile or config.gate_llm_profile
+    reviewer = config.blackbox_review_llm_profile
+    if not (author and reviewer):
+        return
+    inputs.author_call = llm_call_for(ic._profile_settings(config, author),
+                                      system="Author a public black-box test pack. Return strict JSON only.")
+    inputs.reviewer_call = llm_call_for(ic._profile_settings(config, reviewer),
+                                        system="Independently review this pack. Return strict JSON only.")
+
+
 def cmd_observer_start(args):
     observer, _target, _state = _observer_from_args(args)
-    # Wire model calls from the roster if configured, else fail open.
-    from tools.contest.draft import llm_call_for
     config = observer.inputs.roster
-    author_call = None
-    reviewer_call = None
     if config is not None:
-        with contextlib.suppress(Exception):
-            settings = ic._settings_for_profile(ic._coerce_config(config),
-                                                "blackbox_author_llm_profile")
-            author_call = llm_call_for(settings, system="Author the black-box pack.")
-        with contextlib.suppress(Exception):
-            settings = ic._settings_for_profile(ic._coerce_config(config),
-                                                "blackbox_review_llm_profile")
-            reviewer_call = llm_call_for(settings, system="Review the black-box pack.")
-    observer.inputs.author_call = author_call
-    observer.inputs.reviewer_call = reviewer_call
-    observer.inputs.sleep = time.sleep
+        _wire_models(observer.inputs, config)
+    from tools.contest.runner import RunnerReworkQueue
+    observer.inputs.runner_queue = RunnerReworkQueue(
+        observer.state_dir / "rework.json", budget=observer.inputs.rework_budget)
     state = observer.run(max_steps=args.max_steps,
                          idle_poll=args.idle_poll)
     if args.json:
@@ -1133,7 +1343,7 @@ def cmd_observer_start(args):
     else:
         print(f"observer {state.stage} round={state.round_no or '-'} "
               f"pack={state.pack_digest[:12] if state.pack_digest else '-'}")
-    return 0 if state.terminal else 2
+    return 0 if state.stage == STAGE_COMPLETE else 2
 
 
 def cmd_observer_status(args):
@@ -1161,7 +1371,13 @@ def cmd_observer_approve(args):
     bundle = Path(state.pack_path) if state.pack_path else None
     if bundle is None or not (bundle / ic.PACK_FILE).is_file():
         raise ic.ApprovalError("no pack to approve")
-    if state.pack_digest and args.digest != state.pack_digest:
+    if state.stage != STAGE_AWAITING_APPROVAL or not state.pack_digest:
+        raise ic.ApprovalError("observer is not awaiting approval")
+    if args.round is not None and args.round != state.round_no:
+        raise ic.ApprovalError("approval round differs from the observed round")
+    if bundle.resolve().parent != observer_dir.resolve() or ic.pack_content_hash(bundle) != state.pack_digest:
+        raise ic.ApprovalError("bundle changed since review")
+    if args.digest != state.pack_digest:
         raise ic.ApprovalError("--digest does not match the observed pack digest")
     review_file = bundle / ic.REVIEW_FILE
     if not review_file.is_file():
@@ -1188,8 +1404,17 @@ def cmd_observer_approve(args):
         raise ic.IdentityError("approval requires the author identity (--roster)")
     if reviewer is None:
         raise ic.IdentityError("approval requires the reviewer identity (--roster)")
+    if state.roster_digest != _roster_digest(config):
+        raise ic.IdentityError("approval roster changed since review")
+    review = ic.read_review(review_file)
+    if (reviewer.canonical != state.reviewer or not review.reviewer
+            or reviewer.key != review.reviewer.key or review.pack_content_hash != state.pack_digest
+            or review.acceptance_map_sha256 != state.acceptance_map_sha256):
+        raise ic.ApprovalError("review changed since observation")
+    if not entrants or {e.key for e in entrants} != {e.key for e in ic.entrants_from_config(config)}:
+        raise ic.ApprovalError("approval entrants differ from roster")
     pins = {
-        "round_no": args.round or state.round_no,
+        "round_no": state.round_no,
         "target": state.target,
         "git_common_dir": state.git_common_dir,
         "ticket_path": state.ticket_path,
@@ -1200,11 +1425,22 @@ def cmd_observer_approve(args):
     }
     approver = ic.parse_identity(args.approver, name="approver")
     approval = ic.approve_pack(bundle, approver, author=author, reviewer=reviewer,
-                               entrants=entrants, pins=pins)
-    state.approval_digest = approval.pinned_digest()
-    state.approver = approver.canonical
-    state.approved_at = approval.approved_at
-    _write_state(observer_dir, state)
+                               entrants=entrants, pins=pins, require_complete=True, write=False)
+    # The observer owns its journal. Approval only publishes an atomic record.
+    if approval.pack_content_hash != args.digest:
+        raise ic.ApprovalError("pack changed before approval")
+    with _state_lock(observer_dir):
+        current = _read_state(observer_dir)
+        if not current or current.stage != STAGE_AWAITING_APPROVAL or current.pack_digest != args.digest:
+            raise ic.ApprovalError("observer changed before approval")
+        path = bundle / ic.APPROVAL_FILE
+        if path.exists():
+            previous = ic.read_approval(path)
+            if previous.pinned_digest() != approval.pinned_digest() or previous.approver.key != approver.key:
+                raise ic.ApprovalError("a different approval already exists")
+            approval = previous
+        else:
+            ic.write_approval(path, approval)
     if args.json:
         print(ic.canonical_json({"ok": True, "approval_digest": approval.pinned_digest(),
                                  "pack_digest": state.pack_digest}))

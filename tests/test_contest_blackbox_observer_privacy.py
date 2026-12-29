@@ -28,7 +28,24 @@ def test_check_isolation_refuses_inside_candidate_workspace(tmp_path):
     private_inside = cand / ".blackbox-observer"
     ok, reason = bo.check_isolation(private_inside, [cand], bo.IsolationPolicy())
     assert not ok
-    assert "inside candidate workspace" in reason
+    assert "overlap" in reason
+
+
+def test_check_isolation_refuses_private_ancestor_of_candidate(tmp_path):
+    private = tmp_path / "private-root"
+    candidate = private / "candidate"
+    candidate.mkdir(parents=True)
+    called = []
+
+    class Proof:
+        def prove_candidate_denied(self, private_dir, candidate_paths):
+            called.append(True)
+            return True, "ISOLATED"
+
+    ok, reason = bo.check_isolation(private, [candidate], Proof())
+    assert not ok
+    assert "overlap" in reason
+    assert not called
 
 
 def test_check_isolation_refuses_without_proof(tmp_path):

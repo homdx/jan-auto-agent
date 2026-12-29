@@ -1984,11 +1984,12 @@ def _read_rework_queue(path: Path) -> dict:
         if not Path(path).is_file():
             return {"version": 1, "requests": []}
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except Exception as exc:  # noqa: BLE001 — a broken queue degrades to empty
-        _log.warning("could not read rework queue %s: %s", path, exc)
-        return {"version": 1, "requests": []}
-    if not isinstance(data, dict) or not isinstance(data.get("requests"), list):
-        return {"version": 1, "requests": []}
+    except (OSError, ValueError) as exc:
+        raise ValueError("unreadable rework queue") from exc
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or not isinstance(data.get("requests"), list)
+            or not all(isinstance(item, dict) for item in data["requests"])):
+        raise ValueError("invalid rework queue")
     return data
 
 
@@ -2008,7 +2009,11 @@ def validate_blackbox_rework(request: Mapping, state: "RoundState", budget: int 
     attempt = request.get("attempt")
     if not agent or not old_sha:
         return False, "rework request is missing agent or old SHA"
-    if not isinstance(attempt, int) or attempt < 1:
+    if request.get("round", state.round_no) != state.round_no or request.get("leg", state.leg) != state.leg:
+        return False, "rework request belongs to a different round or leg"
+    if not request.get("pack_digest"):
+        return False, "missing pack digest"
+    if type(attempt) is not int or attempt < 1:
         return False, "rework request has no valid attempt"
     if attempt > budget:
         return False, f"rework attempt {attempt} exceeds budget {budget}"
