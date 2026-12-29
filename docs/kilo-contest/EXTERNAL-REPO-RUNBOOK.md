@@ -150,3 +150,177 @@ substitutes for the original evidence.
 A target fixture still needs `scripts/next_task.py`, `scripts/append_task.py` and
 a committed ticket for current intake; "only `tests/`" refers to its test layout,
 not to the scripts the agents run.
+
+## Black-box packs (WORKFLOW-2)
+
+A black-box pack is a pinned, version-1 bundle that checks a candidate through its
+public behavior instead of through the round's pytest profile.  It is for the
+case where the ticket's acceptance is an external contract (a CLI, a local HTTP
+service, a documented library API) and the round's own tests are not the
+contract.  The runner never executes unapproved code and never infers that a
+black box is unnecessary.
+
+### Bundle layout
+
+```
+bundle/
+  pack.json          # exactly: version, pack_id, required, ticket_sha,
+                     #   base_sha, target_profile_sha256, probes[]
+  probes/            # regular UTF-8 probe sources (no symlinks, no traversal)
+  approval.json      # sibling, excluded from the pack hash (added by `approve`)
+  review.json        # sibling, excluded from the pack hash (added by `review`)
+```
+
+`pack.json` fields are exactly those seven; probes are `{id, argv, timeout_sec,
+needs_port, checks[]}` and checks are `{id, expectation, acceptance_ids[]}`.
+`argv` is an argv array (`shell=False`), never a shell string; relative source
+paths must be inside `probes/` and declared; absolute program paths are allowed.
+`ticket_sha` is the Git blob SHA of the ticket at the base,
+`base_sha` the base commit, and `target_profile_sha256` the loader's hash of the
+pinned profile (including the absent-profile sentinel).  A pack with no probes
+is refused before launch as `NOT RUN`, not as a green run.
+
+The bundle's content hash is the SHA-256 of a canonical sorted manifest of
+`pack.json` and every file under `probes/` with exact file SHA-256 digests.
+Sibling `approval.json`, `review.json` and a `results/` directory are excluded,
+so approving or running never rewrites the snapshot a reviewer pinned.  A
+symlink, traversal or undeclared root entry is a refusal.  Structured JSON
+(packs, approvals, reviews, results, manifests) is parsed with duplicate keys
+and nonfinite numbers rejected and re-dumped sorted/compact.
+
+### Probe result contract
+
+A probe exits zero and writes one JSON object to `$RESULT_FILE`:
+
+```json
+{"version": 1, "probe_id": "cli", "checks": [
+  {"id": "behavior", "status": "PASS", "detail": "add(2, 3) = 5"}]}
+```
+
+The object has exactly those three keys; check IDs must be unique and match the
+pack, statuses are `PASS`/`FAIL`, and details are strings.  A nonzero exit,
+timeout, crash, missing/invalid/duplicate output is `ERROR` with a specific
+reason; a check `FAIL` is a cell `FAIL`, not a crashed probe.  The runner passes
+`CANDIDATE_ROOT` (a fresh materialized tree of the candidate commit), `SCRATCH_DIR`,
+`RESULT_FILE`, `CANDIDATE_SHA`, `BLACKBOX_PROTOCOL`, `BLACKBOX_RUNNER_VERSION`,
+`BLACKBOX_PROBE_ID`, and `PORT` when `needs_port` is true.  It runs in a fresh
+scratch copy of the pack with a minimal allowlisted environment (inherited API
+keys and proxy variables are removed) and kills the whole process group on
+timeout or cancellation.  A bind race is reported as an infrastructure `ERROR`.
+The runner boundary is trusted: process groups and an environment filter are not
+a sandbox for hostile code.
+
+### Review and approval
+
+`blackbox review` shows the ticket, the Acceptance IDs, the pack and the probe
+sources to `[contest] blackbox_review_llm_profile` (a profile with explicit
+`provider_id` metadata) and writes `review.json` with a strict
+`approve`/`revise` verdict, findings, covered Acceptance IDs, reviewer identity
+and a review digest.  An approval that does not cover every referenced
+Acceptance ID, or that carries findings, is downgraded to `revise`; a broken
+reply is a refusal.  Neither authoring nor review executes generated code.
+
+`blackbox approve` writes `approval.json` beside the bundle.  The approval pins
+the canonical author/reviewer/approver identities (secret-free),
+`entrants` including every failover, the review digest and findings, the round
+number, canonical target path and Git common directory, the ticket-relative
+path and accepted ticket blob SHA, the Acceptance-map digest, the round base
+SHA, the target profile hash, the protocol version and the pack content hash.
+Author, reviewer and approver must be distinct, and an approval may not be
+self-approved.  A legacy state with no recorded target/profile identity cannot
+authorize execution; a pinned `LEGACY_DEFAULTS` run is allowed but explicitly
+unverified and never reserialized.
+
+### Commands
+
+```bash
+# Validate the pack against the ticket, base, profile and Acceptance map.
+python3 -m tools.contest blackbox validate \
+  --target REPO --pack bundle --ticket epic-tasks/0001-x.md --base SHA \
+  --acceptance-map acceptance.json
+
+# Review the bundle with the configured independent reviewer.
+python3 -m tools.contest blackbox review \
+  --target REPO --pack bundle --ticket epic-tasks/0001-x.md --base SHA \
+  --acceptance-map acceptance.json --roster contest.ini
+
+# Write the human approval after a passing review (needs --entrants or --roster).
+python3 -m tools.contest blackbox approve \
+  --target REPO --pack bundle --ticket epic-tasks/0001-x.md --base SHA \
+  --acceptance-map acceptance.json --roster contest.ini \
+  --approver "me|http://me/v1|me" --json
+
+# Run the base and every eligible candidate; resume reuses matching cells.
+python3 -m tools.contest blackbox run \
+  --target REPO --pack bundle --state contest-out/NN/state.json --out DIR
+
+# Read-only comparison (never starts probes).
+python3 -m tools.contest blackbox compare \
+  --target REPO --pack bundle --state contest-out/NN/state.json --out DIR
+```
+
+For post-round commands `--state` is the round's `state.json` (or its directory);
+the ticket and base come from the verified state.  `--target`, `--pack` and the
+approval are required and explicit.  Exit codes: `0` when the command completed
+(for `run`, a comparison was produced), `1` on a refusal/error, `2` for `NOT RUN`
+(no eligible candidate or an empty pack).
+
+### Outputs and stable IDs
+
+`<state-directory>/workflow/blackbox/` (normally
+`<target>/contest-out/NN/workflow/blackbox/`, or the actual state directory for
+custom output and relay legs) contains:
+
+- `manifest.json` — round/leg, canonical target, Git common directory, ticket
+  path/blob, base SHA, profile path/hash/mode/verification, pack id/content
+  hash, approval path/digest, eligible candidates with workspace identity,
+  skipped entries with reasons, and every cell artifact id.
+- `results/<artifact-id>.json` — one atomic record per base/candidate and probe:
+  status, reason, checks, the validated output and its digest, input digest,
+  round/leg/target/pack/profile/candidate SHA.
+- `comparison.json` / `comparison.md` — one row per candidate/check with the
+  stable IDs and the mapping.
+
+Artifact id: `bb:<pack_id>:<probe_id>:<candidate-name>:<candidate-sha>`; the
+base uses the reserved namespace `base:<base-sha>`.  Check id:
+`<artifact-id>#<check-id>`.
+
+### Baseline mappings
+
+For every check: base `PASS` + candidate `PASS` is `unchanged pass`; base
+`PASS` + candidate `FAIL` is a `regression`; base `FAIL` + candidate `PASS` is
+an `improvement`; base `FAIL` + candidate `FAIL` is a `baseline difference`.
+A missing/errored baseline blocks the comparison and never yields a candidate
+`PASS`.  A candidate is black-box `PASS` only when every required check passes;
+otherwise it is `FAIL`, `ERROR` or `NOT RUN` with the reason.
+
+### Refusals and resume
+
+Before the first probe the runner verifies the state/profile identity, the
+approval pins (pack content hash, round, canonical target, Git common directory,
+ticket blob, Acceptance-map digest, base, profile hash, protocol version,
+reviewer/verdict), the reviewed entrant set including failovers, and every
+candidate's `verify_workspace` result (origin or common directory, HEAD, ancestry,
+one commit above the base).  A wrong round/target/base/ticket blob/profile hash,
+changed entrant set, self-review, missing/invalid approval, a READY candidate
+that is not eligible (wrong origin/agent/HEAD/ancestry/commit count), an empty
+pack, or a changed bundle is refused before the first probe.  Non-READY entries
+stay diagnostic.  Resume reuses only complete `PASS`/`FAIL` cells whose input
+digest still matches; the digest covers round/leg, canonical target, ticket SHA,
+approval digest, pack content hash, profile hash, runner/protocol version, the
+timeout/environment policy and the exact base/candidate SHAs, so a changed input
+reruns only the affected cells.  Results are written atomically and scratch is
+removed; the target and candidate worktrees are never modified.
+
+### Tests
+
+`tests/test_contest_interface_check.py` covers the schemas, mappings, clone-only
+commits (read from the candidate's own object store), linked worktrees, dirty
+checkouts, candidate profile edits, gates/refusals, resume and the
+draft/review no-execution path.  `tests/test_contest_interface_check_http.py`
+drives a local HTTP probe against the base and two candidates with different
+internals, covers the bind-race infrastructure error, the process-group timeout
+kill, missing/invalid results, and environment secret/proxy filtering; it carries
+the `port_bound_http_servers` xdist group.  New tests go in `tests/` and are
+tiered with `python3 scripts/sync_test_tiers.py`.  The Gate 1
+`contest-bench/harness/` is unchanged by this work.

@@ -48,7 +48,7 @@ import logging
 import math
 import os
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace, field, replace
 from pathlib import Path
 
 from tools.auto.llm_profile import LlmSettings, resolve_llm_profile
@@ -158,6 +158,7 @@ CONTEST_KEYS = (
     "context_watch_sec",
     "draft_llm_profile",
     "draft_review_llm_profile",
+    "blackbox_review_llm_profile",
     "draft_map_budget",
     "draft_review_rounds",
 )
@@ -499,6 +500,8 @@ class ContestConfig:
     #: Profile of the model that reviews a drafted ticket; unset means the gate model reviews it.
     draft_review_llm_profile: str = ""
     draft_review_settings: LlmSettings | None = None
+    #: WORKFLOW-2: profile of the independent reviewer of a black-box pack.
+    blackbox_review_llm_profile: str = ""
     #: Character budget for each collect map in the draft prompt; an operator setting (KC-79).
     draft_map_budget: int = 8000
     #: Rework rounds the review may send a draft back for; 0 means one review only (KC-80).
@@ -932,6 +935,9 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
     draft_review_rounds = safe_getint(parser, "contest", "draft_review_rounds", fallback=3)
     if draft_review_rounds < 0:
         draft_review_rounds = 3
+    # Read fail-open: only `blackbox review` needs it, and a typo there must not
+    # stop the rest of the contest (KC-79's lazy profile rule).
+    blackbox_review_profile = scalar("blackbox_review_llm_profile", "")
 
     return ContestConfig(
         kilo_bin=scalar("kilo_bin", "auto"),
@@ -1016,6 +1022,7 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
         draft_review_settings=draft_review_settings,
         draft_map_budget=draft_map_budget,
         draft_review_rounds=draft_review_rounds,
+        blackbox_review_llm_profile=blackbox_review_profile,
     )
 
 
@@ -1070,4 +1077,8 @@ def load_roster(path, *, overlay=None, backend=None) -> ContestConfig:
                     parser.add_section("contest")
                 parser.set("contest", "harvest_parallel_slots", value)
 
-    return _build(parser, backend)
+    config = _build(parser, backend)
+    # WORKFLOW-2: keep the roster path on the config so profile identities can
+    # be resolved through the shared resolver without a new dataclass field.
+    object.__setattr__(config, "path", str(roster))
+    return config

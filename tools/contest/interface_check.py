@@ -1,0 +1,3267 @@
+"""tools/contest/interface_check.py — WORKFLOW-2: one pinned black-box pack.
+
+A black-box pack is a version-1 bundle: ``pack.json`` plus regular UTF-8 probe
+sources under ``probes/``.  A probe is an argv list (never a shell string) that
+exercises a candidate CLI, local HTTP service or documented library API through
+its public behavior.  The runner runs the same probes against the base and every
+eligible candidate from a fresh materialized tree, validates the single JSON
+object the probe writes, and compares each check against the base.
+
+The module is the whole black-box CLI's engine: ``draft_pack`` / ``review_pack``
+author and review a bundle with injected model callables, ``load_pack`` reads and
+validates one, ``approve_pack`` writes the human approval, ``run_probe`` executes
+one probe, ``validate_result`` enforces the probe's result schema and
+``compare_results`` applies the three baseline mappings.  ``blackbox run`` and
+``blackbox compare`` are the CLI-facing wrappers; ``tools.contest.cli`` dispatches
+to them.
+
+Everything here is fail-open at the edges the ticket names: an absent profile, a
+malformed config key, a missing pack or an unreadable artifact degrades to a
+named ``NOT RUN`` / ``ERROR`` cell or a refused command with a reason, never a
+traceback into a round.  The one thing that is never silently downgraded is a
+required pack being executed without an approval that pins its inputs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import sys
+import socket
+import subprocess
+import tarfile
+import tempfile
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
+
+from tools.auto.llm_profile import LlmSettings, resolve_llm_profile
+from tools.contest.roster import AgentSpec, ContestConfig, ModelRef, RosterError, load_roster
+from tools.contest.target_profile import (
+    TargetConfigError,
+    TargetProfile,
+    load_target_profile,
+    verify_workspace,
+)
+
+__all__ = [
+    "APPROVAL_FILE", "BUILTIN_PROFILE_SENTINEL", "CHECK_KEYS", "PACK_FILE",
+    "PACK_KEYS", "PROBE_KEYS", "PROTOCOL_VERSION", "RATINGS", "REVIEW_FILE",
+    "RUNNER_VERSION", "STATUSES", "Approval", "ApprovalError", "BlackBoxPack",
+    "Check", "DraftPackError", "Identity", "IdentityError", "PackError",
+    "PackDraft", "Probe", "ResultError", "ReviewVerdict", "approve_pack",
+    "bundle_manifest", "compare_cells", "compare_results", "draft_pack",
+    "eligible_candidates", "load_acceptance_map", "load_pack",
+    "pack_content_hash", "read_approval", "read_review", "review_pack",
+    "reviewer_identity", "run_blackbox", "run_probe", "validate_result",
+    "validate_result_file", "write_approval", "write_review",
+]
+
+#: The pack/result protocol version.  V1 commits whole probes: changing a probe
+#: invalidates every cell, because the bundle hash is part of every resume key.
+PROTOCOL_VERSION = 1
+
+#: The runner's own version, part of every resume key and every manifest.
+RUNNER_VERSION = "interface-check-1"
+
+#: Statuses a cell may carry.  NOT RUN is a refusal to execute (empty pack,
+#: no eligible candidate, absent selected behavior); ERROR is a failed execution
+#: or an invalid artifact; PASS/FAIL are verdicts.
+STATUSES = ("PASS", "FAIL", "NOT RUN", "ERROR")
+
+#: The three baseline mappings, in the ticket's words.
+RATINGS = ("improvement", "regression", "baseline difference", "unchanged pass")
+
+#: Bundle file names.  Approval/review/results are siblings of the bundle and are
+#: excluded from its content hash, so a human approval or a result never changes
+#: the pack a reviewer pinned.
+PACK_FILE = "pack.json"
+APPROVAL_FILE = "approval.json"
+REVIEW_FILE = "review.json"
+RESULTS_DIR = "results"
+MANIFEST_FILE = "manifest.json"
+COMPARISON_MD = "comparison.md"
+COMPARISON_JSON = "comparison.json"
+SCRATCH_DIRNAME = "scratch"
+PACK_KEYS = frozenset({
+    "version", "pack_id", "required", "ticket_sha", "base_sha",
+    "target_profile_sha256", "probes",
+})
+PROBE_KEYS = frozenset({"id", "argv", "timeout_sec", "needs_port", "checks"})
+CHECK_KEYS = frozenset({"id", "expectation", "acceptance_ids"})
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+_ACCEPTANCE_ID_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,200}$")
+_MAX_RESULT_BYTES = 8 * 1024 * 1024
+
+#: The profile hash an absent external profile carries: the loader's sentinel,
+#: hashed.  It is never a reserialized profile.
+BUILTIN_PROFILE_SENTINEL = "BUILTIN_DEFAULTS:v1"
+LEGACY_PROFILE_SENTINEL = "LEGACY_DEFAULTS:v1"
+LEGACY_MODE = "LEGACY_DEFAULTS"
+BUILTIN_MODE = "BUILTIN_DEFAULTS"
+READ_MODE = "PROFILE"
+
+
+# ---------------------------------------------------------------------------
+# Strict JSON and canonical digests
+# ---------------------------------------------------------------------------
+
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _object_pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateKeyError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(value):
+    raise ValueError(f"nonfinite JSON number {value!r} is not allowed")
+
+
+def loads_strict(text):
+    """Parse JSON rejecting duplicate keys and NaN/Infinity.
+
+    Used for every structured digest: a pack, approval, result or manifest that
+    two different parsers read differently is exactly the artifact a digest must
+    not be built from.
+    """
+    return json.loads(text, object_pairs_hook=_object_pairs,
+                      parse_constant=_reject_constant)
+
+
+def canonical_json(value):
+    """Sorted, compact, UTF-8-encodable JSON with no nonfinite numbers."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False)
+
+
+def canonical_bytes(value):
+    return canonical_json(value).encode("utf-8")
+
+
+def sha256_bytes(data):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_json_atomic(path, value):
+    """Write one UTF-8 JSON file atomically (temp + fsync + rename)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = canonical_json(value).encode("utf-8")
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    try:
+        with tmp.open("wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _read_json_strict(path):
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise PackError(f"cannot read {path}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PackError(f"{path} is not UTF-8: {exc}") from exc
+    try:
+        return loads_strict(text)
+    except _DuplicateKeyError as exc:
+        raise PackError(f"{path}: {exc}") from exc
+    except ValueError as exc:
+        raise PackError(f"{path} is not valid JSON: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+class PackError(ValueError):
+    """A bundle, approval or artifact is malformed or refused a named reason."""
+
+
+class ResultError(PackError):
+    """A probe's result file is missing, invalid or does not belong to it."""
+
+
+class ApprovalError(PackError):
+    """The approval is absent, stale, incomplete or refuses execution."""
+
+
+class IdentityError(PackError):
+    """An LLM profile or entrant identity is unknown or collides."""
+
+
+class DraftPackError(PackError):
+    """Drafting or reviewing produced no usable bundle."""
+
+
+# ---------------------------------------------------------------------------
+# Identity
+# ---------------------------------------------------------------------------
+
+def _normalize_base_url(url):
+    """Canonical endpoint: lower scheme/host, no trailing slash, default port gone.
+
+    Userinfo, query and fragment are dropped: they can carry a credential, and
+    an identity must be secret-free.  The path is kept (a base URL may name a
+    path prefix).
+    """
+    from urllib.parse import urlsplit
+
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return raw.rstrip("/")
+    if not host:
+        return raw.rstrip("/")
+    default = {"http": 80, "https": 443}.get(parts.scheme.lower())
+    if port == default:
+        port = None
+    netloc = host if port is None else f"{host}:{port}"
+    path = parts.path or "/"
+    if path != "/":
+        path = path.rstrip("/") or "/"
+    return f"{parts.scheme.lower()}://{netloc}{path}"
+
+
+def _norm_id(value):
+    return str(value).strip().casefold()
+
+
+@dataclass(frozen=True)
+class Identity:
+    """A secret-free LLM identity: ``(provider_id, base_url, model_id)``.
+
+    The canonical key trims and case-folds the two IDs and normalizes the base
+    URL, so a trailing slash, a default port or a different host case is not a
+    collision.
+    """
+
+    provider_id: str
+    base_url: str
+    model_id: str
+
+    @property
+    def key(self):
+        return (_norm_id(self.provider_id), _normalize_base_url(self.base_url),
+                _norm_id(self.model_id))
+
+    @property
+    def canonical(self):
+        provider, base_url, model = self.key
+        return f"{provider}|{base_url}|{model}"
+
+    def to_dict(self):
+        provider, base_url, model = self.key
+        return {"provider_id": self.provider_id, "base_url": self.base_url,
+                "model_id": self.model_id,
+                "key": f"{provider}|{base_url}|{model}"}
+
+    @classmethod
+    def from_dict(cls, value):
+        if not isinstance(value, Mapping):
+            raise IdentityError(f"identity must be an object, got {type(value).__name__}")
+        try:
+            provider = str(value["provider_id"])
+            base_url = str(value["base_url"])
+            model = str(value["model_id"])
+        except KeyError as exc:
+            raise IdentityError(f"identity is missing {exc.args[0]!r}") from None
+        return cls(provider, base_url, model)
+
+    def __str__(self):
+        return self.canonical
+
+
+DEFAULT_IDENTITY_SETTINGS = LlmSettings(
+    base_url="", api_key="", model="", api_format="openai", temperature=0.0,
+    max_tokens=2048, response_format=True,
+)
+
+
+def _settings_for_profile(config, name, defaults=None):
+    """Resolve *name*'s settings through the shared ``resolve_llm_profile``.
+
+    A temporary config pointing the contest key at the profile keeps the
+    resolver (and its required base_url/api_key/model rules) in one place.  The
+    profile section must carry the explicit ``provider_id`` metadata; the caller
+    checks that.
+    """
+    import configparser
+
+    if not isinstance(config, configparser.ConfigParser):
+        raise IdentityError(f"LLM config must be a ConfigParser, got {type(config).__name__}")
+    if not config.has_section(name):
+        raise IdentityError(f"no [{name}] profile section")
+    defaults = defaults or DEFAULT_IDENTITY_SETTINGS
+    merged = configparser.ConfigParser(interpolation=None)
+    try:
+        merged.read_dict(dict(config))
+    except Exception as exc:  # noqa: BLE001 — a malformed config is a named refusal
+        raise IdentityError(f"cannot read the LLM config: {exc}") from exc
+    if not merged.has_section("contest"):
+        merged.add_section("contest")
+    merged.set("contest", "blackbox_review_llm_profile", name)
+    try:
+        settings, _profile = resolve_llm_profile(
+            merged, "contest", "blackbox_review_llm_profile", defaults=defaults
+        )
+    except ValueError as exc:
+        raise IdentityError(str(exc)) from exc
+    return settings
+
+
+def _coerce_config(config):
+    """Accept a roster :class:`ContestConfig` by reading its saved ini path.
+
+    ``resolve_llm_profile`` works on a ConfigParser; a loaded roster carries the
+    path it was read from, so the shared resolver can still be used for profile
+    identities without a second copy of the rules.
+    """
+    import configparser
+
+    if isinstance(config, ContestConfig):
+        path = getattr(config, "path", None)
+        if not path:
+            raise IdentityError("a ContestConfig without a roster path cannot resolve "
+                                "a profile identity; pass the roster ini instead")
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(path)
+        return parser
+    return config
+
+
+def resolve_profile_identity(config, profile_name, defaults=None):
+    """Identity of a named host profile, requiring explicit ``provider_id``."""
+    config = _coerce_config(config)
+    if not isinstance(profile_name, str) or not profile_name.strip():
+        raise IdentityError("a profile name is required")
+    name = profile_name.strip()
+    settings = _settings_for_profile(config, name, defaults)
+    try:
+        provider_id = config.get(name, "provider_id", fallback="").strip()
+    except Exception:  # noqa: BLE001
+        provider_id = ""
+    if not provider_id:
+        raise IdentityError(
+            f"[{name}] needs explicit provider_id metadata; "
+            "resolve_llm_profile supplies settings without a provider ID"
+        )
+    return Identity(provider_id, settings.base_url, settings.model)
+
+
+def reviewer_identity(config, profile_name=None, *, defaults=None):
+    """The configured independent reviewer, or a named one.
+
+    With *profile_name* None the name comes from
+    ``[contest] blackbox_review_llm_profile``.  A missing profile is an
+    IdentityError, not a silent fallback to the author.
+    """
+    if isinstance(config, ContestConfig):
+        if profile_name is None:
+            profile_name = config.blackbox_review_llm_profile
+        config = _coerce_config(config)
+    else:
+        if profile_name is None:
+            try:
+                profile_name = config.get("contest", "blackbox_review_llm_profile",
+                                         fallback="").strip()
+            except Exception:  # noqa: BLE001
+                profile_name = ""
+    if not profile_name:
+        raise IdentityError("no blackbox_review_llm_profile is configured")
+    return resolve_profile_identity(config, profile_name, defaults)
+
+
+def author_identity(config, profile_name=None, *, defaults=None):
+    """The drafting host profile: ``draft_llm_profile`` then the gate profile."""
+    if isinstance(config, ContestConfig):
+        if profile_name is None:
+            profile_name = config.draft_llm_profile or config.gate_llm_profile
+        config = _coerce_config(config)
+    else:
+        if profile_name is None:
+            try:
+                profile_name = (config.get("contest", "draft_llm_profile", fallback="").strip()
+                                or config.get("contest", "gate_llm_profile",
+                                             fallback="").strip())
+            except Exception:  # noqa: BLE001
+                profile_name = ""
+    if not profile_name:
+        raise IdentityError("no draft_llm_profile or gate_llm_profile is configured")
+    return resolve_profile_identity(config, profile_name, defaults)
+
+
+def parse_identity(value, *, config=None, name="identity"):
+    """Build an Identity from a dict, a profile name or ``provider|base|model``."""
+    if isinstance(value, Identity):
+        return value
+    if isinstance(value, Mapping):
+        return Identity.from_dict(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise IdentityError(f"{name} is empty")
+        if config is not None and hasattr(config, "has_section") and config.has_section(text):
+            return resolve_profile_identity(config, text)
+        if "|" in text:
+            parts = text.split("|")
+            if len(parts) != 3:
+                raise IdentityError(f"{name} must be provider|base_url|model, got {text!r}")
+            return Identity(parts[0].strip(), parts[1].strip(), parts[2].strip())
+        if "/" in text:
+            provider, sep, rest = text.partition("/")
+            model, sep2, base_url = rest.rpartition("/")
+            if not sep or not sep2 or not provider or not model or not base_url:
+                raise IdentityError(
+                    f"{name} must be provider/base_url/model or provider|base_url|model, "
+                    f"got {text!r}")
+            return Identity(provider, base_url, model)
+        raise IdentityError(
+            f"{name} {text!r} is not a profile and not provider/base_url/model; "
+            "pass --roster so it can be resolved by name")
+    raise IdentityError(f"{name} must be an Identity, object or string, got {type(value).__name__}")
+# ---------------------------------------------------------------------------
+# Pack schema
+# ---------------------------------------------------------------------------
+
+def _require_keys(value, keys, what):
+    missing = keys - set(value)
+    extra = set(value) - keys
+    if missing:
+        raise PackError(f"{what} is missing {sorted(missing)}")
+    if extra:
+        raise PackError(f"{what} has unknown fields {sorted(extra)}")
+
+
+def _safe_id(value, what):
+    if not isinstance(value, str) or not _ID_RE.match(value):
+        raise PackError(f"{what} {value!r} is not a safe identifier")
+    return value
+
+
+def _finite_number(value, what):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PackError(f"{what} must be a number, got {value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise PackError(f"{what} must be finite, got {value!r}")
+    return number
+
+
+def _check_from_dict(value, probe_id):
+    if not isinstance(value, Mapping):
+        raise PackError(f"probe {probe_id!r} has a check that is not an object")
+    _require_keys(value, CHECK_KEYS, f"probe {probe_id!r} check")
+    check_id = _safe_id(value["id"], f"probe {probe_id!r} check id")
+    expectation = value["expectation"]
+    if not isinstance(expectation, str) or not expectation.strip():
+        raise PackError(f"probe {probe_id!r} check {check_id!r} needs nonempty expectation text")
+    ids = value["acceptance_ids"]
+    if not isinstance(ids, list) or not ids:
+        raise PackError(f"probe {probe_id!r} check {check_id!r} needs nonempty acceptance_ids")
+    clean = []
+    for acceptance_id in ids:
+        if not isinstance(acceptance_id, str) or not _ACCEPTANCE_ID_RE.match(acceptance_id):
+            raise PackError(f"probe {probe_id!r} check {check_id!r} has an invalid "
+                            f"acceptance id {acceptance_id!r}")
+        if acceptance_id in clean:
+            raise PackError(f"probe {probe_id!r} check {check_id!r} repeats an acceptance id")
+        clean.append(acceptance_id)
+    return Check(check_id, expectation.strip(), tuple(clean))
+
+
+def _probe_from_dict(value, index):
+    if not isinstance(value, Mapping):
+        raise PackError(f"probe {index} is not an object")
+    _require_keys(value, PROBE_KEYS, f"probe {index}")
+    probe_id = _safe_id(value["id"], f"probe {index} id")
+    argv = value["argv"]
+    if not isinstance(argv, list) or not argv:
+        raise PackError(f"probe {probe_id!r} needs a nonempty argv array")
+    clean_argv = []
+    for item in argv:
+        if not isinstance(item, str) or not item:
+            raise PackError(f"probe {probe_id!r} argv entries must be nonempty strings")
+        if "\0" in item:
+            raise PackError(f"probe {probe_id!r} argv contains NUL")
+        clean_argv.append(item)
+    timeout = _finite_number(value["timeout_sec"], f"probe {probe_id!r} timeout_sec")
+    if timeout <= 0:
+        raise PackError(f"probe {probe_id!r} timeout_sec must be positive")
+    if not isinstance(value["needs_port"], bool):
+        raise PackError(f"probe {probe_id!r} needs_port must be a boolean")
+    raw_checks = value["checks"]
+    if not isinstance(raw_checks, list) or not raw_checks:
+        raise PackError(f"probe {probe_id!r} needs nonempty checks")
+    checks = tuple(_check_from_dict(item, probe_id) for item in raw_checks)
+    seen = set()
+    for check in checks:
+        if check.id in seen:
+            raise PackError(f"probe {probe_id!r} repeats check id {check.id!r}")
+        seen.add(check.id)
+    return Probe(probe_id, tuple(clean_argv), timeout, bool(value["needs_port"]), checks)
+
+
+def _pack_from_dict(value):
+    if not isinstance(value, Mapping):
+        raise PackError("pack.json must be a JSON object")
+    _require_keys(value, PACK_KEYS, "pack.json")
+    if isinstance(value["version"], bool) or value["version"] != PROTOCOL_VERSION:
+        raise PackError(f"pack version must be {PROTOCOL_VERSION}, got {value['version']!r}")
+    pack_id = _safe_id(value["pack_id"], "pack_id")
+    if not isinstance(value["required"], bool):
+        raise PackError("pack required must be a boolean")
+    for field_name in ("ticket_sha", "base_sha", "target_profile_sha256"):
+        digest = value[field_name]
+        if not isinstance(digest, str) or not _SHA_RE.match(digest):
+            raise PackError(f"pack {field_name} must be a 40/64-char lowercase sha")
+    probes_raw = value["probes"]
+    if not isinstance(probes_raw, list) or not probes_raw:
+        raise PackError("pack needs a nonempty probes array")
+    probes = tuple(_probe_from_dict(item, index) for index, item in enumerate(probes_raw))
+    ids = set()
+    for probe in probes:
+        if probe.id in ids:
+            raise PackError(f"pack repeats probe id {probe.id!r}")
+        ids.add(probe.id)
+    return BlackBoxPack(PROTOCOL_VERSION, pack_id, value["required"], value["ticket_sha"],
+                        value["base_sha"], value["target_profile_sha256"], probes)
+
+
+@dataclass(frozen=True)
+class Check:
+    """One checked public behavior, tied to ticket acceptance IDs."""
+
+    id: str
+    expectation: str
+    acceptance_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Probe:
+    """One black-box probe: argv, timeout, optional port and its checks."""
+
+    id: str
+    argv: tuple[str, ...]
+    timeout_sec: float
+    needs_port: bool
+    checks: tuple[Check, ...]
+
+
+@dataclass(frozen=True)
+class BlackBoxPack:
+    """A validated version-1 pack: exactly the seven pack.json fields."""
+
+    version: int
+    pack_id: str
+    required: bool
+    ticket_sha: str
+    base_sha: str
+    target_profile_sha256: str
+    probes: tuple[Probe, ...]
+    #: The manifest last computed from a bundle; not part of pack.json.
+    manifest: tuple = field(default_factory=tuple, compare=False, repr=False)
+
+    def to_dict(self):
+        return {
+            "version": self.version,
+            "pack_id": self.pack_id,
+            "required": self.required,
+            "ticket_sha": self.ticket_sha,
+            "base_sha": self.base_sha,
+            "target_profile_sha256": self.target_profile_sha256,
+            "probes": [
+                {
+                    "id": probe.id,
+                    "argv": list(probe.argv),
+                    "timeout_sec": probe.timeout_sec,
+                    "needs_port": probe.needs_port,
+                    "checks": [
+                        {"id": check.id, "expectation": check.expectation,
+                         "acceptance_ids": list(check.acceptance_ids)}
+                        for check in probe.checks
+                    ],
+                }
+                for probe in self.probes
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, value):
+        return _pack_from_dict(value)
+
+    def probe(self, probe_id):
+        for probe in self.probes:
+            if probe.id == probe_id:
+                return probe
+        raise PackError(f"pack {self.pack_id!r} has no probe {probe_id!r}")
+
+    def all_check_ids(self):
+        return [check.id for probe in self.probes for check in probe.checks]
+
+    def save(self, bundle):
+        """Write pack.json to *bundle* (probe sources must already be there)."""
+        bundle = Path(bundle)
+        bundle.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(bundle / PACK_FILE, self.to_dict())
+
+
+def bundle_manifest(bundle):
+    """The canonical sorted manifest of a bundle's own inputs.
+
+    ``pack.json`` and every regular file under ``probes/`` with its exact file
+    SHA-256.  Sibling ``approval.json``/``review.json`` and a ``results/``
+    directory are excluded by design.  A symlink, traversal or any other root
+    entry is a refusal: the bundle is the executed snapshot.
+    """
+    root = Path(bundle)
+    if not root.is_dir():
+        raise PackError(f"bundle {root} is not a directory")
+    entries = []
+    allowed_siblings = {APPROVAL_FILE, REVIEW_FILE, RESULTS_DIR}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise PackError(f"bundle contains a symlink: "
+                            f"{path.relative_to(root).as_posix()}")
+        if path.is_dir():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == PACK_FILE:
+            pass
+        elif rel.startswith("probes/"):
+            pass
+        elif rel in allowed_siblings or rel.startswith(RESULTS_DIR + "/"):
+            continue
+        else:
+            raise PackError(f"undeclared bundle input: {rel}")
+        try:
+            path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise PackError(f"bundle input {rel} is not UTF-8: {exc}") from exc
+        except OSError as exc:
+            raise PackError(f"cannot read bundle input {rel}: {exc}") from exc
+        entries.append({"path": rel, "sha256": sha256_file(path)})
+    if not any(entry["path"] == PACK_FILE for entry in entries):
+        raise PackError(f"bundle {root} has no pack.json")
+    if not any(entry["path"].startswith("probes/") for entry in entries):
+        raise PackError(f"bundle {root} has no probes/ sources")
+    entries.sort(key=lambda entry: entry["path"])
+    return tuple(entries)
+
+
+def pack_content_hash(bundle):
+    """The SHA-256 of the canonical manifest: the whole verified snapshot."""
+    return sha256_bytes(canonical_bytes(bundle_manifest(bundle)))
+
+
+def load_pack(bundle, *, validate=True):
+    """Read and validate *bundle*, returning the pack with its manifest attached."""
+    root = Path(bundle)
+    if root.is_file() and root.name == PACK_FILE:
+        root = root.parent
+    data = _read_json_strict(root / PACK_FILE)
+    pack = _pack_from_dict(data)
+    manifest = bundle_manifest(root)
+    if validate:
+        _validate_argv_references(pack, root)
+    return replace(pack, manifest=manifest)
+
+
+def _validate_argv_references(pack, root):
+    """Reject argv that names an undeclared, escaping or non-file input.
+
+    Absolute program paths (python3, a system binary) are left alone; a relative
+    path that exists must be inside the bundle and declared, and any ``..``
+    component is refused.
+    """
+    declared = {entry["path"] for entry in bundle_manifest(root)}
+    for probe in pack.probes:
+        for item in probe.argv:
+            if "\0" in item or item.startswith("~"):
+                raise PackError(f"probe {probe.id!r} argv entry {item!r} is not allowed")
+            if PurePosixPath(item).is_absolute():
+                continue
+            if ".." in PurePosixPath(item).parts:
+                raise PackError(f"probe {probe.id!r} argv escapes the bundle: {item!r}")
+            candidate = root / item
+            if candidate.exists() or candidate.is_symlink():
+                resolved = candidate.resolve()
+                try:
+                    resolved.relative_to(root.resolve())
+                except ValueError as exc:
+                    raise PackError(f"probe {probe.id!r} argv leaves the bundle: "
+                                    f"{item!r}") from exc
+                if not candidate.is_file():
+                    raise PackError(f"probe {probe.id!r} argv names a non-file: {item!r}")
+                if item not in declared:
+                    raise PackError(f"probe {probe.id!r} argv names an undeclared input: "
+                                    f"{item!r}")
+
+
+# ---------------------------------------------------------------------------
+# Acceptance map
+# ---------------------------------------------------------------------------
+
+def load_acceptance_map(path):
+    """Read the canonical Acceptance map and return ``(ids, digest)``.
+
+    Accepts a JSON object mapping acceptance IDs to text, a JSON array of IDs,
+    or a JSON array of objects with an ``id``/``acceptance_id``.  The digest is
+    over the canonical map object, so a reworded acceptance is a stale map.
+    """
+    raw = Path(path).read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PackError(f"acceptance map {path} is not UTF-8: {exc}") from exc
+    try:
+        data = loads_strict(text)
+    except _DuplicateKeyError as exc:
+        raise PackError(f"acceptance map {path}: {exc}") from exc
+    except ValueError as exc:
+        raise PackError(f"acceptance map {path} is not valid JSON: {exc}") from exc
+    ids = {}
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if not isinstance(key, str) or not _ACCEPTANCE_ID_RE.match(key):
+                raise PackError(f"acceptance map has an invalid id {key!r}")
+            if not isinstance(value, str):
+                raise PackError(f"acceptance map {key!r} must map to text")
+            ids[key] = value
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, str):
+                identifier, text_value = item, ""
+            elif isinstance(item, Mapping):
+                identifier = item.get("id") or item.get("acceptance_id")
+                text_value = item.get("text") or item.get("description") or ""
+            else:
+                raise PackError(f"acceptance map entry is not a string or object: {item!r}")
+            if not isinstance(identifier, str) or not _ACCEPTANCE_ID_RE.match(identifier):
+                raise PackError(f"acceptance map has an invalid id {identifier!r}")
+            if identifier in ids:
+                raise PackError(f"acceptance map repeats id {identifier!r}")
+            ids[identifier] = str(text_value)
+    else:
+        raise PackError("acceptance map must be a JSON object or array")
+    if not ids:
+        raise PackError("acceptance map is empty")
+    return ids, sha256_bytes(canonical_bytes(ids))
+
+
+def require_acceptance_ids(pack, ids):
+    """Refuse a pack that references an acceptance ID the map does not carry."""
+    missing = sorted({aid for probe in pack.probes for check in probe.checks
+                      for aid in check.acceptance_ids} - set(ids))
+    if missing:
+        raise PackError(f"pack references acceptance IDs missing from the map: {missing}")
+# ---------------------------------------------------------------------------
+# Review and approval
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ReviewVerdict:
+    """The independent reviewer's strict verdict on a bundle."""
+
+    verdict: Literal["approve", "revise"]
+    findings: tuple[str, ...]
+    covered_acceptance_ids: tuple[str, ...]
+    pack_id: str
+    pack_content_hash: str
+    reviewer: "Identity | None"
+    review_digest: str
+    created_at: str = ""
+
+    def to_dict(self):
+        return {
+            "version": PROTOCOL_VERSION,
+            "verdict": self.verdict,
+            "findings": list(self.findings),
+            "covered_acceptance_ids": list(self.covered_acceptance_ids),
+            "pack_id": self.pack_id,
+            "pack_content_hash": self.pack_content_hash,
+            "reviewer": self.reviewer.to_dict() if self.reviewer else None,
+            "review_digest": self.review_digest,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class Approval:
+    """The human approval record beside a bundle."""
+
+    version: int
+    pack_id: str
+    pack_content_hash: str
+    author: Identity
+    entrants: tuple[Identity, ...]
+    review_digest: str
+    findings: tuple[str, ...]
+    round_no: int
+    target: str
+    git_common_dir: str
+    ticket_path: str
+    acceptance_map_sha256: str
+    ticket_blob_sha256: str
+    base_sha: str
+    target_profile_sha256: str
+    protocol_version: int
+    reviewer: "Identity | None"
+    review_verdict: str
+    approver: Identity
+    approved_at: str
+    complete: bool = True
+
+    def to_dict(self):
+        return {
+            "version": self.version,
+            "pack_id": self.pack_id,
+            "pack_content_hash": self.pack_content_hash,
+            "author": self.author.to_dict(),
+            "entrants": [identity.to_dict() for identity in self.entrants],
+            "review_digest": self.review_digest,
+            "findings": list(self.findings),
+            "round": self.round_no,
+            "target": self.target,
+            "git_common_dir": self.git_common_dir,
+            "ticket_path": self.ticket_path,
+            "acceptance_map_sha256": self.acceptance_map_sha256,
+            "ticket_blob_sha256": self.ticket_blob_sha256,
+            "base_sha": self.base_sha,
+            "target_profile_sha256": self.target_profile_sha256,
+            "protocol_version": self.protocol_version,
+            "reviewer": self.reviewer.to_dict() if self.reviewer else None,
+            "review_verdict": self.review_verdict,
+            "approver": self.approver.to_dict(),
+            "approved_at": self.approved_at,
+            "complete": self.complete,
+        }
+
+    @classmethod
+    def from_dict(cls, value):
+        if not isinstance(value, Mapping):
+            raise ApprovalError("approval.json must be a JSON object")
+        if value.get("version") != PROTOCOL_VERSION or isinstance(value.get("version"), bool):
+            raise ApprovalError("approval version must be 1")
+        try:
+            author = Identity.from_dict(value["author"])
+            approver = Identity.from_dict(value["approver"])
+        except KeyError as exc:
+            raise ApprovalError(f"approval is missing {exc.args[0]!r}") from None
+        reviewer = Identity.from_dict(value["reviewer"]) if value.get("reviewer") else None
+        entrants = tuple(Identity.from_dict(item) for item in value.get("entrants", []))
+        required = {
+            "pack_id", "pack_content_hash", "review_digest", "round", "target",
+            "git_common_dir", "ticket_path", "acceptance_map_sha256",
+            "ticket_blob_sha256", "base_sha", "target_profile_sha256",
+            "protocol_version", "review_verdict", "approved_at",
+        }
+        missing = sorted(required - set(value))
+        if missing:
+            raise ApprovalError(f"approval is missing {missing}")
+        return cls(
+            version=PROTOCOL_VERSION,
+            pack_id=str(value["pack_id"]),
+            pack_content_hash=str(value["pack_content_hash"]),
+            author=author,
+            entrants=entrants,
+            review_digest=str(value["review_digest"]),
+            findings=tuple(str(item) for item in value.get("findings", [])),
+            round_no=int(value["round"]),
+            target=str(value["target"]),
+            git_common_dir=str(value["git_common_dir"]),
+            ticket_path=str(value["ticket_path"]),
+            acceptance_map_sha256=str(value["acceptance_map_sha256"]),
+            ticket_blob_sha256=str(value["ticket_blob_sha256"]),
+            base_sha=str(value["base_sha"]),
+            target_profile_sha256=str(value["target_profile_sha256"]),
+            protocol_version=int(value["protocol_version"]),
+            reviewer=reviewer,
+            review_verdict=str(value["review_verdict"]),
+            approver=approver,
+            approved_at=str(value["approved_at"]),
+            complete=bool(value.get("complete", True)),
+        )
+
+    def pinned_digest(self):
+        """The digest of everything except the human's name and clock."""
+        body = {key: value for key, value in self.to_dict().items()
+                if key not in {"approver", "approved_at"}}
+        return sha256_bytes(canonical_bytes(body))
+
+
+def _review_digest(payload):
+    body = {key: value for key, value in payload.items() if key != "created_at"}
+    return sha256_bytes(canonical_bytes(body))
+
+
+def read_review(path):
+    data = _read_json_strict(Path(path))
+    if not isinstance(data, Mapping):
+        raise ApprovalError("review.json must be a JSON object")
+    reviewer = None
+    if data.get("reviewer"):
+        try:
+            reviewer = Identity.from_dict(data["reviewer"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ApprovalError(f"review reviewer identity is invalid: {exc}") from exc
+    return ReviewVerdict(
+        verdict=data.get("verdict"),
+        findings=tuple(str(item) for item in data.get("findings", [])),
+        covered_acceptance_ids=tuple(str(item) for item in data.get("covered_acceptance_ids", [])),
+        pack_id=str(data.get("pack_id", "")),
+        pack_content_hash=str(data.get("pack_content_hash", "")),
+        reviewer=reviewer,
+        review_digest=str(data.get("review_digest", "")),
+        created_at=str(data.get("created_at", "")),
+    )
+
+
+def write_review(path, verdict):
+    _write_json_atomic(Path(path), verdict.to_dict())
+
+
+def read_approval(path):
+    data = _read_json_strict(Path(path))
+    if not isinstance(data, Mapping):
+        raise ApprovalError("approval.json must be a JSON object")
+    return Approval.from_dict(data)
+
+
+def write_approval(path, approval):
+    _write_json_atomic(Path(path), approval.to_dict())
+
+
+def _require_distinct(*identities, what="identities"):
+    seen = {}
+    for identity in identities:
+        if identity is None:
+            continue
+        if identity.key in seen:
+            raise IdentityError(f"{what}: {seen[identity.key]} and this identity collide")
+        seen[identity.key] = identity.canonical
+
+
+def _pinned_review_payload(verdict, findings, covered, pack, reviewer, content_hash,
+                           extra=None):
+    payload = {
+        "version": PROTOCOL_VERSION,
+        "verdict": verdict,
+        "findings": list(findings),
+        "covered_acceptance_ids": list(covered),
+        "pack_id": pack.pack_id,
+        "pack_content_hash": content_hash,
+        "reviewer": reviewer.to_dict() if reviewer else None,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _review_from_payload(payload, pack, content_hash, reviewer):
+    verdict = payload.get("verdict")
+    findings_raw = payload.get("findings", [])
+    if not isinstance(findings_raw, list):
+        findings_raw = ["the reviewer's findings are not a list"]
+    findings = tuple(str(item).strip() for item in findings_raw if str(item).strip())
+    covered_raw = payload.get("covered_acceptance_ids")
+    if not isinstance(covered_raw, list):
+        covered_raw = payload.get("covered") if isinstance(payload.get("covered"), list) else []
+    covered = tuple(str(item) for item in covered_raw if str(item).strip())
+    referenced = sorted({aid for probe in pack.probes for check in probe.checks
+                        for aid in check.acceptance_ids})
+    if verdict not in ("approve", "revise"):
+        verdict = "revise"
+        findings = findings + (f"the reviewer answered verdict {verdict!r}, "
+                              "not approve|revise",)
+    if verdict == "approve":
+        if findings:
+            verdict = "revise"
+            findings = findings + ("an approval carries findings",)
+        elif set(covered) != set(referenced):
+            missing = sorted(set(referenced) - set(covered))
+            extra = sorted(set(covered) - set(referenced))
+            detail = "the approval does not cover every referenced acceptance ID"
+            if missing:
+                detail += f" (missing {missing})"
+            if extra:
+                detail += f" (unknown {extra})"
+            verdict = "revise"
+            findings = (detail,)
+    body = _pinned_review_payload(verdict, findings, covered, pack, reviewer, content_hash)
+    digest = _review_digest(body)
+    return ReviewVerdict(verdict, findings, covered, pack.pack_id, content_hash,
+                        reviewer, digest), body
+
+
+def review_pack(source, reviewer_call, *, ticket=None, acceptance_ids=None,
+                reviewer=None, out=None, roster=None):
+    """Review a bundle with an injected model callable; never execute it.
+
+    *source* is a bundle directory, a pack.json path, a pack mapping or a
+    :class:`BlackBoxPack`.  The reviewer sees the ticket bytes, the Acceptance
+    IDs, the pack and the probe sources; it does not see candidate results and
+    does not run anything.  The reply must be a JSON object with ``verdict``
+    ``approve``/``revise``, ``findings`` and ``covered_acceptance_ids``; an
+    approval that does not cover every referenced Acceptance ID, or that carries
+    findings, is downgraded to ``revise``.  A broken reply is a refusal.
+
+    When *out* is given the review is written there (default
+    ``<source>/review.json`` for a bundle).  The returned verdict carries the
+    review digest over everything but the timestamp.
+    """
+    bundle = None
+    if isinstance(source, BlackBoxPack):
+        pack = source
+        content_hash = pack_content_hash_of(pack)
+    elif isinstance(source, (str, Path)):
+        path = Path(source)
+        if path.is_dir():
+            bundle = path
+            pack = load_pack(path)
+            content_hash = pack_content_hash(bundle)
+        elif path.name == PACK_FILE:
+            bundle = path.parent
+            pack = load_pack(bundle)
+            content_hash = pack_content_hash(bundle)
+        else:
+            raise PackError(f"review source {path} is neither a bundle nor pack.json")
+    elif isinstance(source, Mapping):
+        pack = BlackBoxPack.from_dict(source)
+        content_hash = pack_content_hash_of(pack)
+    else:
+        raise PackError(f"review source must be a bundle, pack.json or mapping, "
+                        f"got {type(source).__name__}")
+
+    ticket_text = ticket or ""
+    if isinstance(ticket_text, (str, Path)) and not isinstance(ticket_text, bytes):
+        ticket_path = Path(ticket_text)
+        if ticket_path.is_file():
+            ticket_text = ticket_path.read_text(encoding="utf-8")
+        else:
+            ticket_text = str(ticket_text)
+    ids = sorted(acceptance_ids) if acceptance_ids is not None else sorted(
+        {aid for probe in pack.probes for check in probe.checks
+         for aid in check.acceptance_ids})
+    sources = probe_sources(bundle) if bundle is not None else None
+    prompt = build_review_prompt(ticket_text, ids, pack, sources)
+    reply = _call_model(reviewer_call, prompt)
+    payload = _parse_review_reply(reply)
+    if payload is None:
+        verdict, findings, covered = "revise", ("the reviewer did not answer with the JSON verdict",), ()
+    else:
+        verdict, findings, covered = _review_verdict_parts(payload, pack)
+    result, body = _review_from_payload(
+        {"verdict": verdict, "findings": list(findings),
+         "covered_acceptance_ids": list(covered)}, pack, content_hash, reviewer)
+    if out is not None:
+        write_review(out, result)
+    elif bundle is not None:
+        write_review(bundle / REVIEW_FILE, result)
+    return result
+
+
+def _review_verdict_parts(payload, pack):
+    """Split a reviewer reply into (verdict, findings, covered) with strict rules."""
+    verdict = payload.get("verdict")
+    findings_raw = payload.get("findings", [])
+    if not isinstance(findings_raw, list):
+        findings_raw = ["the reviewer's findings are not a list"]
+    findings = tuple(str(item).strip() for item in findings_raw if str(item).strip())
+    covered_raw = payload.get("covered_acceptance_ids")
+    if not isinstance(covered_raw, list):
+        covered_raw = payload.get("covered") if isinstance(payload.get("covered"), list) else []
+    covered = tuple(str(item) for item in covered_raw if str(item).strip())
+    referenced = sorted({aid for probe in pack.probes for check in probe.checks
+                        for aid in check.acceptance_ids})
+    if verdict not in ("approve", "revise"):
+        return "revise", (f"the reviewer answered verdict {verdict!r}, not approve|revise",), covered
+    if verdict == "approve":
+        if findings:
+            return "revise", findings + ("an approval carries findings",), covered
+        if set(covered) != set(referenced):
+            missing = sorted(set(referenced) - set(covered))
+            extra = sorted(set(covered) - set(referenced))
+            detail = "the approval does not cover every referenced acceptance ID"
+            if missing:
+                detail += f" (missing {missing})"
+            if extra:
+                detail += f" (unknown {extra})"
+            return "revise", (detail,), covered
+    return verdict, findings, covered
+
+
+def build_review_prompt(ticket_text, acceptance_ids, pack, probe_sources=None):
+    """The reviewer's prompt: ticket, Acceptance IDs, pack and probe sources.
+
+    No candidate data and no execution: the reviewer only reads what the ticket
+    and the bundle say, so a review cannot accidentally score a candidate.
+    """
+    lines = [
+        "Review this black-box pack before any candidate runs.",
+        "",
+        "## The approved ticket",
+        "",
+        (ticket_text or "").strip(),
+        "",
+        "## Acceptance IDs the pack must cover",
+        "",
+        "\n".join(f"- {aid}" for aid in acceptance_ids) or "(none)",
+        "",
+        "## The pack",
+        "",
+        "```json",
+        canonical_json(pack.to_dict()),
+        "```",
+        "",
+    ]
+    if probe_sources:
+        lines.append("## Probe sources")
+        lines.append("")
+        for rel in sorted(probe_sources):
+            lines.append(f"### {rel}")
+            lines.append("```")
+            lines.append(probe_sources[rel].rstrip("\n"))
+            lines.append("```")
+            lines.append("")
+    lines.extend([
+        "## Answer",
+        "",
+        'Reply with one JSON object: {"verdict": "approve" | "revise", '
+        '"findings": ["..."], "covered_acceptance_ids": ["..."]}.',
+        "Approve only when every referenced Acceptance ID is covered, every probe's",
+        "expectation is testable public behavior, and no probe depends on private",
+        "candidate internals. A revise must name what is wrong.",
+    ])
+    return "\n".join(lines)
+
+
+def probe_sources(bundle):
+    """The probe sources under a bundle, as relative path -> text."""
+    root = Path(bundle)
+    sources = {}
+    for path in sorted((root / "probes").rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            sources[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8")
+    return sources
+
+
+def _call_model(call, prompt):
+    try:
+        reply = call(prompt)
+    except Exception:  # noqa: BLE001 — a reviewer that raises refuses the pack
+        return ""
+    return reply if isinstance(reply, str) else str(reply)
+
+
+def _parse_review_reply(reply):
+    text = (reply or "").strip()
+    if not text:
+        return None
+    start = text.find("{")
+    candidates = (text,) if start < 0 else (text, text[start:])
+    for candidate in candidates:
+        try:
+            value, _end = json.JSONDecoder().raw_decode(candidate)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+class PackDraft(dict):
+    """A drafted bundle: attribute and mapping access to the same object."""
+
+    def __init__(self, pack, bundle, meta, ticket_text, acceptance_ids, contract_text,
+                 profile_text):
+        super().__init__(pack=pack, bundle=str(bundle), meta=meta, ticket=ticket_text,
+                         acceptance_ids=acceptance_ids, contract=contract_text,
+                         profile=profile_text)
+        self.pack = pack
+        self.bundle = Path(bundle)
+        self.meta = meta
+        self.ticket_text = ticket_text
+        self.acceptance_ids = acceptance_ids
+        self.contract_text = contract_text
+        self.profile_text = profile_text
+
+
+_SOURCE_EXTENSIONS = {".py", ".pyi", ".sh", ".bash", ".js", ".mjs", ".ts", ".json",
+                     ".txt", ".c", ".h", ".cpp", ".go", ".rs", ".rb", ".pl", ".php"}
+
+
+def _looks_like_source(item, sources=None):
+    """True when an argv element is a bundle source, not a flag or code string."""
+    if item.startswith("-") or item.startswith("~"):
+        return False
+    if any(ch in item for ch in " \t\"'`$;&|<>()*?[]"):
+        return False
+    if sources and item in sources:
+        return True
+    return "/" in item or Path(item).suffix in _SOURCE_EXTENSIONS
+
+
+def _write_pack_and_probes(pack, bundle, sources=None):
+    """Write pack.json and any probe sources the drafter supplied.
+
+    A draft is a proposal, not an approved bundle: a referenced source the
+    drafter did not supply is written empty rather than left as an undeclared
+    input, and an empty ``probes/`` gets a README so the bundle still loads.
+    """
+    bundle = Path(bundle)
+    bundle.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(bundle / PACK_FILE, pack.to_dict())
+    referenced = set()
+    for probe in pack.probes:
+        for item in probe.argv:
+            if not _looks_like_source(item, sources):
+                continue
+            if PurePosixPath(item).is_absolute() or item.startswith("~"):
+                continue
+            if ".." in PurePosixPath(item).parts:
+                raise DraftPackError(f"probe {probe.id!r} argv escapes the bundle: {item!r}")
+            referenced.add(item)
+    for rel, text in (sources or {}).items():
+        if PurePosixPath(rel).is_absolute() or ".." in PurePosixPath(rel).parts:
+            raise DraftPackError(f"probe source escapes the bundle: {rel!r}")
+        target = bundle / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    for rel in sorted(referenced):
+        if rel == PACK_FILE or rel.startswith("-"):
+            # An argv flag (``-c``, ``-m``) is not a source file.
+            continue
+        target = bundle / rel
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("", encoding="utf-8")
+    if not (bundle / "probes").is_dir() or not any((bundle / "probes").rglob("*")):
+        (bundle / "probes").mkdir(parents=True, exist_ok=True)
+        (bundle / "probes" / "README.md").write_text(
+            "# Black-box probe sources\n\nThe drafter supplied no source file; "
+            "add the probe implementation before approving this bundle.\n",
+            encoding="utf-8")
+
+
+def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text, pack_id=None):
+    """The drafting prompt: only approved inputs, never candidate data."""
+    return "\n".join([
+        "Author one version-1 black-box pack for this ticket.",
+        "",
+        "## Ticket",
+        "",
+        ticket_text.strip(),
+        "",
+        "## Acceptance IDs",
+        "",
+        "\n".join(f"- {aid}" for aid in acceptance_ids) or "(none)",
+        "",
+        "## Base public contract",
+        "",
+        contract_text.strip() or "(none)",
+        "",
+        "## Pinned profile (non-secret)",
+        "",
+        profile_text.strip() or "(none)",
+        "",
+        "## Reply",
+        "",
+        'Reply with one JSON object: {"pack_id": "...", "probes": [{"id": "...", '
+        '"argv": ["...", "..."], "timeout_sec": 5, "needs_port": false, '
+        '"checks": [{"id": "...", "expectation": "...", "acceptance_ids": ["..."]}]}], '
+        '"sources": {"probe.py": "#!/usr/bin/env python3\\n..."}}.',
+        "argv is an executable plus arguments, not a shell string. Every check must "
+        "state observable public behavior and the Acceptance IDs it covers. "
+        "Put any probe source the argv names under \"sources\" with its bundle-relative path.",
+    ])
+
+
+def draft_pack(ticket, acceptance_ids=None, contract=None, profile=None, llm_call=None,
+               out=None, *, pack_id=None, base_sha="", ticket_sha="",
+               target_profile_sha256="", required=True, **kwargs):
+    """Author a proposed bundle from the ticket and pinned inputs; never execute.
+
+    The model callable receives the ticket, the Acceptance IDs, the base public
+    contract and the pinned profile's non-secret rendering, and replies with the
+    pack JSON.  The reply is validated as a pack; no probe is run and no code
+    from the reply is executed.  *out* (default a temporary directory) receives
+    ``pack.json``, the probe sources the reply names under ``sources`` and a
+    ``draft.meta.json`` with the inputs.
+
+    *ticket* may be bytes, text or a path; *contract* likewise or a mapping;
+    *profile* is a mapping or a :class:`TargetProfile`.  Returns a
+    :class:`PackDraft` that is also dict-like (``draft["pack"]``).
+    """
+    if llm_call is None:
+        raise DraftPackError("draft_pack needs an injected model callable")
+    if isinstance(ticket, (bytes, bytearray)):
+        ticket_text = bytes(ticket).decode("utf-8")
+    elif isinstance(ticket, Path):
+        ticket_text = ticket.read_text(encoding="utf-8")
+    else:
+        ticket_text = str(ticket)
+    if not ticket_text.strip():
+        raise DraftPackError("draft_pack: the ticket is empty")
+    if isinstance(contract, (bytes, bytearray)):
+        contract_text = bytes(contract).decode("utf-8")
+    elif isinstance(contract, Path):
+        contract_text = contract.read_text(encoding="utf-8")
+    elif isinstance(contract, Mapping):
+        contract_text = canonical_json(contract)
+    else:
+        contract_text = str(contract or "")
+    if isinstance(profile, TargetProfile):
+        profile_text = canonical_json({
+            "path": profile.path, "sha256": profile.sha256, "mode": profile.mode,
+            "target": profile.target, "test_roots": list(profile.test_roots),
+            "cross_mode": profile.cross_mode,
+            "full_test_command": list(profile.full_test_command),
+            "selected_test_command": list(profile.selected or ()),
+        })
+    elif isinstance(profile, Mapping):
+        profile_text = canonical_json(profile)
+    else:
+        profile_text = ""
+    ids = sorted({str(item) for item in acceptance_ids or ()})
+
+    prompt = build_draft_prompt(ticket_text, ids, contract_text, profile_text, pack_id)
+    reply = _call_model(llm_call, prompt)
+    payload = _parse_review_reply(reply)
+    if payload is None:
+        raise DraftPackError("the drafter did not answer with a pack JSON object")
+    if "probes" not in payload:
+        raise DraftPackError("the drafter's reply has no probes")
+    sources = payload.pop("sources", None) or {}
+    for key, value in (("pack_id", pack_id), ("base_sha", base_sha),
+                      ("ticket_sha", ticket_sha),
+                      ("target_profile_sha256", target_profile_sha256)):
+        if value:
+            payload[key] = value
+    payload.setdefault("version", PROTOCOL_VERSION)
+    payload.setdefault("required", required)
+    # A draft without explicit pins still has to be a structurally valid v1
+    # bundle; the operator fills the pins before approving it.
+    payload.setdefault("base_sha", base_sha or "0" * 40)
+    payload.setdefault("ticket_sha", ticket_sha or "0" * 40)
+    payload.setdefault("target_profile_sha256",
+                      target_profile_sha256 or "0" * 64)
+    pack = BlackBoxPack.from_dict(payload)
+    if pack_id and pack.pack_id != pack_id:
+        raise DraftPackError("the drafter changed pack_id")
+    bundle = Path(out) if out is not None else Path(tempfile.mkdtemp(prefix="blackbox-draft-"))
+    _write_pack_and_probes(pack, bundle, sources)
+    meta = {
+        "version": PROTOCOL_VERSION,
+        "inputs": {"ticket_sha": ticket_sha, "base_sha": base_sha,
+                   "target_profile_sha256": target_profile_sha256,
+                   "acceptance_ids": ids},
+        "reply": reply,
+    }
+    # The draft metadata stays beside the bundle, never inside it: the bundle
+    # is the executed snapshot and must contain only pack.json and probes/.
+    meta_path = bundle.parent / "draft.meta.json"
+    _write_json_atomic(meta_path, meta)
+    return PackDraft(pack, bundle, meta, ticket_text, ids, contract_text, profile_text)
+# ---------------------------------------------------------------------------
+# Probe execution and result validation
+# ---------------------------------------------------------------------------
+
+def _probe_dict(probe):
+    if isinstance(probe, Probe):
+        return {
+            "id": probe.id, "argv": list(probe.argv),
+            "timeout_sec": probe.timeout_sec, "needs_port": probe.needs_port,
+            "checks": [{"id": check.id, "expectation": check.expectation,
+                        "acceptance_ids": list(check.acceptance_ids)}
+                       for check in probe.checks],
+        }
+    if isinstance(probe, Mapping):
+        return dict(probe)
+    raise ResultError(f"probe must be a Probe or mapping, got {type(probe).__name__}")
+
+
+def _minimal_env(extra, allow_inherited):
+    """The runner's environment: a small allowlist plus protocol variables.
+
+    Inherited API keys and proxy variables are removed by default.  A process
+    group and an environment filter do not isolate untrusted code; the trusted
+    runner boundary is documented in the runbook.
+    """
+    if allow_inherited:
+        env = {key: value for key, value in os.environ.items()
+               if not _secret_like(key) and not _proxy_like(key)}
+    else:
+        allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP",
+                   "SYSTEMROOT", "USERPROFILE", "PYTHONIOENCODING", "PYTHONUNBUFFERED"}
+        env = {key: os.environ[key] for key in allowed if key in os.environ}
+    for key, value in (extra or {}).items():
+        if value is not None:
+            env[key] = str(value)
+    return env
+
+
+def _secret_like(key):
+    upper = key.upper()
+    return any(marker in upper for marker in
+              ("API_KEY", "APITOKEN", "TOKEN", "SECRET", "PASSWORD"))
+
+
+def _proxy_like(key):
+    upper = key.upper()
+    return upper.endswith("_PROXY") or upper in {
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    }
+
+
+def _allocate_port():
+    """A loopback port for ``needs_port`` probes (closed before the probe runs)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+_ACTIVE = set()
+import threading
+_ACTIVE_LOCK = threading.Lock()
+
+
+def _kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        proc.wait(timeout=1.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _install_signal_handlers():
+    """Cancel every live probe group when the runner itself is signalled."""
+    def handler(signum, _frame):
+        with _ACTIVE_LOCK:
+            procs = list(_ACTIVE)
+        for proc in procs:
+            _kill_group(proc)
+        raise SystemExit(128 + signum)
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+        signal.signal(signal.SIGINT, handler)
+    except (ValueError, OSError):
+        pass
+
+
+def run_probe(probe, candidate_root, *, pack_dir=None, scratch_root=None,
+              result_file=None, env=None, port=None, timeout_sec=None,
+              runner_version=RUNNER_VERSION, extra_env=None,
+              allow_inherited_env=False):
+    """Run one probe against *candidate_root* and return its validated record.
+
+    The argv runs with ``shell=False`` in a fresh scratch copy of the pack, with
+    ``CANDIDATE_ROOT``, ``SCRATCH_DIR``, ``RESULT_FILE`` and ``CANDIDATE_SHA``
+    (and ``PORT`` when the probe needs one).  The environment is the minimal
+    allowlist by default.  The probe must exit zero and write one JSON object to
+    RESULT_FILE; anything else is ERROR with a specific reason.  Scratch is
+    removed in ``finally``.  No output file is written here; the caller persists
+    the returned record atomically.
+    """
+    spec = _probe_dict(probe)
+    probe_id = str(spec["id"])
+    argv = [str(item) for item in spec["argv"]]
+    if not argv:
+        return _error_record(probe_id, "ERROR", "empty argv", {})
+    timeout = float(timeout_sec if timeout_sec is not None else spec["timeout_sec"])
+    if not math.isfinite(timeout) or timeout <= 0:
+        return _error_record(probe_id, "ERROR", f"invalid timeout {timeout}", {})
+    candidate_root = Path(candidate_root)
+    if not candidate_root.is_dir():
+        return _error_record(probe_id, "ERROR",
+                            f"candidate root {candidate_root} is not a directory", {})
+    base = Path(scratch_root) if scratch_root is not None else Path(
+        tempfile.mkdtemp(prefix="blackbox-probe-"))
+    pack_copy = base / "pack"
+    work = base / "work"
+    result_path = Path(result_file) if result_file is not None else base / "result.json"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        work.mkdir(parents=True, exist_ok=True)
+        if pack_dir is not None:
+            _copy_pack_source(Path(pack_dir), pack_copy)
+        env_map = _minimal_env(extra_env or env, allow_inherited_env)
+        env_map.update({
+            "CANDIDATE_ROOT": str(candidate_root.resolve()),
+            "SCRATCH_DIR": str(work),
+            "RESULT_FILE": str(result_path),
+            "CANDIDATE_SHA": str(spec.get("candidate_sha")
+                                  or os.environ.get("CANDIDATE_SHA", "")),
+            "BLACKBOX_PROTOCOL": str(PROTOCOL_VERSION),
+            "BLACKBOX_RUNNER_VERSION": str(runner_version),
+            "BLACKBOX_PROBE_ID": probe_id,
+        })
+        if spec.get("needs_port"):
+            env_map["PORT"] = str(port if port is not None else _allocate_port())
+        try:
+            proc = subprocess.Popen(
+                argv, cwd=str(pack_copy if pack_copy.exists() else base),
+                env=env_map, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, start_new_session=True,
+            )
+        except (OSError, ValueError) as exc:
+            return _error_record(probe_id, "ERROR",
+                                f"could not start {argv[0]!r}: {exc}", {})
+        with _ACTIVE_LOCK:
+            _ACTIVE.add(proc)
+        out = err = None
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            return _error_record(probe_id, "ERROR", f"timeout after {timeout:g}s", {},
+                                stdout=_decode(out), stderr=_decode(err))
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE.discard(proc)
+        if proc.returncode != 0:
+            _kill_group(proc)
+            combined = _decode(err) + _decode(out)
+            reason = f"probe exited {proc.returncode}"
+            if _bind_race(combined):
+                reason = "infrastructure: bind race — " + _one_line(combined)
+            return _error_record(probe_id, "ERROR", reason, {},
+                                stdout=_decode(out), stderr=_decode(err))
+        if not result_path.is_file():
+            return _error_record(probe_id, "ERROR",
+                                f"missing RESULT_FILE {result_path}", {},
+                                stdout=_decode(out), stderr=_decode(err))
+        try:
+            raw = result_path.read_bytes()
+        except OSError as exc:
+            return _error_record(probe_id, "ERROR", f"cannot read RESULT_FILE: {exc}", {})
+        if len(raw) > _MAX_RESULT_BYTES:
+            return _error_record(probe_id, "ERROR", "RESULT_FILE is too large", {})
+        expected_checks = [check.id for check in _checks(spec)]
+        try:
+            validated = validate_result(raw, probe_id, expected_checks)
+        except ResultError as exc:
+            return _error_record(probe_id, "ERROR", str(exc),
+                                stdout=_decode(out), stderr=_decode(err), output=raw)
+        # A probe exits zero even when a check fails; the cell's status is the
+        # checks' verdict, not the process exit code.
+        statuses = {check["status"] for check in validated["checks"]}
+        status = "PASS" if statuses == {"PASS"} else "FAIL"
+        return {
+            "version": PROTOCOL_VERSION,
+            "probe_id": probe_id,
+            "status": status,
+            "reason": "" if status == "PASS" else "one or more checks failed",
+            "checks": validated["checks"],
+            "output": validated,
+            "output_sha256": sha256_bytes(raw),
+            "stdout": _decode(out)[-4000:],
+            "stderr": _decode(err)[-4000:],
+            "duration_sec": 0.0,
+        }
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _copy_pack_source(source, destination):
+    """Copy a bundle's pack.json and probes/ into the probe's cwd."""
+    source = Path(source)
+    destination = Path(destination)
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    for path in sorted(source.rglob("*")):
+        if path.is_dir():
+            continue
+        rel = path.relative_to(source)
+        if rel == Path(PACK_FILE) or rel.parts and rel.parts[0] == "probes":
+            target = destination / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+
+
+def _error_record(probe_id, status, reason, output, *, stdout="", stderr=""):
+    checks = []
+    if isinstance(output, dict) and isinstance(output.get("checks"), list):
+        checks = output["checks"]
+    return {
+        "version": PROTOCOL_VERSION,
+        "probe_id": probe_id,
+        "status": status,
+        "reason": reason,
+        "checks": checks if isinstance(checks, list) else [],
+        "output": output if isinstance(output, (dict, str, bytes, list)) else None,
+        "output_sha256": (sha256_bytes(output) if isinstance(output, (bytes, str)) else ""),
+        "stdout": stdout[-4000:],
+        "stderr": stderr[-4000:],
+        "duration_sec": 0.0,
+    }
+
+
+def _decode(data):
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", "replace")
+    return str(data)
+
+
+def _one_line(text, limit=300):
+    return " ".join(text.split())[:limit]
+
+
+def _bind_race(text):
+    lowered = text.lower()
+    return any(marker in lowered for marker in (
+        "address already in use", "eaddrinuse", "errno 98", "errno=98",
+        "bind: address", "cannot assign requested address",
+    ))
+
+
+def _checks(spec):
+    return [Check(str(item["id"]), str(item.get("expectation", "")),
+                 tuple(str(a) for a in item.get("acceptance_ids", [])))
+            for item in spec.get("checks", [])]
+
+
+def validate_result_file(path, probe_id, expected_checks=None):
+    """Read and validate a probe's RESULT_FILE, returning the parsed object."""
+    raw = Path(path).read_bytes()
+    return validate_result(raw, probe_id, expected_checks)
+
+
+def validate_result(payload, probe_id, expected_checks=None):
+    """Validate one probe result object.
+
+    The object must be exactly ``{version:1, probe_id, checks:[{id,status,detail}]}``
+    with the exact check IDs (when *expected_checks* is given), unique IDs, string
+    details and ``PASS``/``FAIL`` statuses.  Duplicate keys and nonfinite numbers
+    are rejected on the byte path.  Raises :class:`ResultError` with a specific
+    reason; returns the validated object.
+    """
+    if isinstance(payload, (bytes, bytearray)):
+        raw = bytes(payload)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ResultError(f"result is not UTF-8: {exc}") from exc
+        try:
+            value = loads_strict(text)
+        except _DuplicateKeyError as exc:
+            raise ResultError(f"result: {exc}") from exc
+        except ValueError as exc:
+            raise ResultError(f"result is not valid JSON: {exc}") from exc
+    elif isinstance(payload, Mapping):
+        value = dict(payload)
+    else:
+        raise ResultError(f"result must be JSON bytes or an object, got {type(payload).__name__}")
+    if not isinstance(value, Mapping):
+        raise ResultError("result must be a JSON object")
+    if set(value) != {"version", "probe_id", "checks"}:
+        extra = sorted(set(value) - {"version", "probe_id", "checks"})
+        missing = sorted({"version", "probe_id", "checks"} - set(value))
+        raise ResultError(f"result has unexpected fields {extra} or is missing {missing}")
+    version = value["version"]
+    if isinstance(version, bool) or version != PROTOCOL_VERSION:
+        raise ResultError(f"result version must be {PROTOCOL_VERSION}, got {version!r}")
+    if value["probe_id"] != probe_id:
+        raise ResultError(f"result probe_id {value['probe_id']!r} != {probe_id!r}")
+    raw_checks = value["checks"]
+    if not isinstance(raw_checks, list) or not raw_checks:
+        raise ResultError("result checks must be a nonempty list")
+    seen = set()
+    checks = []
+    for item in raw_checks:
+        if not isinstance(item, Mapping) or set(item) != {"id", "status", "detail"}:
+            raise ResultError(f"result check must have exactly id/status/detail, got {item!r}")
+        check_id = item["id"]
+        if not isinstance(check_id, str) or not check_id:
+            raise ResultError(f"result check id must be a nonempty string, got {check_id!r}")
+        if check_id in seen:
+            raise ResultError(f"result repeats check id {check_id!r}")
+        seen.add(check_id)
+        status = item["status"]
+        if status not in ("PASS", "FAIL"):
+            raise ResultError(f"result check {check_id!r} status {status!r} is not PASS/FAIL")
+        if not isinstance(item["detail"], str):
+            raise ResultError(f"result check {check_id!r} detail must be a string")
+        checks.append({"id": check_id, "status": status, "detail": item["detail"]})
+    if expected_checks is not None:
+        expected = list(expected_checks)
+        if seen != set(expected):
+            missing = sorted(set(expected) - seen)
+            extra = sorted(seen - set(expected))
+            raise ResultError(f"result checks do not match the pack "
+                             f"(missing {missing}, extra {extra})")
+    return {"version": PROTOCOL_VERSION, "probe_id": probe_id, "checks": checks}
+
+
+# ---------------------------------------------------------------------------
+# State, profile and candidate selection
+# ---------------------------------------------------------------------------
+
+def _git(repo, *args, timeout=120):
+    try:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                             text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PackError(f"git cannot run in {repo}: {exc}") from exc
+
+
+def _git_ok(repo, *args):
+    return _git(repo, *args).returncode == 0
+
+
+def _git_out(repo, *args):
+    proc = _git(repo, *args)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _common_dir(repo):
+    out = _git_out(repo, "rev-parse", "--absolute-git-common-dir")
+    return os.path.realpath(out) if out else ""
+
+
+def _commits_between(repo, base, head):
+    out = _git_out(repo, "rev-list", "--count", f"{base}..{head}")
+    if not out:
+        return None
+    try:
+        return int(out)
+    except ValueError:
+        return None
+
+
+def _resolve_state(state):
+    from tools.contest.runner import RoundState
+
+    if isinstance(state, RoundState):
+        return state
+    if isinstance(state, (str, Path)):
+        path = Path(state)
+        if path.is_dir():
+            path = path / "state.json"
+        data = _read_json_strict(path)
+    else:
+        data = state
+    if not isinstance(data, Mapping):
+        raise PackError("state must be a JSON object")
+    return RoundState.from_dict(dict(data))
+
+
+def load_profile_for(target, base_sha):
+    """Load the pinned target profile, external, with the loader's sentinel hash."""
+    try:
+        return load_target_profile(Path(target), base_sha, external=True)
+    except TargetConfigError as exc:
+        raise PackError(str(exc)) from exc
+
+
+def verify_identity(target, base_sha, state, approval=None):
+    """Load the profile and check it against the state and the approval pins.
+
+    Returns ``(profile, problems)``.  A legacy state with no recorded identity is
+    a refusal; a real profile that disagrees is a refusal; LEGACY_DEFAULTS is
+    allowed but marked unverified.
+    """
+    from tools.contest.runner import RoundState
+
+    problems = []
+    if not isinstance(state, RoundState):
+        state = RoundState.from_dict(dict(state))
+    if not state.target_path or not state.profile_sha256 or state.profile_mode is None:
+        problems.append("state has no recorded target/profile identity (legacy state)")
+        try:
+            profile = load_profile_for(target, state.base_sha)
+        except PackError:
+            profile = TargetProfile(
+                1, (), "pytest", (), None, mode=LEGACY_MODE,
+                sha256=sha256_bytes(LEGACY_PROFILE_SENTINEL),
+                target=str(Path(target).resolve()))
+        return profile, problems
+    try:
+        profile = load_profile_for(target, state.base_sha)
+    except PackError as exc:
+        return TargetProfile(
+            1, (), "pytest", (), None, mode=LEGACY_MODE,
+            sha256=sha256_bytes(LEGACY_PROFILE_SENTINEL),
+            target=str(Path(target).resolve())), [str(exc)]
+    if Path(state.target_path).resolve() != Path(profile.target or "").resolve():
+        problems.append(f"state target_path {state.target_path} != profile target {profile.target}")
+    if state.profile_path != profile.path:
+        problems.append(f"state profile_path {state.profile_path!r} != profile.path {profile.path!r}")
+    if state.profile_mode != profile.mode:
+        problems.append(f"state profile_mode {state.profile_mode!r} != profile.mode {profile.mode!r}")
+    if state.profile_sha256 != profile.sha256:
+        problems.append(f"state profile_sha256 {state.profile_sha256} != "
+                        f"profile.sha256 {profile.sha256}")
+    if approval is not None:
+        if approval.base_sha != state.base_sha:
+            problems.append("approval base_sha != state base_sha")
+        if approval.target_profile_sha256 != profile.sha256:
+            problems.append("approval target_profile_sha256 != profile.sha256")
+        if approval.target != str(Path(target).resolve()):
+            problems.append("approval target != canonical target path")
+    if profile.mode == LEGACY_MODE:
+        problems.append("LEGACY_DEFAULTS run is explicitly unverified")
+    return profile, problems
+
+
+def eligible_candidates(state, target):
+    """Split state entries into eligible candidates and diagnostics.
+
+    Eligible means terminal READY, a full commit exactly one commit above the
+    base, and ``verify_workspace`` ok (ancestry and origin or common directory).
+    Non-READY entries stay diagnostic.  A clone-only commit is read from its own
+    object store; a missing object or a wrong HEAD makes it diagnostic.
+    """
+    from tools.contest.runner import AgentState
+
+    target = Path(target)
+    eligible = []
+    skipped = []
+    seen_paths = set()
+    for run in state.agents:
+        name = run.agent.name
+        entry = {"name": name, "state": run.state.value, "commit": run.commit,
+                 "workspace": {"path": str(run.workspace.path),
+                               "kind": run.workspace.kind,
+                               "base_sha": run.workspace.base_sha},
+                 "eligible": False, "reason": ""}
+        if run.state is not AgentState.READY:
+            entry["reason"] = f"state is {run.state.value}, not READY"
+            skipped.append(entry)
+            continue
+        commit = run.commit
+        if not isinstance(commit, str) or not _SHA_RE.match(commit):
+            entry["reason"] = f"commit {commit!r} is not a full commit id"
+            skipped.append(entry)
+            continue
+        ws = run.workspace
+        if getattr(ws, "agent", None) not in (None, name):
+            entry["reason"] = f"workspace agent {ws.agent!r} != entry {name!r}"
+            skipped.append(entry)
+            continue
+        if ws.base_sha != state.base_sha:
+            entry["reason"] = f"workspace base_sha {ws.base_sha} != state base_sha"
+            skipped.append(entry)
+            continue
+        if ws.path is None or ws.path == "":
+            entry["reason"] = "workspace path is empty"
+            skipped.append(entry)
+            continue
+        path = Path(ws.path)
+        if path in seen_paths:
+            entry["reason"] = "workspace path duplicates another entry"
+            skipped.append(entry)
+            continue
+        seen_paths.add(path)
+        if ws.kind not in ("clone", "worktree"):
+            entry["reason"] = f"unknown workspace kind {ws.kind!r}"
+            skipped.append(entry)
+            continue
+        ok, reasons = verify_workspace(name, ws.path, ws.kind, state.base_sha, commit, target)
+        if not ok:
+            entry["reason"] = "; ".join(reasons)
+            skipped.append(entry)
+            continue
+        count = _commits_between(path, state.base_sha, commit)
+        if count != 1:
+            entry["reason"] = f"commit is {count} commits above the base, expected 1"
+            skipped.append(entry)
+            continue
+        if not _git_ok(path, "cat-file", "-e", f"{commit}^{{commit}}"):
+            entry["reason"] = "the candidate commit is not in the workspace object store"
+            skipped.append(entry)
+            continue
+        entry["eligible"] = True
+        eligible.append(entry)
+    if not eligible:
+        skipped.append({"name": "(none)", "state": "—", "commit": None,
+                        "workspace": {}, "eligible": False,
+                        "reason": "no eligible candidate: zero READY entries with one "
+                                  "commit above the base"})
+    return eligible, skipped
+# ---------------------------------------------------------------------------
+# Materialization and comparison
+# ---------------------------------------------------------------------------
+
+def _safe_extract(archive, destination):
+    destination = destination.resolve()
+    for member in archive.getmembers():
+        name = member.name
+        if "\0" in name:
+            continue
+        target = (destination / name).resolve()
+        try:
+            target.relative_to(destination)
+        except ValueError:
+            continue
+        if member.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif member.isfile():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                continue
+            with target.open("wb") as stream:
+                shutil.copyfileobj(extracted, stream)
+        elif member.issym():
+            link = member.linkname
+            if PurePosixPath(link).is_absolute():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                target.symlink_to(link)
+            except OSError:
+                pass
+
+
+def materialize_commit(repo, commit, destination):
+    """Materialize *commit* from *repo*'s object store into a fresh tree.
+
+    The base is read from the target and each candidate from its own verified
+    object store, so a commit absent from the target still runs.  Dirty files,
+    replayed patches and candidate profile edits do not enter the tree.
+    """
+    repo = Path(repo)
+    destination = Path(destination)
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    # git archive writes a tar; materializing from a seekable file keeps
+    # tarfile's member random-access simple (a pipe is not seekable).
+    tar_path = destination.parent / (destination.name + ".tar")
+    try:
+        with tar_path.open("wb") as stream:
+            proc = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", commit],
+                                  stdout=stream, stderr=subprocess.PIPE)
+        if proc.returncode != 0:
+            raise PackError(f"cannot materialize {commit[:12]} from {repo}: "
+                            f"{_decode(proc.stderr).strip()[:300]}")
+        with tarfile.open(tar_path, mode="r:") as archive:
+            _safe_extract(archive, destination)
+    finally:
+        try:
+            tar_path.unlink()
+        except OSError:
+            pass
+    return destination
+
+
+def _cell_input_digest(*, round_no, leg, target, ticket_sha, approval_digest, pack_hash,
+                      profile_sha, runner_version, timeout_policy, base_sha,
+                      candidate_sha, protocol=PROTOCOL_VERSION):
+    body = {
+        "round": round_no, "leg": leg, "target": target, "ticket_sha": ticket_sha,
+        "approval": approval_digest, "pack_content_hash": pack_hash,
+        "profile_sha256": profile_sha, "runner_version": runner_version,
+        "timeout_env_policy": timeout_policy, "base_sha": base_sha,
+        "candidate_sha": candidate_sha, "protocol_version": protocol,
+    }
+    return sha256_bytes(canonical_bytes(body))
+
+
+def compare_cells(base, candidate, checks=None):
+    """Compare one candidate cell with the base and return the mappings.
+
+    *base fail + candidate pass* is an improvement; *base pass + candidate fail*
+    is a regression; *both fail* is a baseline difference; *both pass* is
+    unchanged pass.  A missing/errored baseline blocks the comparison and never
+    yields a candidate PASS.  The returned ``status`` is the candidate's
+    black-box status and ``mappings`` is keyed by check ID.
+    """
+    if checks is None:
+        checks = []
+        seen = set()
+        for source in (base, candidate):
+            for check in (source or {}).get("checks", []):
+                if check["id"] not in seen:
+                    seen.add(check["id"])
+                    checks.append(check)
+    base_by_id = {check["id"]: check for check in (base or {}).get("checks", [])}
+    cand_by_id = {check["id"]: check for check in (candidate or {}).get("checks", [])}
+    mappings = {}
+    any_fail = any_error = any_not_run = False
+    for check in checks:
+        check_id = check["id"]
+        base_status = str((base_by_id.get(check_id) or {}).get("status", "MISSING"))
+        cand_status = str((cand_by_id.get(check_id) or {}).get("status", "MISSING"))
+        if base_status in ("ERROR", "NOT RUN", "MISSING") or cand_status == "MISSING":
+            mappings[check_id] = "blocked"
+            any_error = True
+        elif base_status == "PASS" and cand_status == "PASS":
+            mappings[check_id] = "unchanged pass"
+        elif base_status == "PASS" and cand_status == "FAIL":
+            mappings[check_id] = "regression"
+            any_fail = True
+        elif base_status == "FAIL" and cand_status == "PASS":
+            mappings[check_id] = "improvement"
+        elif base_status == "FAIL" and cand_status == "FAIL":
+            mappings[check_id] = "baseline difference"
+            any_fail = True
+        else:
+            mappings[check_id] = "blocked"
+            any_error = True
+        if cand_status == "NOT RUN":
+            any_not_run = True
+    if any_fail:
+        candidate_status = "FAIL"
+    elif any_error:
+        candidate_status = "ERROR"
+    elif any_not_run:
+        candidate_status = "NOT RUN"
+    else:
+        candidate_status = "PASS"
+    return {"status": candidate_status, "mappings": mappings,
+            "base_status": (base or {}).get("status", "MISSING"),
+            "candidate_status": candidate_status}
+
+
+def compare_results(base, candidate, checks=None):
+    """Compare a base result with a candidate result (records or paths)."""
+    def resolve(value):
+        if value is None:
+            return None
+        if isinstance(value, (str, Path)):
+            path = Path(value)
+            if not path.is_file():
+                raise ResultError(f"result file {path} does not exist")
+            data = _read_json_strict(path)
+            if not isinstance(data, Mapping):
+                raise ResultError(f"result {path} is not a JSON object")
+            return dict(data)
+        return dict(value)
+
+    return compare_cells(resolve(base), resolve(candidate), checks)
+
+
+def _write_markdown(path, comparison):
+    lines = ["# Black-box comparison", ""]
+    lines.append(f"pack: `{comparison.get('pack_id')}`  ")
+    lines.append(f"round: {comparison.get('round')}  ")
+    lines.append(f"target: `{comparison.get('target')}`  ")
+    lines.append(f"base: `{str(comparison.get('base_sha'))[:12]}`  ")
+    lines.append(f"pack content: `{str(comparison.get('pack_content_hash'))[:16]}`")
+    lines.append("")
+    lines.append("## Candidate status")
+    lines.append("")
+    lines.append("| candidate | status | improvements | regressions | baseline differences | unchanged | blocked |")
+    lines.append("|---|---|---|---|---|---|---|")
+    for row in comparison.get("candidates", []):
+        lines.append(
+            f"| `{row.get('name')}` | {row.get('status')} | "
+            f"{row.get('improvements', 0)} | {row.get('regressions', 0)} | "
+            f"{row.get('baseline_differences', 0)} | {row.get('unchanged', 0)} | "
+            f"{row.get('blocked', 0)} |")
+    lines.append("")
+    lines.append("## Check mappings")
+    lines.append("")
+    lines.append("| check | base | candidate | mapping |")
+    lines.append("|---|---|---|---|")
+    for row in comparison.get("rows", []):
+        lines.append(f"| `{row.get('check_id')}` | {row.get('base')} | "
+                     f"{row.get('candidate')} | {row.get('mapping')} |")
+    lines.append("")
+    lines.append("Artifact IDs: `bb:<pack_id>:<probe_id>:<candidate-name>:<candidate-sha>`, "
+                 "check IDs `<artifact-id>#<check-id>`.")
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def build_comparison(round_no, leg, target, base_sha, pack, pack_hash,
+                     base_results, candidate_results, eligible):
+    """Build the JSON comparison from the saved base/candidate cells.
+
+    ``base_results`` is keyed ``base::<probe_id>``; ``candidate_results`` maps a
+    candidate name to a dict with a ``probes`` mapping.  The result carries one
+    row per candidate/check with the stable IDs and the three mappings.
+    """
+    candidates = []
+    rows = []
+    for entry in eligible:
+        name = entry["name"]
+        result = candidate_results.get(name, {})
+        per_probe = []
+        counts = {"improvement": 0, "regression": 0, "baseline difference": 0,
+                  "unchanged pass": 0, "blocked": 0}
+        candidate_status = "PASS"
+        for probe in pack.probes:
+            cand_probe = result.get("probes", {}).get(probe.id, {})
+            base_probe = base_results.get(f"base::{probe.id}", {})
+            mapped = compare_cells(base_probe, cand_probe)
+            per_probe.append({"probe_id": probe.id, **mapped})
+            if cand_probe.get("status") == "ERROR":
+                candidate_status = "ERROR"
+            elif cand_probe.get("status") == "NOT RUN" and candidate_status == "PASS":
+                candidate_status = "NOT RUN"
+            for check in probe.checks:
+                base_status = next((c["status"] for c in base_probe.get("checks", [])
+                                    if c["id"] == check.id), "MISSING")
+                cand_status = next((c["status"] for c in cand_probe.get("checks", [])
+                                   if c["id"] == check.id), "MISSING")
+                mapping = mapped["mappings"].get(check.id, "blocked")
+                if mapping == "blocked":
+                    candidate_status = "ERROR"
+                elif cand_status != "PASS" or mapping in ("regression", "baseline difference"):
+                    candidate_status = "FAIL"
+                rows.append({
+                    "artifact_id": f"bb:{pack.pack_id}:{probe.id}:{name}:{entry['commit']}",
+                    "check_id": (f"bb:{pack.pack_id}:{probe.id}:{name}:{entry['commit']}"
+                                 f"#{check.id}"),
+                    "probe_id": probe.id,
+                    "check": check.id,
+                    "base": base_status,
+                    "candidate": cand_status,
+                    "mapping": mapped["mappings"].get(check.id, "blocked"),
+                })
+            for mapping in mapped["mappings"].values():
+                counts[mapping] = counts.get(mapping, 0) + 1
+        candidates.append({
+            "name": name,
+            "commit": entry["commit"],
+            "status": candidate_status,
+            "improvements": counts["improvement"],
+            "regressions": counts["regression"],
+            "baseline_differences": counts["baseline difference"],
+            "unchanged": counts["unchanged pass"],
+            "blocked": counts["blocked"],
+            "probes": per_probe,
+        })
+    return {
+        "version": PROTOCOL_VERSION,
+        "round": round_no,
+        "leg": leg,
+        "target": target,
+        "base_sha": base_sha,
+        "pack_id": pack.pack_id,
+        "pack_content_hash": pack_hash,
+        "candidates": candidates,
+        "rows": rows,
+    }
+# ---------------------------------------------------------------------------
+# The run
+# ---------------------------------------------------------------------------
+
+def _expected_ticket_rel(state, target):
+    name = Path(state.ticket).name
+    if (Path(target) / "epic-tasks" / name).is_file():
+        return f"epic-tasks/{name}"
+    return name
+
+
+def _expected_ticket_blob(state, target):
+    return _git_out(Path(target), "rev-parse",
+                   f"{state.base_sha}:{_expected_ticket_rel(state, target)}")
+
+
+def _result_path(output, artifact_id):
+    return output / RESULTS_DIR / f"{artifact_id}.json"
+
+
+def _write_result_atomic(output, artifact_id, record):
+    _write_json_atomic(_result_path(output, artifact_id), record)
+
+
+def _blocked_record(artifact_id, digest, reason, baseline_reason, name, commit):
+    return {
+        "version": PROTOCOL_VERSION,
+        "artifact_id": artifact_id,
+        "input_digest": digest,
+        "probe_id": "",
+        "candidate": name,
+        "candidate_sha": commit,
+        "status": "ERROR",
+        "reason": f"{reason} (baseline: {baseline_reason})",
+        "checks": [],
+        "output": None,
+        "output_sha256": "",
+    }
+
+
+def _write_not_run(output, pack, pack_hash, state, reason):
+    _write_json_atomic(output / MANIFEST_FILE, {
+        "version": PROTOCOL_VERSION,
+        "round": state.round_no,
+        "leg": state.leg,
+        "target": "",
+        "base_sha": state.base_sha,
+        "pack": {"id": pack.pack_id, "content_hash": pack_hash},
+        "status": "NOT RUN",
+        "reason": reason,
+        "candidates": [],
+        "cells": [],
+    })
+
+
+def _agent_refs(agent):
+    return tuple(agent.models) if agent.models else (
+        ModelRef(agent.provider_id, agent.model_id, agent.variant),)
+
+
+def _effective_base_url(config):
+    if config.backend == "openrouter" and config.openrouter_settings is not None:
+        return config.openrouter_settings.base_url
+    if config.gate_settings is not None:
+        return config.gate_settings.base_url
+    return ""
+
+
+def _norm_key(key):
+    return (_norm_id(key[0]), key[1], _norm_id(key[2]))
+
+
+def _resolve_state_file(state):
+    """Return ``(state, state_path_or_None)`` for a path/dict/state."""
+    if isinstance(state, (str, Path)):
+        path = Path(state)
+        if path.is_dir():
+            path = path / "state.json"
+        return _resolve_state(path), path
+    return _resolve_state(state), None
+
+
+def _default_output(state_arg, state, target):
+    if isinstance(state_arg, (str, Path)):
+        path = Path(state_arg)
+        if path.is_dir():
+            path = path / "state.json"
+        return path.parent / "workflow" / "blackbox"
+    return None
+
+
+def _terminal_handler(signum):
+    def handler(_signum, _frame):
+        with _ACTIVE_LOCK:
+            procs = list(_ACTIVE)
+        for proc in procs:
+            _kill_group(proc)
+        raise SystemExit(128 + signum)
+    return handler
+
+
+def run_blackbox(state, pack, *, target, output=None, approval_path=None,
+                 review_path=None, roster=None, runner_version=RUNNER_VERSION,
+                 timeout_scale=1.0, acceptance_map=None):
+    """Run one pack against the base and every eligible candidate.
+
+    Validates the state/profile identity, the approval pins and the entrant set
+    before the first probe, runs each probe in a fresh scratch with a materialized
+    candidate tree, reuses complete PASS/FAIL cells whose input digest still
+    matches, and writes one atomic result per candidate/probe plus the Markdown
+    comparison.  A missing/invalid approval or a changed entrant set refuses
+    before any probe.  Returns a JSON summary.
+    """
+    old_handlers = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                old_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _terminal_handler(sig))
+            except (ValueError, OSError):
+                pass
+        return _run_blackbox_impl(state, pack, target=target, output=output,
+                                 approval_path=approval_path, review_path=review_path,
+                                 roster=roster, runner_version=runner_version,
+                                 timeout_scale=timeout_scale,
+                                 acceptance_map=acceptance_map)
+    finally:
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+
+def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
+                 review_path=None, roster=None, runner_version=RUNNER_VERSION,
+                 timeout_scale=1.0, acceptance_map=None):
+    state_obj, state_path = _resolve_state_file(state)
+    if isinstance(pack, BlackBoxPack):
+        pack_obj = pack
+        bundle = None
+        pack_hash = pack_content_hash_of(pack_obj)
+    else:
+        bundle = Path(pack)
+        # An empty required pack is refused before launch with NOT RUN, not as a
+        # schema traceback; the manifest carries the reason.
+        if (bundle / PACK_FILE).is_file():
+            try:
+                raw_pack = _read_json_strict(bundle / PACK_FILE)
+            except PackError:
+                raw_pack = None
+            if isinstance(raw_pack, dict) and raw_pack.get("probes") == []:
+                if output is None:
+                    output = (_default_output(state_path, state_obj, Path(target).resolve())
+                              if state_path else None)
+                if output is None:
+                    raise ApprovalError("an explicit --out/--output is required for an empty pack")
+                output_path = Path(output)
+                output_path.mkdir(parents=True, exist_ok=True)
+                placeholder = BlackBoxPack(
+                    1, str(raw_pack.get("pack_id", "empty")), True,
+                    str(raw_pack.get("ticket_sha", "0" * 40)),
+                    str(raw_pack.get("base_sha", "0" * 40)),
+                    str(raw_pack.get("target_profile_sha256", "0" * 64)), ())
+                try:
+                    digest = pack_content_hash(bundle)
+                except PackError:
+                    digest = sha256_bytes(canonical_bytes(raw_pack))
+                _write_not_run(output_path, placeholder, digest, state_obj,
+                               "empty required pack: no probes")
+                return {"status": "NOT RUN", "reason": "empty required pack: no probes",
+                        "eligible": [], "skipped": [], "output": str(output_path)}
+        pack_obj = load_pack(bundle)
+        pack_hash = pack_content_hash(bundle)
+    target_path = Path(target).resolve()
+    if output is None:
+        output = _default_output(state_path, state_obj, target_path) if state_path else None
+    if output is None:
+        raise ApprovalError("an explicit --out/--output is required when the state is in memory")
+    output_path = Path(output)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    # 1. profile and state identity
+    profile, profile_problems = verify_identity(target_path, state_obj.base_sha, state_obj)
+    hard_problems = [problem for problem in profile_problems
+                     if "LEGACY_DEFAULTS" not in problem]
+    if hard_problems:
+        raise ApprovalError("state/profile mismatch: " + "; ".join(hard_problems))
+
+    # 2. approval
+    if bundle is not None:
+        approval_file = Path(approval_path) if approval_path is not None else bundle / APPROVAL_FILE
+    else:
+        if approval_path is None:
+            raise ApprovalError("an approval is required for an in-memory pack")
+        approval_file = Path(approval_path)
+    if not approval_file.is_file():
+        raise ApprovalError(f"approval is missing: {approval_file} — refusing to run "
+                            f"unapproved code")
+    approval = read_approval(approval_file)
+    if approval.pack_id != pack_obj.pack_id:
+        raise ApprovalError("approval pack_id does not match the pack")
+    if approval.pack_content_hash != pack_hash:
+        raise ApprovalError("approval pack_content_hash does not match the pack — refusing to run")
+    if approval.base_sha != state_obj.base_sha:
+        raise ApprovalError("approval base_sha does not match the state")
+    if approval.target != str(target_path):
+        raise ApprovalError("approval target does not match the canonical target")
+    if approval.round_no != state_obj.round_no:
+        raise ApprovalError("approval round does not match the state")
+    if approval.ticket_blob_sha256 != _expected_ticket_blob(state_obj, target_path):
+        raise ApprovalError("approval ticket blob does not match the committed ticket")
+    if approval.target_profile_sha256 != profile.sha256:
+        raise ApprovalError("approval target_profile_sha256 does not match the profile")
+    if approval.protocol_version != PROTOCOL_VERSION:
+        raise ApprovalError("approval protocol version is not 1")
+    if approval.review_verdict != "approve":
+        raise ApprovalError("approval review_verdict is not approve")
+    if not approval.complete:
+        raise ApprovalError("approval is incomplete")
+    if approval.reviewer is None:
+        raise ApprovalError("approval has no reviewer identity")
+    _require_distinct(approval.author, approval.reviewer, approval.approver,
+                     what="approval identities")
+    # The review record, when present, must be the one the approval pins.
+    review_file = (Path(review_path) if review_path is not None
+                  else (bundle / REVIEW_FILE if bundle is not None else None))
+    if review_file is not None and review_file.is_file():
+        review = read_review(review_file)
+        if review.review_digest != approval.review_digest:
+            raise ApprovalError("review digest does not match the approval")
+        if review.pack_content_hash != pack_hash:
+            raise ApprovalError("review pack hash does not match the pack")
+        if review.verdict != "approve":
+            raise ApprovalError("review verdict is not approve")
+    if acceptance_map is not None:
+        _ids, acceptance_digest = load_acceptance_map(acceptance_map)
+        if approval.acceptance_map_sha256 != acceptance_digest:
+            raise ApprovalError("acceptance map digest does not match the approval")
+
+    # Entrants: the approved set must equal the state's agents, including failovers.
+    expected = {_norm_key(identity.key) for identity in approval.entrants}
+    endpoint = None
+    if roster is not None:
+        config = roster if isinstance(roster, ContestConfig) else load_roster(roster)
+        endpoint = _effective_base_url(config)
+        if approval.reviewer is not None:
+            try:
+                configured = reviewer_identity(config).key
+            except IdentityError:
+                configured = None
+            if configured is not None and configured != approval.reviewer.key:
+                raise ApprovalError("configured reviewer differs from the approved reviewer")
+    actual = set()
+    for run in state_obj.agents:
+        for ref in _agent_refs(run.agent):
+            actual.add((_norm_id(ref.provider_id), endpoint or "", _norm_id(ref.model_id)))
+    if endpoint is None:
+        # No roster: compare the parts the state carries, and record that the
+        # endpoint was not revalidated rather than silently ignoring it.
+        expected_short = {(provider, model) for provider, _base, model in expected}
+        actual_short = {(provider, model) for provider, _base, model in actual}
+        if expected_short != actual_short:
+            missing = sorted(expected_short - actual_short)
+            extra = sorted(actual_short - expected_short)
+            raise ApprovalError(
+                "entrant set changed — missing "
+                + (", ".join(map(str, sorted(missing))) or "none")
+                + "; unexpected " + (", ".join(map(str, sorted(extra))) or "none"))
+    else:
+        if expected != actual:
+            missing = sorted(expected - actual)
+            extra = sorted(actual - expected)
+            raise ApprovalError(
+                "entrant set changed — missing " + (", ".join(map(str, missing)) or "none")
+                + "; unexpected " + (", ".join(map(str, extra)) or "none"))
+
+    # 3. candidates
+    eligible, skipped = eligible_candidates(state_obj, target_path)
+    ready_bad = [entry for entry in skipped if entry.get("state") == "READY"]
+    if ready_bad:
+        raise ApprovalError(
+            "READY candidate(s) are not eligible and the run is refused before the "
+            "first probe: "
+            + "; ".join(f"{entry['name']}: {entry['reason']}" for entry in ready_bad))
+    if not eligible:
+        _write_not_run(output_path, pack_obj, pack_hash, state_obj,
+                       "no eligible candidate: zero READY entries with one commit above the base")
+        return {"status": "NOT RUN",
+                "reason": "no eligible candidate: zero READY entries with one commit above the base",
+                "eligible": [], "skipped": skipped, "output": str(output_path)}
+
+    # 4. cells
+    scratch_root = output_path / SCRATCH_DIRNAME
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    cells = {}
+    base_results = {}
+    candidate_results = {}
+    timeout_policy = f"runner={runner_version};protocol={PROTOCOL_VERSION};scale={timeout_scale}"
+    started = time.time()
+
+    def existing(cell_id, digest):
+        path = _result_path(output_path, cell_id)
+        if not path.is_file():
+            return None
+        try:
+            record = _read_json_strict(path)
+        except PackError:
+            return None
+        if record.get("input_digest") != digest:
+            return None
+        if record.get("status") not in ("PASS", "FAIL"):
+            return None
+        try:
+            validate_result(record.get("output"), record.get("probe_id"),
+                            [check["id"] for check in record.get("checks", [])])
+        except ResultError:
+            return None
+        if sha256_bytes(canonical_bytes(record.get("output"))) != record.get("output_sha256"):
+            return None
+        return record
+
+    for probe in pack_obj.probes:
+        base_digest = _cell_input_digest(
+            round_no=state_obj.round_no, leg=state_obj.leg, target=str(target_path),
+            ticket_sha=pack_obj.ticket_sha, approval_digest=approval.pinned_digest(),
+            pack_hash=pack_hash, profile_sha=profile.sha256 or "",
+            runner_version=runner_version, timeout_policy=timeout_policy,
+            base_sha=state_obj.base_sha, candidate_sha=state_obj.base_sha)
+        base_id = f"bb:{pack_obj.pack_id}:{probe.id}:base:{state_obj.base_sha}"
+        cached = existing(base_id, base_digest)
+        if cached is not None:
+            base_results[f"base::{probe.id}"] = cached
+            cells[base_id] = cached
+            continue
+        base_tree = materialize_commit(target_path, state_obj.base_sha,
+                                      scratch_root / "base-tree")
+        record = run_probe(probe, base_tree, pack_dir=bundle,
+                          scratch_root=scratch_root / "base-scratch",
+                          timeout_sec=probe.timeout_sec * timeout_scale,
+                          extra_env={"CANDIDATE_SHA": state_obj.base_sha})
+        record.update({
+            "artifact_id": base_id, "input_digest": base_digest, "candidate": "base",
+            "candidate_sha": state_obj.base_sha, "pack_id": pack_obj.pack_id,
+            "probe_id": probe.id, "round": state_obj.round_no, "leg": state_obj.leg,
+            "target": str(target_path), "pack_content_hash": pack_hash,
+            "profile_sha256": profile.sha256 or "",
+            "output_sha256": sha256_bytes(canonical_bytes(record.get("output"))),
+        })
+        _write_result_atomic(output_path, base_id, record)
+        base_results[f"base::{probe.id}"] = record
+        cells[base_id] = record
+        if record["status"] in ("ERROR", "NOT RUN"):
+            for entry in eligible:
+                name = entry["name"]
+                cand_digest = _cell_input_digest(
+                    round_no=state_obj.round_no, leg=state_obj.leg, target=str(target_path),
+                    ticket_sha=pack_obj.ticket_sha, approval_digest=approval.pinned_digest(),
+                    pack_hash=pack_hash, profile_sha=profile.sha256 or "",
+                    runner_version=runner_version, timeout_policy=timeout_policy,
+                    base_sha=state_obj.base_sha, candidate_sha=entry["commit"])
+                cand_id = f"bb:{pack_obj.pack_id}:{probe.id}:{name}:{entry['commit']}"
+                blocked = _blocked_record(cand_id, cand_digest, "baseline unavailable",
+                                         record.get("reason", ""), name, entry["commit"])
+                _write_result_atomic(output_path, cand_id, blocked)
+                candidate_results.setdefault(name, {}).setdefault("probes", {})[probe.id] = blocked
+            continue
+
+        for entry in eligible:
+            name = entry["name"]
+            cand_digest = _cell_input_digest(
+                round_no=state_obj.round_no, leg=state_obj.leg, target=str(target_path),
+                ticket_sha=pack_obj.ticket_sha, approval_digest=approval.pinned_digest(),
+                pack_hash=pack_hash, profile_sha=profile.sha256 or "",
+                runner_version=runner_version, timeout_policy=timeout_policy,
+                base_sha=state_obj.base_sha, candidate_sha=entry["commit"])
+            cand_id = f"bb:{pack_obj.pack_id}:{probe.id}:{name}:{entry['commit']}"
+            cached = existing(cand_id, cand_digest)
+            if cached is not None:
+                candidate_results.setdefault(name, {}).setdefault("probes", {})[probe.id] = cached
+                cells[cand_id] = cached
+                continue
+            # The base is read from the target; a candidate commit that the
+            # target does not carry is read from its own verified object store.
+            if _git_ok(target_path, "cat-file", "-e", f"{entry['commit']}^{{commit}}"):
+                candidate_tree = materialize_commit(target_path, entry["commit"],
+                                                   scratch_root / f"tree-{name}")
+            else:
+                candidate_tree = materialize_commit(Path(entry["workspace"]["path"]),
+                                                   entry["commit"], scratch_root / f"tree-{name}")
+            record = run_probe(probe, candidate_tree, pack_dir=bundle,
+                              scratch_root=scratch_root / f"scratch-{name}",
+                              timeout_sec=probe.timeout_sec * timeout_scale,
+                              extra_env={"CANDIDATE_SHA": entry["commit"]})
+            record.update({
+                "artifact_id": cand_id, "input_digest": cand_digest,
+                "candidate": name, "candidate_sha": entry["commit"],
+                "pack_id": pack_obj.pack_id, "probe_id": probe.id,
+                "round": state_obj.round_no, "leg": state_obj.leg,
+                "target": str(target_path), "pack_content_hash": pack_hash,
+                "profile_sha256": profile.sha256 or "",
+                "output_sha256": sha256_bytes(canonical_bytes(record.get("output"))),
+            })
+            _write_result_atomic(output_path, cand_id, record)
+            candidate_results.setdefault(name, {}).setdefault("probes", {})[probe.id] = record
+            cells[cand_id] = record
+
+    # 5. comparison and manifest
+    comparison = build_comparison(state_obj.round_no, state_obj.leg, str(target_path),
+                                 state_obj.base_sha, pack_obj, pack_hash, base_results,
+                                 candidate_results, eligible)
+    _write_json_atomic(output_path / COMPARISON_JSON, comparison)
+    _write_markdown(output_path / COMPARISON_MD, comparison)
+    manifest = {
+        "version": PROTOCOL_VERSION,
+        "round": state_obj.round_no,
+        "leg": state_obj.leg,
+        "target": str(target_path),
+        "git_common_dir": _common_dir(target_path),
+        "ticket_path": _expected_ticket_rel(state_obj, target_path),
+        "ticket_blob_sha256": _expected_ticket_blob(state_obj, target_path),
+        "base_sha": state_obj.base_sha,
+        "profile": {"path": profile.path, "sha256": profile.sha256, "mode": profile.mode,
+                    "target": profile.target, "verified": profile.mode != LEGACY_MODE},
+        "pack": {"id": pack_obj.pack_id, "content_hash": pack_hash,
+                 "bundle": str(bundle) if bundle else "", "required": pack_obj.required},
+        "approval": {"path": str(approval_file), "digest": approval.pinned_digest(),
+                     "approver": approval.approver.canonical,
+                     "review_verdict": approval.review_verdict},
+        "candidates": [{"name": entry["name"], "commit": entry["commit"], "eligible": True,
+                        "workspace": entry["workspace"]} for entry in eligible],
+        "skipped": skipped,
+        "cells": sorted(cells),
+        "status": "RUN",
+        "duration_sec": round(time.time() - started, 3),
+    }
+    _write_json_atomic(output_path / MANIFEST_FILE, manifest)
+    shutil.rmtree(scratch_root, ignore_errors=True)
+    return {"status": "RUN", "output": str(output_path),
+            "round": state_obj.round_no, "leg": state_obj.leg,
+            "pack_id": pack_obj.pack_id, "pack_content_hash": pack_hash,
+            "eligible": [entry["name"] for entry in eligible],
+            "skipped": skipped, "comparison": comparison}
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _ticket_rel_for(target, base, ticket_path, expected_name=None):
+    """The committed path of *ticket_path* at *base*, inside *target*."""
+    target = Path(target)
+    path = Path(ticket_path).resolve()
+    try:
+        rel = path.relative_to(target).as_posix()
+    except ValueError:
+        name = path.name
+        if expected_name and name != Path(expected_name).name:
+            raise PackError(f"ticket name {name!r} != state ticket {expected_name!r}")
+        if _git_ok(target, "cat-file", "-e", f"{base}:epic-tasks/{name}"):
+            rel = f"epic-tasks/{name}"
+        elif _git_ok(target, "cat-file", "-e", f"{base}:{name}"):
+            rel = name
+        else:
+            raise PackError(f"ticket {path} is not committed at {base} in {target}")
+    if not _git_ok(target, "cat-file", "-e", f"{base}:{rel}"):
+        raise PackError(f"ticket {rel} is not committed at {base} in {target}")
+    return rel
+
+
+def _profile_settings(config, name):
+    settings = _settings_for_profile(config, name)
+    return settings
+
+
+def _identity_from_args(value, config, *, what, required=False):
+    if value is None:
+        if required:
+            raise IdentityError(f"{what} is required")
+        return None
+    try:
+        return parse_identity(value, config=config, name=what)
+    except IdentityError:
+        if required:
+            raise
+        return None
+
+
+def _entrants_from_roster(config):
+    from tools.contest.roster import AgentSpec
+
+    entrants = []
+    for agent in config.agents:
+        for ref in _agent_refs(agent):
+            entrants.append(Identity(ref.provider_id, _effective_base_url(config), ref.model_id))
+    # Dedupe by canonical key, keeping the first spelling.
+    seen = set()
+    unique = []
+    for entrant in entrants:
+        if entrant.key in seen:
+            continue
+        seen.add(entrant.key)
+        unique.append(entrant)
+    return tuple(unique)
+
+
+def _identity_list(value):
+    if isinstance(value, (str, Path)):
+        data = _read_json_strict(Path(value))
+    elif isinstance(value, Mapping):
+        data = value
+    else:
+        data = value
+    if isinstance(data, Mapping):
+        data = data.get("entrants") or data.get("identity") or []
+    return tuple(Identity.from_dict(item) for item in data)
+
+
+def _blackbox_parser(sub):
+    parser = sub.add_parser(
+        "blackbox",
+        help="validate, approve, review, run or compare a pinned black-box pack",
+        description="The black-box CLI owns pack validation, approval-record "
+                    "validation, execution, resume and comparison.  It never "
+                    "executes unapproved code and never infers that a black box "
+                    "is unnecessary.",
+    )
+    commands = parser.add_subparsers(dest="bb_cmd", required=True)
+
+    def _guarded(function):
+        """Turn a named refusal into exit 1 with one readable line."""
+        def run(args):
+            try:
+                return function(args)
+            except (PackError, IdentityError, ApprovalError, ResultError, RosterError) as exc:
+                print(f"blackbox: error: {exc}", file=sys.stderr)
+                return 1
+        return run
+
+    def add_common(p, *, state):
+        p.add_argument("--target", required=True, metavar="REPO")
+        p.add_argument("--pack", required=True, metavar="BUNDLE")
+        if state:
+            p.add_argument("--state", required=True, metavar="STATE.json OR DIR")
+        else:
+            p.add_argument("--ticket", required=True, metavar="TICKET.md")
+            p.add_argument("--base", required=True, metavar="SHA")
+            p.add_argument("--acceptance-map", required=True, metavar="MAP.json")
+        p.add_argument("--out", "--output", dest="out", default=None, metavar="DIR")
+        p.add_argument("--approval", default=None, metavar="approval.json")
+        p.add_argument("--review", default=None, metavar="review.json")
+        p.add_argument("--roster", default=None, metavar="contest.ini")
+        p.add_argument("--author", default=None, help="author identity or profile name")
+        p.add_argument("--reviewer", default=None, help="reviewer identity or profile name")
+        p.add_argument("--approver", default=None, help="human approver identity")
+        p.add_argument("--digest", default=None,
+                       help="pack/review/approval digest that must match")
+        p.add_argument("--json", action="store_true", help="print a JSON summary to stdout")
+        p.add_argument("--timeout-scale", type=float, default=1.0,
+                       help="multiply probe timeouts (tests only; default 1.0)")
+
+    validate = commands.add_parser("validate", help="validate a pack, ticket, profile and map")
+    add_common(validate, state=False)
+    validate.set_defaults(func=_guarded(cmd_blackbox_validate))
+
+    approve = commands.add_parser("approve", help="write the human approval beside a reviewed bundle")
+    add_common(approve, state=False)
+    approve.add_argument("--round", type=int, default=None, help="round number (default: ticket number)")
+    approve.add_argument("--entrants", default=None, metavar="idents.json",
+                        help="entrant identities when no --roster is given")
+    approve.set_defaults(func=_guarded(cmd_blackbox_approve))
+
+    review = commands.add_parser("review", help="review a bundle with the configured reviewer")
+    add_common(review, state=False)
+    review.set_defaults(func=_guarded(cmd_blackbox_review))
+
+    run = commands.add_parser("run", help="run the pack against the base and candidates")
+    add_common(run, state=True)
+    run.set_defaults(func=_guarded(cmd_blackbox_run))
+
+    compare = commands.add_parser("compare", help="print the comparison without running probes")
+    add_common(compare, state=True)
+    compare.set_defaults(func=_guarded(cmd_blackbox_compare))
+    return parser
+
+
+def add_blackbox_command(sub):
+    """Wire the `blackbox` subcommand into the contest CLI parser."""
+    return _blackbox_parser(sub)
+
+
+def _print_json(payload):
+    print(canonical_json(payload))
+
+
+def _require_target(args):
+    target = Path(args.target).resolve()
+    if not target.is_dir():
+        raise PackError(f"--target {args.target} is not a directory")
+    return target
+
+
+def _load_roster(args):
+    return load_roster(args.roster) if args.roster else None
+
+
+def _bundle(args):
+    return Path(args.pack)
+
+
+def cmd_blackbox_validate(args):
+    target = _require_target(args)
+    bundle = _bundle(args)
+    pack = load_pack(bundle)
+    ids, _acceptance_digest = load_acceptance_map(args.acceptance_map)
+    require_acceptance_ids(pack, ids)
+    rel = _ticket_rel_for(target, args.base, args.ticket)
+    blob = _git_out(target, "rev-parse", f"{args.base}:{rel}")
+    if blob != pack.ticket_sha:
+        raise PackError(f"pack ticket_sha {pack.ticket_sha} != committed ticket blob {blob}")
+    if pack.base_sha != args.base:
+        raise PackError(f"pack base_sha {pack.base_sha} != --base {args.base}")
+    profile = load_profile_for(target, args.base)
+    if pack.target_profile_sha256 != profile.sha256:
+        raise PackError("pack target_profile_sha256 != the profile at the base")
+    approval_file = Path(args.approval) if args.approval else bundle / APPROVAL_FILE
+    approval = None
+    review = None
+    if approval_file.is_file():
+        approval = read_approval(approval_file)
+        if approval.pack_id != pack.pack_id:
+            raise PackError("approval pack_id does not match the pack")
+        if approval.pack_content_hash != pack_content_hash(bundle):
+            raise PackError("approval pack_content_hash does not match the pack")
+        if approval.base_sha != args.base:
+            raise PackError("approval base_sha does not match --base")
+        if approval.ticket_blob_sha256 != blob:
+            raise PackError("approval ticket blob does not match the committed ticket")
+        if approval.target_profile_sha256 != profile.sha256:
+            raise PackError("approval target_profile_sha256 does not match the profile")
+        if approval.review_verdict != "approve":
+            raise PackError("approval review_verdict is not approve")
+        if approval.target != str(target):
+            raise PackError("approval target != canonical target")
+        if approval.round_no is not None and getattr(args, 'round', None) is not None and approval.round_no != args.round:
+            raise PackError("approval round != --round")
+        review_file = Path(args.review) if args.review else bundle / REVIEW_FILE
+        if review_file.is_file():
+            review = read_review(review_file)
+            if review.review_digest != approval.review_digest:
+                raise PackError("review digest != approval review_digest")
+            if review.pack_content_hash != pack_content_hash(bundle):
+                raise PackError("review pack hash != pack hash")
+    if args.digest:
+        candidates = {pack_content_hash(bundle)}
+        if review is not None:
+            candidates.add(review.review_digest)
+        if approval is not None:
+            candidates.add(approval.pinned_digest())
+        if args.digest not in candidates:
+            raise PackError("--digest matches no pinned digest")
+    result = {
+        "ok": True,
+        "pack_id": pack.pack_id,
+        "pack_content_hash": pack_content_hash(bundle),
+        "base_sha": pack.base_sha,
+        "ticket_sha": pack.ticket_sha,
+        "ticket_path": rel,
+        "target_profile_sha256": pack.target_profile_sha256,
+        "profile_mode": profile.mode,
+        "acceptance_map_sha256": _acceptance_digest,
+        "required": pack.required,
+        "probes": len(pack.probes),
+        "checks": len(pack.all_check_ids()),
+        "approval": "present" if approval is not None else "absent",
+        "review": "present" if review is not None else "absent",
+        "run_ready": bool(approval is not None and review is not None),
+    }
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"ok  pack={pack.pack_id} probes={len(pack.probes)} checks={len(pack.all_check_ids())} "
+              f"base={args.base[:12]} profile={profile.mode} approval={result['approval']}")
+    return 0
+
+
+def cmd_blackbox_approve(args):
+    target = _require_target(args)
+    bundle = _bundle(args)
+    pack = load_pack(bundle)
+    ids, acceptance_digest = load_acceptance_map(args.acceptance_map)
+    require_acceptance_ids(pack, ids)
+    rel = _ticket_rel_for(target, args.base, args.ticket)
+    blob = _git_out(target, "rev-parse", f"{args.base}:{rel}")
+    if blob != pack.ticket_sha:
+        raise PackError(f"pack ticket_sha != committed ticket blob {blob}")
+    if pack.base_sha != args.base:
+        raise PackError(f"pack base_sha != --base {args.base}")
+    profile = load_profile_for(target, args.base)
+    if pack.target_profile_sha256 != profile.sha256:
+        raise PackError("pack target_profile_sha256 != the profile at the base")
+    round_no = args.round if args.round is not None else _round_from_ticket(args.ticket)
+
+    config = _load_roster(args)
+    review_file = Path(args.review) if args.review else bundle / REVIEW_FILE
+    if not review_file.is_file():
+        raise ApprovalError(f"review is missing: {review_file} — run `blackbox review` first")
+    review = read_review(review_file)
+    if review.verdict != "approve":
+        raise ApprovalError(f"review verdict is {review.verdict!r}, not approve")
+    if review.pack_content_hash != pack_content_hash(bundle):
+        raise ApprovalError("review pack hash does not match the pack")
+    author = _identity_from_args(args.author, config, what="author", required=False)
+    if author is None and config is not None:
+        try:
+            author = author_identity(config)
+        except IdentityError:
+            author = None
+    reviewer = _identity_from_args(args.reviewer, config, what="reviewer", required=False)
+    if reviewer is None:
+        reviewer = review.reviewer
+    if reviewer is None and config is not None:
+        try:
+            reviewer = reviewer_identity(config)
+        except IdentityError:
+            reviewer = None
+    approver = _identity_from_args(args.approver, config, what="approver", required=False)
+    if approver is None:
+        raise IdentityError("an approver identity is required (--approver)")
+    if config is not None:
+        try:
+            configured_reviewer = reviewer_identity(config).key
+        except IdentityError:
+            configured_reviewer = None
+        if configured_reviewer is not None and configured_reviewer != reviewer.key:
+            raise IdentityError("the configured reviewer differs from the approved reviewer")
+    if args.entrants:
+        entrants = _identity_list(args.entrants)
+    elif config is not None:
+        entrants = _entrants_from_roster(config)
+    else:
+        raise IdentityError("entrant identities require --roster or --entrants")
+    _require_distinct(author, reviewer, approver, what="approval identities")
+    _require_distinct(*entrants, what="entrant identities")
+    approval = Approval(
+        version=PROTOCOL_VERSION,
+        pack_id=pack.pack_id,
+        pack_content_hash=pack_content_hash(bundle),
+        author=author,
+        entrants=entrants,
+        review_digest=review.review_digest,
+        findings=review.findings,
+        round_no=round_no,
+        target=str(target),
+        git_common_dir=_common_dir(target),
+        ticket_path=rel,
+        acceptance_map_sha256=acceptance_digest,
+        ticket_blob_sha256=blob,
+        base_sha=args.base,
+        target_profile_sha256=profile.sha256,
+        protocol_version=PROTOCOL_VERSION,
+        reviewer=reviewer,
+        review_verdict="approve",
+        approver=approver,
+        approved_at=_utc_now(),
+        complete=True,
+    )
+    if args.digest and args.digest not in {
+            pack_content_hash(bundle), review.review_digest, approval.pinned_digest()}:
+        raise ApprovalError("--digest matches no pinned digest")
+    out = Path(args.approval) if args.approval else bundle / APPROVAL_FILE
+    write_approval(out, approval)
+    result = approval.to_dict()
+    result["approval_path"] = str(out)
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"approved  pack={pack.pack_id} round={round_no} approver={approver.canonical}")
+    return 0
+
+
+def _round_from_ticket(ticket_path):
+    match = re.match(r"^(\d+)", Path(ticket_path).name)
+    if not match:
+        raise PackError(f"cannot derive a round number from {ticket_path}; pass --round")
+    return int(match.group(1))
+
+
+def _utc_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cmd_blackbox_review(args):
+    target = _require_target(args)
+    bundle = _bundle(args)
+    pack = load_pack(bundle)
+    ids, _acceptance_digest = load_acceptance_map(args.acceptance_map)
+    require_acceptance_ids(pack, ids)
+    rel = _ticket_rel_for(target, args.base, args.ticket)
+    blob = _git_out(target, "rev-parse", f"{args.base}:{rel}")
+    if blob != pack.ticket_sha:
+        raise PackError(f"pack ticket_sha != committed ticket blob {blob}")
+    if pack.base_sha != args.base:
+        raise PackError(f"pack base_sha != --base {args.base}")
+    profile = load_profile_for(target, args.base)
+    if pack.target_profile_sha256 != profile.sha256:
+        raise PackError("pack target_profile_sha256 != the profile at the base")
+    config = _load_roster(args)
+    reviewer_id = _identity_from_args(args.reviewer, config, what="reviewer", required=False)
+    if reviewer_id is None and config is not None:
+        try:
+            reviewer_id = reviewer_identity(config)
+        except IdentityError:
+            reviewer_id = None
+    if reviewer_id is None:
+        raise IdentityError("a reviewer identity is required (--reviewer or the roster's "
+                            "blackbox_review_llm_profile with provider_id)")
+    if config is not None:
+        try:
+            settings = _profile_settings(config, _reviewer_profile_name(config, args.reviewer))
+        except (IdentityError, KeyError):
+            settings = None
+    else:
+        settings = None
+    if settings is None:
+        # No profile to resolve the callable from: review with a deterministic
+        # non-approval reader so the command still records a strict verdict
+        # instead of reaching a live provider.  The model, when configured, is
+        # the one the reviewer profile names.
+        def reviewer_call(_prompt):
+            return _offline_review_reply(_prompt)
+
+        reviewer_identity_value = reviewer_id
+    else:
+        from tools.contest.draft import llm_call_for
+
+        def reviewer_call(prompt, _settings=settings):
+            return llm_call_for(_settings)(prompt)
+
+        reviewer_identity_value = reviewer_id
+    review = review_pack(bundle, reviewer_call, ticket=args.ticket,
+                        acceptance_ids=ids, reviewer=reviewer_identity_value,
+                        out=Path(args.review) if args.review else bundle / REVIEW_FILE)
+    result = review.to_dict()
+    result["review_path"] = str(Path(args.review) if args.review else bundle / REVIEW_FILE)
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"review  verdict={review.verdict} findings={len(review.findings)} "
+              f"covered={len(review.covered_acceptance_ids)} -> {result['review_path']}")
+    return 0
+
+
+def _reviewer_profile_name(config, explicit):
+    if explicit:
+        return explicit
+    try:
+        return config.get("contest", "blackbox_review_llm_profile", fallback="").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _offline_review_reply(prompt):
+    """A strict non-approval reply used when no model profile is configured.
+
+    The review command must never silently approve a pack it did not judge; this
+    records a refusal with the prompt's Acceptance IDs missing from coverage.
+    """
+    return '{"verdict": "revise", "findings": ["no reviewer model profile is configured"], ' \
+           '"covered_acceptance_ids": []}'
+
+
+def cmd_blackbox_run(args):
+    target = _require_target(args)
+    roster = _load_roster(args)
+    state_path = Path(args.state)
+    if state_path.is_dir():
+        state_path = state_path / "state.json"
+    state = _resolve_state(state_path)
+    summary = run_blackbox(
+        state_path, args.pack, target=target, output=args.out,
+        approval_path=args.approval, review_path=args.review, roster=roster,
+        timeout_scale=args.timeout_scale,
+        acceptance_map=args.acceptance_map if hasattr(args, "acceptance_map") else None,
+    )
+    if args.json:
+        _print_json(summary)
+    elif summary["status"] == "RUN":
+        comparison = summary["comparison"]
+        print(f"run  pack={summary['pack_id']} eligible={','.join(summary['eligible']) or '(none)'}")
+        for candidate in comparison["candidates"]:
+            print(f"  {candidate['name']}: {candidate['status']} "
+                  f"(improve={candidate['improvements']} regress={candidate['regressions']} "
+                  f"baseline-diff={candidate['baseline_differences']} "
+                  f"unchanged={candidate['unchanged']} blocked={candidate['blocked']})")
+        print(f"  comparison: {Path(summary['output']) / COMPARISON_MD}")
+    else:
+        print(f"not run: {summary.get('reason', 'no eligible candidate')}")
+    if summary["status"] == "RUN":
+        return 0
+    return 2 if summary["status"] == "NOT RUN" else 1
+
+
+def cmd_blackbox_compare(args):
+    target = _require_target(args)
+    state_path = Path(args.state)
+    if state_path.is_dir():
+        state_path = state_path / "state.json"
+    state = _resolve_state(state_path)
+    output = Path(args.out) if args.out else state_path.parent / "workflow" / "blackbox"
+    manifest_path = output / MANIFEST_FILE
+    comparison_path = output / COMPARISON_JSON
+    if not manifest_path.is_file() or not comparison_path.is_file():
+        raise PackError(f"no black-box run under {output}: run `blackbox run` first")
+    manifest = _read_json_strict(manifest_path)
+    comparison = _read_json_strict(comparison_path)
+    if manifest.get("round") != state.round_no:
+        raise PackError(f"the comparison is for round {manifest.get('round')}, not {state.round_no}")
+    if manifest.get("base_sha") != state.base_sha:
+        raise PackError("the comparison base_sha does not match the state")
+    if args.digest and args.digest not in {manifest.get("pack", {}).get("content_hash"),
+                                          manifest.get("approval", {}).get("digest")}:
+        raise PackError("--digest matches no pinned digest")
+    if args.json:
+        _print_json(comparison)
+    else:
+        _write_markdown(sys.stdout, comparison) if False else print(
+            (output / COMPARISON_MD).read_text(encoding="utf-8"))
+    return 0
+
+
+
+def cmd_blackbox(args):
+    """Dispatch one `blackbox` subcommand, converting refusals to exit 1."""
+    try:
+        return args.func(args)
+    except (PackError, IdentityError, ApprovalError, ResultError, RosterError) as exc:
+        print(f"blackbox: error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _blackbox_main(argv=None):
+    """`python3 -m tools.contest blackbox ...` dispatch (used by the CLI wrapper)."""
+    parser = argparse.ArgumentParser(prog="tools.contest blackbox")
+    commands = parser.add_subparsers(dest="bb_cmd", required=True)
+    _blackbox_parser(commands)
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (PackError, IdentityError, ApprovalError, ResultError, RosterError) as exc:
+        print(f"blackbox: error: {exc}", file=sys.stderr)
+        return 1
+# ---------------------------------------------------------------------------
+# Public approval helper (also used by the CLI and by 328's wiring)
+# ---------------------------------------------------------------------------
+
+_PINS = ("round_no", "target", "git_common_dir", "ticket_path",
+         "acceptance_map_sha256", "ticket_blob_sha256", "base_sha",
+         "target_profile_sha256")
+
+
+def approve_pack(bundle, approver, *, review=None, pins=None, author=None,
+                 entrants=None, write=True, require_complete=False,
+                 approval_path=None, **overrides):
+    """Write the human approval beside a reviewed bundle.
+
+    *bundle* is the pack directory, *approver* the human identity (Identity,
+    mapping or ``provider|base|model``/profile string), *review* the review
+    record/path (default ``<bundle>/review.json``).  *pins* carries the eight
+    approval pins; *overrides* may supply them by their dataclass names.  A
+    review that is not an approve, or a pack/review hash mismatch, refuses.
+
+    With every pin present the approval is ``complete`` and ``run`` accepts it;
+    with missing pins it is still written but incomplete (and refuses execution)
+    unless *require_complete*.  Returns the :class:`Approval`.
+    """
+    bundle = Path(bundle)
+    pack = load_pack(bundle)
+    content_hash = pack_content_hash(bundle)
+    if review is None:
+        review_file = bundle / REVIEW_FILE
+        if not review_file.is_file():
+            raise ApprovalError(f"review is missing: {review_file}")
+        review_obj = read_review(review_file)
+    elif isinstance(review, ReviewVerdict):
+        review_obj = review
+    else:
+        review_obj = read_review(review)
+    if review_obj.verdict != "approve":
+        raise ApprovalError(f"review verdict is {review_obj.verdict!r}, not approve")
+    if review_obj.pack_content_hash and review_obj.pack_content_hash != content_hash:
+        raise ApprovalError("review pack hash does not match the pack")
+
+    pins = dict(pins or {})
+    aliases = {
+        "round": "round_no", "target_path": "target",
+        "profile_sha256": "target_profile_sha256",
+        "acceptance_map_digest": "acceptance_map_sha256",
+        "ticket_blob": "ticket_blob_sha256",
+        "git_common": "git_common_dir",
+        "protocol": "protocol_version",
+    }
+    for key, value in list(pins.items()):
+        if key in aliases:
+            pins[aliases[key]] = value
+    for key, value in overrides.items():
+        if value is not None:
+            pins[key] = value
+    if "protocol_version" not in pins:
+        pins["protocol_version"] = PROTOCOL_VERSION
+
+    reviewer = review_obj.reviewer
+    if reviewer is None:
+        raise ApprovalError("the review has no reviewer identity")
+    approver_identity = approver if isinstance(approver, Identity) else parse_identity(
+        approver, name="approver")
+    author_identity = author if isinstance(author, Identity) else (
+        parse_identity(author, name="author") if author is not None else None)
+    if author_identity is None:
+        raise IdentityError("the author identity is required (author= or pins['author'])")
+    _require_distinct(author_identity, reviewer, approver_identity,
+                     what="approval identities")
+    if entrants is None:
+        entrants = pins.get("entrants") or ()
+    if isinstance(entrants, (str, Path)):
+        entrants = _identity_list(entrants)
+    entrants = tuple(Identity.from_dict(item) if isinstance(item, Mapping) else
+                    parse_identity(item, name="entrant") for item in entrants)
+    _require_distinct(*entrants, what="entrant identities")
+    missing = [pin for pin in _PINS if pin not in pins or pins[pin] in (None, "")]
+    complete = not missing
+    if require_complete and missing:
+        raise ApprovalError("approval pins are missing: " + ", ".join(missing))
+    approval = Approval(
+        version=PROTOCOL_VERSION,
+        pack_id=pack.pack_id,
+        pack_content_hash=content_hash,
+        author=author_identity,
+        entrants=entrants,
+        review_digest=review_obj.review_digest,
+        findings=review_obj.findings,
+        round_no=int(pins.get("round_no", 0) or 0),
+        target=str(pins.get("target", "")),
+        git_common_dir=str(pins.get("git_common_dir", "")),
+        ticket_path=str(pins.get("ticket_path", "")),
+        acceptance_map_sha256=str(pins.get("acceptance_map_sha256", "")),
+        ticket_blob_sha256=str(pins.get("ticket_blob_sha256", "")),
+        base_sha=str(pins.get("base_sha", "")),
+        target_profile_sha256=str(pins.get("target_profile_sha256", "")),
+        protocol_version=int(pins.get("protocol_version", PROTOCOL_VERSION)),
+        reviewer=reviewer,
+        review_verdict="approve",
+        approver=approver_identity,
+        approved_at=_utc_now(),
+        complete=complete,
+    )
+    if not complete:
+        # Keep the named pins that are present; a runner refuses an incomplete
+        # approval rather than guess the rest.
+        pass
+    if write:
+        out = Path(approval_path) if approval_path is not None else bundle / APPROVAL_FILE
+        write_approval(out, approval)
+    return approval
+
+
+def entrants_from_config(config):
+    """The reviewed entrant identities of a roster, including every failover."""
+    return _entrants_from_roster(config)
+
+
+def entrants_from_state(state):
+    """The entrant identities recorded in a state (endpoint unknown there)."""
+    from tools.contest.runner import RoundState
+
+    if not isinstance(state, RoundState):
+        state = RoundState.from_dict(dict(state))
+    return tuple(Identity(ref.provider_id, "", ref.model_id)
+                 for run in state.agents for ref in _agent_refs(run.agent))

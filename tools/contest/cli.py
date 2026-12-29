@@ -3033,11 +3033,35 @@ def _parser() -> argparse.ArgumentParser:
                                "--target REPO` with every run flag this command was given")
     _run_options(drafting)
     drafting.set_defaults(func=cmd_draft)
+    # WORKFLOW-2: the black-box pack commands live in interface_check and are
+    # imported here so the parser can register them; nothing else runs at import.
+    from tools.contest.interface_check import add_blackbox_command
+
+    add_blackbox_command(sub)
     return parser
+
+
+def _normalize_blackbox_argv(argv):
+    """Allow `blackbox [options] validate …` as well as `blackbox validate [options]`.
+
+    The documented form puts the subcommand first; accepting both keeps the
+    black-box command usable from a wrapper that already built its options.
+    """
+    if "blackbox" not in argv:
+        return argv
+    index = argv.index("blackbox")
+    rest = argv[index + 1:]
+    for position, token in enumerate(rest):
+        if token in {"validate", "approve", "review", "run", "compare"}:
+            return argv[:index + 1] + [token] + rest[:position] + rest[position + 1:]
+    return argv
 
 
 def main(argv=None) -> int:
     """`python3 -m tools.contest …` — subcommands, so KC-7 adds to this list only."""
+    argv = list(argv) if argv is not None else None
+    if argv is not None:
+        argv = _normalize_blackbox_argv(argv)
     parser = _parser()
     args = parser.parse_args(argv)
     if not args.cmd:
