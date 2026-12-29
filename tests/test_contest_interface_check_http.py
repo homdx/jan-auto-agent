@@ -219,7 +219,7 @@ def wired(tmp_path):
     pins = {
         "round_no": 3,
         "target": str(target.resolve()),
-        "git_common_dir": git(target, "rev-parse", "--absolute-git-common-dir"),
+        "git_common_dir": git(target, "rev-parse", "--path-format=absolute", "--git-common-dir"),
         "ticket_path": f"epic-tasks/{TICKET_NAME}",
         "ticket_blob_sha256": git(target, "rev-parse", f"{base}:epic-tasks/{TICKET_NAME}"),
         "acceptance_map_sha256": ic.load_acceptance_map(tmp_path / "acceptance.json")[1],

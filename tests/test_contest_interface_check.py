@@ -239,7 +239,7 @@ def make_approval(bundle, tmp, target, base, *, reviewer=None, entrants=None,
     pins.setdefault("round_no", 1)
     pins.setdefault("target", str(target.resolve()))
     pins.setdefault("git_common_dir",
-                    git(target, "rev-parse", "--absolute-git-common-dir"))
+                    git(target, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     pins.setdefault("ticket_path", f"epic-tasks/{TICKET_NAME}")
     pins.setdefault("ticket_blob_sha256", ticket_blob(target, base))
     pins.setdefault("acceptance_map_sha256",
@@ -576,7 +576,7 @@ def test_approval_distinction_and_empty_eligible_set(tmp_path):
                        entrants=[ic.Identity("p", "", "m")],
                        pins={"round_no": 1, "target": str(target.resolve()),
                              "git_common_dir": git(target, "rev-parse",
-                                                   "--absolute-git-common-dir"),
+                                                   "--path-format=absolute", "--git-common-dir"),
                              "ticket_path": f"epic-tasks/{TICKET_NAME}",
                              "ticket_blob_sha256": ticket_blob(target, base),
                              "acceptance_map_sha256":
@@ -816,7 +816,7 @@ def test_ready_ineligible_entries_refuse_before_probe(tmp_path):
     assert not (out / "comparison.json").exists()
 
 
-def test_identity_both_backends_and_fallback(tmp_path):
+def test_identity_both_backends_and_fallback(tmp_path, monkeypatch):
     roster = tmp_path / "roster.ini"
     roster.write_text("""
 [contest]
@@ -868,13 +868,18 @@ model = openrouter/a/m
     fallback_config = ic.load_roster(fallback)
     assert ic.author_identity(fallback_config).key == (
         "kilo", "http://gate:4000/v1", "gate-model")
-    # The kilo backend uses the gate endpoint for entrants too.
+    # Kilo routes come from the provider, independently of the gate.
     kilo = tmp_path / "kilo.ini"
     kilo.write_text(roster.read_text().replace("backend = openrouter",
                                               "backend = kilo"))
     kilo_config = ic.load_roster(kilo)
+    monkeypatch.delenv("KILO_CONFIG_CONTENT", raising=False)
+    with pytest.raises(ic.IdentityError, match="unknown Kilo endpoint"):
+        ic.entrants_from_config(kilo_config)
+    monkeypatch.setenv("KILO_CONFIG_CONTENT", json.dumps({
+        "provider": {"openrouter": {"options": {"baseURL": "https://Entrants:443/v1/"}}}}))
     assert ic.entrants_from_config(kilo_config) == (
-        ic.Identity("openrouter", "http://gate:4000/v1", "a/m"),)
+        ic.Identity("openrouter", "https://entrants/v1", "a/m"),)
 
 
 def test_empty_pack_is_not_run(tmp_path):
@@ -889,3 +894,176 @@ def test_empty_pack_is_not_run(tmp_path):
     assert summary["status"] == "NOT RUN"
     manifest = json.loads((out / "manifest.json").read_text())
     assert "empty required pack" in manifest["reason"]
+
+
+def test_resume_reconciles_candidates_even_with_cached_baseline(tmp_path, monkeypatch):
+    target, base, bundle, _, state, _ = prepared(tmp_path)
+    out = tmp_path / "out"
+    monkeypatch.setenv("CANDIDATE_SHA", "unrelated")
+    first = ic.run_blackbox(state, bundle, target=target, output=out)
+    path = next(p for p in (out / "results").glob("*.json")
+                if json.loads(p.read_bytes())["candidate"] == "c1")
+    original = json.loads(path.read_bytes())
+    for corruption in ("missing", "malformed", "checks", "artifact", "status"):
+        bad = json.loads(json.dumps(original))
+        if corruption == "missing":
+            path.unlink()
+        else:
+            if corruption == "malformed":
+                bad = []
+            elif corruption == "checks":
+                bad["checks"][0]["status"] = "FAIL"
+            elif corruption == "artifact":
+                bad["artifact_id"] = "another candidate"
+            else:
+                bad["status"] = "FAIL"
+            path.write_text(json.dumps(bad))
+        again = ic.run_blackbox(state, bundle, target=target, output=out)
+        assert again["comparison"] == first["comparison"]
+        assert json.loads(path.read_bytes()) == original
+
+
+@pytest.mark.parametrize("change", ["review", "missing", "common", "path", "entrant"])
+def test_invalid_approval_chain_runs_no_probes(tmp_path, monkeypatch, change):
+    target, base, bundle, _, state, _ = prepared(tmp_path)
+    review = bundle / "review.json"
+    approval = bundle / "approval.json"
+    pins = json.loads(approval.read_bytes())
+    if change == "review":
+        data = json.loads(review.read_bytes())
+        data["covered_acceptance_ids"] = []
+        review.write_text(json.dumps(data))
+    elif change == "missing":
+        review.unlink()
+    elif change == "common":
+        pins["git_common_dir"] = str(tmp_path)
+    elif change == "path":
+        pins["ticket_path"] = "wrong.md"
+    else:
+        pins["reviewer"] = pins["entrants"][0]
+    approval.write_text(json.dumps(pins))
+    monkeypatch.setattr(ic, "run_probe", lambda *a, **k: pytest.fail("launched"))
+    with pytest.raises(ic.PackError):
+        ic.run_blackbox(state, bundle, target=target, output=tmp_path / "out")
+
+
+def test_probe_gets_pinned_sha_and_absolute_paths(tmp_path, monkeypatch):
+    target, base, bundle, _, state, _ = prepared(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CANDIDATE_SHA", "wrong")
+    source = bundle / "probes/check.py"
+    source.write_text(DEFAULT_PROBE.replace('f"add(2, 3) = {value}"', 'os.environ["CANDIDATE_SHA"]'))
+    make_review(bundle)
+    make_approval(bundle, tmp_path, target, base)
+    ic.run_blackbox(state, bundle, target=target, output="relative")
+    cells = [json.loads(p.read_bytes()) for p in Path("relative/results").glob("*.json")]
+    assert len(cells) == 2
+    for cell in cells:
+        assert cell["checks"][0]["detail"] == cell["candidate_sha"]
+    assert ic._common_dir(target) == str((target / ".git").resolve())
+
+
+def test_review_and_approval_use_host_overlay_and_committed_ticket(tmp_path, monkeypatch):
+    from tools.contest import draft
+
+    target, base, bundle, _, state, acceptance = prepared(tmp_path)
+    ticket = target / "epic-tasks" / TICKET_NAME
+    ticket.write_text("uncommitted draft")
+    roster = tmp_path / "host.ini"
+    roster.write_text("""[contest]
+backend = openrouter
+gate_llm_profile = gate
+openrouter_llm_profile = agents
+blackbox_review_llm_profile = reviewer
+[gate]
+provider_id = gate
+base_url = http://gate/v1
+api_key = x
+model = gate
+[agents]
+provider_id = p
+base_url = http://agents/v1
+api_key = x
+model = m
+[reviewer]
+provider_id = r
+base_url = http://review/v1
+model = reviewer
+[contest.agent.c1]
+model = p/m
+""")
+    (tmp_path / "contest.local.ini").write_text("[reviewer]\napi_key = fixture-only\n")
+    calls = []
+
+    def fake(settings, system):
+        def review(prompt):
+            calls.append((settings.api_key, prompt))
+            return json.dumps({"verdict": "approve", "findings": [],
+                               "covered_acceptance_ids": ["A1"]})
+        return review
+
+    monkeypatch.setattr(draft, "llm_call_for", fake)
+    args = ["--target", str(target), "--pack", str(bundle), "--roster", str(roster)]
+    inputs = args + ["--ticket", str(ticket), "--base", base, "--acceptance-map", str(acceptance)]
+    assert ic._blackbox_main(["blackbox", "review", *inputs]) == 0
+    assert len(calls) == 1 and calls[0][0] == "fixture-only"
+    assert TICKET_TEXT.strip() in calls[0][1] and "uncommitted draft" not in calls[0][1]
+    approve = ["blackbox", "approve", *inputs, "--approver", "human|http://local|user"]
+    assert ic._blackbox_main(approve) == 1
+    approve += ["--digest", ic.pack_content_hash(bundle)]
+    assert ic._blackbox_main(approve) == 0
+    assert ic._blackbox_main(["blackbox", "run", *args, "--state", str(state)]) == 0
+    acceptance.write_text(json.dumps({"A1": "changed wording"}))
+    assert ic._blackbox_main(approve) == 1
+
+
+def test_draft_accepts_loaded_profile_and_strict_review(tmp_path):
+    target, base, bundle, _, _, acceptance = prepared(tmp_path)
+    profile = ic.load_profile_for(target, base)
+    ids, _ = ic.load_acceptance_map(acceptance)
+    data = json.loads((bundle / "pack.json").read_bytes())
+    data["sources"] = {"probes/check.py": DEFAULT_PROBE}
+    proposal = ic.draft_pack(TICKET_TEXT.encode(), ids, "contract", profile,
+                             lambda prompt: json.dumps(data), out=tmp_path / "proposal")
+    for bad in ['{"verdict":"revise","verdict":"approve","findings":[],"covered_acceptance_ids":["A1"]}',
+                '{"verdict":"approve","findings":[],"covered_acceptance_ids":["A1"]} extra']:
+        result = ic.review_pack(proposal.bundle, lambda prompt: bad, ticket=TICKET_TEXT.encode(),
+                                acceptance_ids=ids)
+        assert result.verdict == "revise"
+
+
+def test_late_ready_and_read_only_comparison(tmp_path, monkeypatch):
+    target, base, bundle, _, state, _ = prepared(tmp_path)
+    out = tmp_path / "out"
+    ic.run_blackbox(state, bundle, target=target, output=out)
+    path, sha = clone_candidate(tmp_path, target, "c2", FIXED)
+    data = json.loads(state.read_bytes())
+    data["agents"].append(agent_entry("c2", path, sha, "clone", base))
+    state.write_text(json.dumps(data))
+    calls = []
+    real = ic.run_probe
+
+    def counted(*args, **kwargs):
+        calls.append(kwargs["extra_env"]["CANDIDATE_SHA"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ic, "run_probe", counted)
+    compare = ["blackbox", "compare", "--target", str(target), "--state", str(state),
+               "--out", str(out), "--pack", str(bundle)]
+    assert ic._blackbox_main(compare) == 1
+    summary = ic.run_blackbox(state, bundle, target=target, output=out)
+    assert [row["status"] for row in summary["comparison"]["candidates"]] == ["PASS", "PASS"]
+    assert ic._blackbox_main(compare) == 0
+    assert calls == [sha]
+
+
+def test_malformed_probe_bytes_are_persisted_as_error(tmp_path):
+    target, base, bundle, _, state, _ = prepared(tmp_path)
+    (bundle / "probes/check.py").write_text(
+        'import os\nopen(os.environ["RESULT_FILE"], "wb").write(bytes([255]))\n')
+    make_review(bundle)
+    make_approval(bundle, tmp_path, target, base)
+    out = tmp_path / "out"
+    ic.run_blackbox(state, bundle, target=target, output=out)
+    cells = [json.loads(p.read_bytes()) for p in (out / "results").glob("*.json")]
+    assert {c["candidate"]: c["status"] for c in cells} == {"base": "ERROR", "c1": "NOT RUN"}

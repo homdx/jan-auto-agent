@@ -231,6 +231,14 @@ self-approved.  A legacy state with no recorded target/profile identity cannot
 authorize execution; a pinned `LEGACY_DEFAULTS` run is allowed but explicitly
 unverified and never reserialized.
 
+Use the same host roster at review, approval and run. The adjacent
+`contest.local.ini` supplies local overrides. For Kilo, supply the effective
+`provider.<provider_id>.options.baseURL` in `KILO_CONFIG_CONTENT` for every
+entrant and failover. Unknown routes are refused. OpenRouter uses its resolved
+profile. Keep the matching review record for resume. Re-review and approve old
+bundles if their review lacks the Acceptance-map digest or their approval
+contains the previous placeholder Git common directory.
+
 ### Commands
 
 ```bash
@@ -248,11 +256,11 @@ python3 -m tools.contest blackbox review \
 python3 -m tools.contest blackbox approve \
   --target REPO --pack bundle --ticket epic-tasks/0001-x.md --base SHA \
   --acceptance-map acceptance.json --roster contest.ini \
-  --approver "me|http://me/v1|me" --json
+  --digest REVIEWED_PACK_SHA256 --approver "me|http://me/v1|me" --json
 
 # Run the base and every eligible candidate; resume reuses matching cells.
 python3 -m tools.contest blackbox run \
-  --target REPO --pack bundle --state contest-out/NN/state.json --out DIR
+  --target REPO --pack bundle --state contest-out/NN/state.json --out DIR --roster contest.ini
 
 # Read-only comparison (never starts probes).
 python3 -m tools.contest blackbox compare \
