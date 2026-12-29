@@ -72,7 +72,7 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if str(REPO_ROOT) not in sys.path:
@@ -274,8 +274,71 @@ def _materialize(repo, ref, dest):
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         return False, f"git archive {ref} did not run: {type(e).__name__}"
     try:
+        root = Path(dest).resolve()
+
+        def safe_path(name):
+            rel = PurePosixPath(name)
+            if rel.is_absolute() or not rel.parts or any(part in ("", ".", "..")
+                                                          for part in rel.parts):
+                raise ValueError(f"unsafe archive path {name!r}")
+            path = root.joinpath(*rel.parts)
+            if os.path.commonpath((str(root), str(path))) != str(root):
+                raise ValueError(f"archive path escapes destination: {name!r}")
+            return path
+
+        def safe_parent(path):
+            """Create ordinary parent directories, refusing every symlink hop."""
+            relative = path.parent.relative_to(root)
+            current = root
+            for part in relative.parts:
+                current = current / part
+                if current.is_symlink():
+                    raise ValueError(f"archive parent is a symlink: {current}")
+                if current.exists():
+                    if not current.is_dir():
+                        raise ValueError(f"archive parent is not a directory: {current}")
+                else:
+                    current.mkdir()
+
         with tarfile.open(fileobj=proc.stdout, mode="r|") as t:
-            t.extractall(dest, filter="data")
+            # `tarfile`'s `data` filter resolves a nested symlink target from
+            # the archive root instead of the link's parent. That rejects an
+            # ordinary in-tree pytest tier link such as
+            # `.regression_tests/foo.py -> ../tests/foo.py` as `/tmp/tests`.
+            # Extract Git's stream ourselves with the same containment check,
+            # resolved from the member's real parent. Paths outside the fresh
+            # scratch root, symlink parents and special files remain refused.
+            for member in t:
+                path = safe_path(member.name)
+                safe_parent(path)
+                if member.isdir():
+                    if path.is_symlink():
+                        raise ValueError(f"archive directory is a symlink: {member.name}")
+                    if path.exists() and not path.is_dir():
+                        raise ValueError(f"archive directory collides: {member.name}")
+                    path.mkdir(exist_ok=True)
+                    continue
+                if member.issym():
+                    link = Path(member.linkname)
+                    if link.is_absolute():
+                        raise ValueError(f"absolute archive symlink: {member.name}")
+                    target = (path.parent / link).resolve(strict=False)
+                    if os.path.commonpath((str(root), str(target))) != str(root):
+                        raise ValueError(f"archive symlink escapes destination: {member.name}")
+                    if path.exists() or path.is_symlink():
+                        raise ValueError(f"archive path already exists: {member.name}")
+                    os.symlink(member.linkname, path)
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"unsupported archive entry: {member.name}")
+                if path.exists() or path.is_symlink():
+                    raise ValueError(f"archive path already exists: {member.name}")
+                source = t.extractfile(member)
+                if source is None:
+                    raise ValueError(f"archive file is unreadable: {member.name}")
+                with source, path.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                path.chmod(member.mode & 0o777)
         stderr = proc.stderr.read().decode("utf-8", "replace").strip().splitlines()
         rc = proc.wait(timeout=600)
     except (OSError, tarfile.TarError, ValueError, subprocess.SubprocessError) as e:

@@ -51,6 +51,42 @@ worktree; only agents that ended `GAVE_UP` or `STALLED` go on; the next leg gets
 `contest-out/NN.<leg>/<agent>.leg.md` (diff, tests, last word, what is left). Output is
 `contest-out/NN.1/ … NN.N/`. Not yet run live on an external repo.
 
+## Importing an Auto plan task (WORKFLOW-2B)
+
+If the operator has already run `--auto` (or `--auto … --dry-run`) against the target, its
+`.agent/plan.json` holds a finished plan.  Instead of starting another planning run or a Kilo
+session, one selected plan task can be imported into the contest with its verified evidence.
+
+```bash
+# Read-only readiness: list the eligible task ids (zero model calls).
+python3 -m tools.contest plan-check --target REPO --config HOST_AGENTS_INI
+
+# Verify exactly one task id (runs the one-task Gate 1 check).
+python3 -m tools.contest plan-check --target REPO --config HOST_AGENTS_INI --task AUTO-T1
+
+# Draft the ticket from that task, passing its evidence to the author and the reviewer.
+python3 -m tools.contest draft --target REPO --roster HOST_CONTEST_INI --plan-task AUTO-T1 \
+  --config HOST_AGENTS_INI
+```
+
+`plan-check` defaults `--config` to the running host's `agents.ini` and `--plan` to
+`<target>/.agent/plan.json`; both are resolved under the target.  The host `agents.ini`
+supplies the Auto settings (`[auto] task_mode`, `[gate1]`, `[collect]`); the separate contest
+roster (`contest.ini`) supplies the contest model profiles — the two never mix, and no required
+INI key is added.  Exit codes: `0` when a usable plan with eligible tasks exists or the
+selected-task verification succeeds, `2` when no eligible plan/task exists or the verification
+is unresolved, `1` for invalid inputs or configuration.  Missing optional collect data alone
+does not force failure.
+
+`draft --plan-task ID` is mutually exclusive with the plain `BRIEF`.  A refusal (missing or
+blocked task, incomplete emission, a malformed plan, a different recorded target, an
+unverified Gate 1 outcome) stops before either ticket model is called and before a ticket file
+is written; no other task is selected implicitly.  The brief is built from only the selected
+task's goal, title, instruction and acceptance check, and the complete versioned evidence
+record and its digest are passed to the ticket author and to the independent reviewer on every
+attempt and rework.  Nothing prints credentials, raw configuration or unrelated task/source
+data, and the evidence never reaches a black-box pack prompt or a contestant worktree.
+
 ## State
 
 ```python

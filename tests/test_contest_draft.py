@@ -15,6 +15,7 @@ values, and the calls are faked.
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -24,6 +25,8 @@ import pytest
 from tools.collect import cli as collect_cli
 from tools.contest import cli as contest_cli
 from tools.contest import draft as draft_mod
+from tools.contest import plan_input
+from tools.contest.plan_input import PlanTaskEvidence, Refusal
 from tools.contest.roster import ContestConfig
 
 
@@ -183,7 +186,8 @@ def _roster(tmp_path: Path, *, with_draft: bool = True, budget: int | None = Non
 
 def _args(repo, *, roster, brief=BRIEF, round_no=None, out=None, no_review=False,
           run=False, base="HEAD", models="", backend=None, legs=None,
-          no_tests=False, resume=False, no_gate=False) -> argparse.Namespace:
+          no_tests=False, resume=False, no_gate=False, plan_task=None,
+          config=None, plan=None) -> argparse.Namespace:
     """`draft`'s namespace; the run flags are what `draft --run` would be parsed with."""
     return argparse.Namespace(
         cmd="draft", target=str(repo), roster=str(roster), brief=brief, round=round_no,
@@ -191,6 +195,7 @@ def _args(repo, *, roster, brief=BRIEF, round_no=None, out=None, no_review=False
         provider=None, variant=None, register_missing=False, reprobe=False,
         allow_unprobed=False, max_parallel=None, legs=legs, no_tests=no_tests,
         no_gate=no_gate, resume=resume, dry_run=False, fresh=False,
+        plan_task=plan_task, config=config, plan=plan,
     )
 
 
@@ -1361,3 +1366,215 @@ def test_draft_callables_builds_the_writer_and_the_reviewer(collected, tmp_path,
     assert reviewer is None
     assert len(built) == built_so_far + 1 and built[-1] == ("stub/draft", False), \
         "no reviewer is built for --no-review"
+
+
+# ── WORKFLOW-2B: `draft --plan-task ID` ──────────────────────────────────────
+
+def _write_auto_plan(repo, task_id="AUTO-T1", *, status="todo", deps=None,
+                     marker="complete") -> Path:
+    """A minimal `.agent/plan.json` with one task, and its emission marker."""
+    agent = repo / ".agent"
+    agent.mkdir(exist_ok=True)
+    payload = {
+        "goal": "test goal",
+        "base_dir": str(repo.resolve()),
+        "created_at": "t0",
+        "tasks": [{
+            "id": task_id, "title": "Fix the thing", "instruction": "Make it work.",
+            "target_files": ["pkg/a.py"], "acceptance_check": "true",
+            "status": status, "round": 0, "attempt": 0, "impl_version": 1,
+            "cited_locations": [{"file": "pkg/a.py", "symbol": "a",
+                                 "line_start": 1, "line_end": 1}],
+            "dependencies": list(deps or []),
+        }],
+    }
+    plan = agent / "plan.json"
+    plan.write_text(json.dumps(payload))
+    if marker is not None:
+        (agent / "plan.emitted").write_text(marker + "\n")
+    return plan
+
+
+def _evidence(task_id="AUTO-T1", *, outcome="confirmed") -> PlanTaskEvidence:
+    """A confirmed evidence record with a stable digest, for the injected preflight."""
+    return PlanTaskEvidence(
+        canonical_target="/tmp/repo", source_sha="abc123", plan_sha256="planhash",
+        task_id=task_id, task_digest="taskhash", goal="test goal",
+        title="Fix the thing", instruction="Make it work.",
+        target_files=("pkg/a.py",),
+        cited_locations=({"file": "pkg/a.py", "symbol": "a",
+                          "line_start": 1, "line_end": 1},),
+        dependencies=(), dependency_snapshot={}, acceptance_check="true",
+        gate1_outcome=outcome, gate1_stage="presence",
+        gate1_reason="presence check passed",
+    )
+
+
+def test_cmd_draft_plan_task_refusal_stops_before_models(repo, tmp_path,
+                                                         monkeypatch, capsys):
+    """A refusal stops before either ticket model is called and before a ticket
+    file is written; nothing selects another task implicitly."""
+    roster = _roster(tmp_path)
+    _write_auto_plan(repo)
+
+    called = []
+
+    def fake_prepare(target, source, plan_path, task_id, config, **kw):
+        called.append((target, task_id))
+        return plan_input.PlanTaskResult(
+            False, refusal=Refusal("task_not_eligible",
+                                   "task AUTO-T1 is blocked — it is not eligible"))
+
+    monkeypatch.setattr(plan_input, "prepare_plan_task", fake_prepare)
+    model_calls = []
+
+    def fake_llm_for(settings, system=None):
+        model_calls.append(settings)
+        return lambda prompt: ticket_text()
+
+    monkeypatch.setattr(draft_mod, "llm_call_for", fake_llm_for)
+    code = contest_cli.cmd_draft(
+        _args(repo, roster=roster, brief=None, plan_task="AUTO-T1"))
+    assert code == 2
+    assert called == [(repo, "AUTO-T1")]  # exactly the requested id
+    assert model_calls == []              # no ticket model was called
+    assert not list((repo / draft_mod.TASKS_DIR).glob("*.md"))
+
+
+def test_cmd_draft_plan_task_refusal_stops_before_models_invalid(repo, tmp_path,
+                                                                 monkeypatch):
+    """A broken plan (invalid input) is exit 1, still before any model call."""
+    roster = _roster(tmp_path)
+    _write_auto_plan(repo)
+
+    def fake_prepare(target, source, plan_path, task_id, config, **kw):
+        return plan_input.PlanTaskResult(
+            False, refusal=Refusal("malformed_plan", "plan.json is not JSON"))
+
+    monkeypatch.setattr(plan_input, "prepare_plan_task", fake_prepare)
+    model_calls = []
+
+    def fake_llm_for(settings, system=None):
+        model_calls.append(settings)
+        return lambda prompt: ticket_text()
+
+    monkeypatch.setattr(draft_mod, "llm_call_for", fake_llm_for)
+    code = contest_cli.cmd_draft(
+        _args(repo, roster=roster, brief=None, plan_task="AUTO-T1"))
+    assert code == 1
+    assert model_calls == []
+
+
+def test_cmd_draft_plan_task_unverified_stops(repo, tmp_path, monkeypatch, capsys):
+    """A rejected/inconclusive/skipped task is not drafted — held for review."""
+    roster = _roster(tmp_path)
+    _write_auto_plan(repo)
+
+    monkeypatch.setattr(
+        plan_input, "prepare_plan_task",
+        lambda *a, **k: plan_input.PlanTaskResult(False, evidence=_evidence(outcome="skipped")))
+    model_calls = []
+    monkeypatch.setattr(draft_mod, "llm_call_for",
+                        lambda settings, system=None: model_calls.append(settings) or (lambda p: ticket_text()))
+    code = contest_cli.cmd_draft(
+        _args(repo, roster=roster, brief=None, plan_task="AUTO-T1"))
+    assert code == 2
+    assert model_calls == []
+    assert "not verified" in capsys.readouterr().err
+
+
+def test_cmd_draft_plan_task_identical_evidence(repo, tmp_path, monkeypatch, capsys):
+    """The author and the reviewer receive byte-identical evidence records and
+    the same digest on the initial attempt and on every retry."""
+    roster = _roster(tmp_path)
+    _write_auto_plan(repo)
+    evidence = _evidence()
+    digest = evidence.digest
+    record = json.dumps(evidence.to_dict(), sort_keys=True, separators=(",", ":"))
+    monkeypatch.setattr(
+        plan_input, "prepare_plan_task",
+        lambda *a, **k: plan_input.PlanTaskResult(True, evidence=evidence))
+
+    # First review refuses, so the drafter reworks and the reviewer is asked again.
+    prompts, review_prompts = _drafting_and_review(
+        monkeypatch, [ticket_text()],
+        ['{"ok": false, "problems": ["the evidence says otherwise"]}', APPROVAL])
+    args = _args(repo, roster=roster, brief=None, plan_task="AUTO-T1")
+    # `cmd_draft` is also called directly by integrations; older or external
+    # Namespace builders may not know about the optional `--plan` field.
+    del args.plan
+    code = contest_cli.cmd_draft(args)
+    assert code == 0
+    for prompt in prompts:
+        assert f"evidence_digest: `{digest}`" in prompt
+        assert record in prompt
+    assert len(review_prompts) == 2
+    for prompt in review_prompts:
+        assert f"evidence_digest: `{digest}`" in prompt
+        assert record in prompt
+    assert prompts[0].count(record) == 1
+    assert review_prompts[0].count(record) == 1
+
+
+def test_cmd_draft_rejects_brief_and_plan_task_before_preflight(repo, tmp_path,
+                                                                monkeypatch, capsys):
+    """Invalid direct callers cannot silently replace a brief with a plan task."""
+    roster = _roster(tmp_path)
+    called = []
+    monkeypatch.setattr(plan_input, "prepare_plan_task",
+                        lambda *a, **k: called.append(a) or None)
+
+    code = contest_cli.cmd_draft(
+        _args(repo, roster=roster, brief=BRIEF, plan_task="AUTO-T1"))
+
+    assert code == 1
+    assert called == []
+    assert "mutually exclusive" in capsys.readouterr().err
+
+
+def test_cmd_draft_plan_task_evidence_canaries(repo, tmp_path, monkeypatch, capsys):
+    """Unrelated-task, credential and unrelated-source canaries are absent from
+    the evidence the author and reviewer are given."""
+    roster = _roster(tmp_path)
+    _write_auto_plan(repo)
+    evidence = _evidence()
+    monkeypatch.setattr(
+        plan_input, "prepare_plan_task",
+        lambda *a, **k: plan_input.PlanTaskResult(True, evidence=evidence))
+    prompts, review_prompts = _drafting_and_review(monkeypatch, [ticket_text()], [APPROVAL])
+    code = contest_cli.cmd_draft(
+        _args(repo, roster=roster, brief=None, plan_task="AUTO-T1"))
+    assert code == 0
+    joined = "\n".join(prompts + review_prompts)
+    assert "AUTO-T2" not in joined            # unrelated task
+    assert "api_key" not in joined            # credential
+    assert "pkg/other.py" not in joined       # unrelated source
+
+
+def test_cmd_draft_plan_task_writes_ticket(repo, tmp_path, monkeypatch, capsys):
+    """A verified plan task drafts, reviews and commits the ticket."""
+    roster = _roster(tmp_path)
+    _write_auto_plan(repo)
+    monkeypatch.setattr(
+        plan_input, "prepare_plan_task",
+        lambda *a, **k: plan_input.PlanTaskResult(True, evidence=_evidence()))
+    _drafting_and_review(monkeypatch, [ticket_text()], [APPROVAL])
+    code = contest_cli.cmd_draft(
+        _args(repo, roster=roster, brief=None, plan_task="AUTO-T1"))
+    assert code == 0
+    tickets = _tickets(repo)
+    assert len(tickets) == 1
+    body = tickets[0].read_text()
+    assert "Fix the thing" in body or "Speed up" in body
+    assert _branch(repo) == draft_mod.LEG_BRANCH
+
+
+def test_cmd_draft_brief_still_backward_compatible(repo, tmp_path, monkeypatch, capsys):
+    """Ordinary `draft --brief` is unchanged: the collect runs and the ticket
+    carries no evidence section."""
+    roster = _roster(tmp_path)
+    prompts, _ = _drafting_and_review(monkeypatch, [ticket_text()], [APPROVAL])
+    code = contest_cli.cmd_draft(_args(repo, roster=roster))
+    assert code == 0
+    assert "evidence_digest" not in prompts[0]
+    assert "The evidence" not in prompts[0]

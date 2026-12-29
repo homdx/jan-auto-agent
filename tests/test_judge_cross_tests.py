@@ -303,6 +303,41 @@ def test_a_broken_tree_is_a_cell_that_says_so(trees, tmp_path):
     assert json.loads((out / "cross.json").read_text(encoding="utf-8"))["cells"]
 
 
+def test_materialize_accepts_a_nested_in_tree_tier_link(tmp_path):
+    """A normal tier link resolves from its member parent inside the scratch tree."""
+    repo, base = _repo(tmp_path / "repo")
+    alias = repo / ".regression_tests"
+    alias.mkdir()
+    (alias / "test_base.py").symlink_to("../tests/test_base.py")
+    _commit(repo, "add linked regression tier")
+    head = _git(repo, "rev-parse", "HEAD")
+    dest = tmp_path / "materialized"
+    dest.mkdir()
+
+    ok, note = judge._materialize(repo, head, dest)
+
+    assert ok, note
+    assert (dest / ".regression_tests" / "test_base.py").read_text() == _TEST_BASE
+    assert (dest / ".regression_tests" / "test_base.py").resolve() == (
+        dest / "tests" / "test_base.py").resolve()
+
+
+def test_materialize_rejects_a_symlink_that_escapes_the_scratch_tree(tmp_path):
+    """A Git archive link may point inside the scratch root, never outside it."""
+    repo, base = _repo(tmp_path / "repo")
+    (repo / "escape.py").symlink_to("../outside.py")
+    _commit(repo, "add escaping link")
+    head = _git(repo, "rev-parse", "HEAD")
+    dest = tmp_path / "materialized"
+    dest.mkdir()
+
+    ok, note = judge._materialize(repo, head, dest)
+
+    assert not ok
+    assert "symlink escapes destination" in note
+    assert not (tmp_path / "outside.py").exists()
+
+
 def test_the_cli_prints_the_table_and_writes_both_artifacts(trees, tmp_path):
     """`--cross` is the one command: the table on stdout, the artifacts next to SUMMARY."""
     base, repo, ts = trees

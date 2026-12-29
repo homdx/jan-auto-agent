@@ -58,6 +58,7 @@ from typing import Callable, Optional
 
 from tools.collect.cli import action_collect
 from tools.contest.gates import GIT_TIMEOUT_S
+from tools.contest.interface_check import canonical_json
 from tools.git_run import run_git
 from tools.llm_stream import (
     build_chat_request,
@@ -550,13 +551,40 @@ def repo_rules(repo, budget) -> Optional[tuple]:
     return None
 
 
+def _evidence_block(evidence) -> str:
+    """The clearly delimited evidence section, with the digest the reviewer pins.
+
+    *evidence* is the `PlanTaskEvidence` returned by
+    `tools.contest.plan_input.prepare_plan_task` (or anything exposing
+    ``to_dict()`` and ``digest``).  The record is written as canonical JSON and
+    never re-interpreted by a model — the author and the reviewer both see the
+    same bytes and the same digest on every attempt and rework.
+    """
+    return (
+        "## Evidence — the verified plan task (read-only; do not modify or "
+        "reinterpret this record)\n"
+        "\n"
+        f"evidence_digest: `{evidence.digest}`\n"
+        "\n"
+        "```json\n"
+        f"{canonical_json(evidence.to_dict())}\n"
+        "```\n"
+    )
+
+
 def build_prompt(brief: str, maps: list, *, round_no: int, format_spec: str = None,
-                 sources: list = None, rules: Optional[tuple] = None) -> str:
+                 sources: list = None, rules: Optional[tuple] = None,
+                 evidence=None) -> str:
     """The one prompt the draft call gets: the brief, the maps, the format.
 
     *maps* is `maps_text`, already cut. The brief is copied verbatim and the
     ticket's own `**Round:**` value is told to the model, so the lint can check
     the draft against the number that will decide its file name.
+
+    *evidence* is the verified plan-task record (WORKFLOW-2B): when present it
+    is added as a clearly delimited data section the drafter must not modify or
+    reinterpret, so a ticket imported from a plan task is grounded in the same
+    evidence the independent reviewer is shown.
     """
     parts = [
         "Write the ticket for the brief below, in the format at the end.",
@@ -568,6 +596,8 @@ def build_prompt(brief: str, maps: list, *, round_no: int, format_spec: str = No
         f"It lands in `epic-tasks/{int(round_no):02d}-<slug>.md`; write "
         f"`**Round:** {int(round_no)}`.",
     ]
+    if evidence is not None:
+        parts += ["", _evidence_block(evidence).rstrip()]
     if rules:
         name, body = rules
         parts += ["", f"## The repo's own rules (`{name}`) — `## Acceptance` and "
@@ -773,14 +803,20 @@ def next_round(tasks_dir, start: int = 1) -> int:
 
 # The review: the gate model's verdict on the draft
 
-def build_review_prompt(brief: str, ticket_text: str, checklist: str = None) -> str:
+def build_review_prompt(brief: str, ticket_text: str, checklist: str = None,
+                        evidence=None) -> str:
     """The one prompt the review call gets: the brief, the ticket, the checklist.
 
     The same shape as `build_prompt`: the brief first, because the ticket has to
     do what the brief asked and not something nearby, then the ticket as
     drafted, then the checklist the verdict is judged against.
+
+    *evidence* is the verified plan-task record (WORKFLOW-2B): when present it
+    is appended verbatim, so the reviewer compares the proposed ticket with the
+    cited source evidence and flags unsupported claims — the identical record
+    bytes and digest the author was shown, on every attempt and rework.
     """
-    return "\n".join([
+    parts = [
         "Decide whether the ticket below is worth an agent's hour. Judge it "
         "against the brief it was drafted from and every item of the checklist "
         "at the end.",
@@ -792,16 +828,21 @@ def build_review_prompt(brief: str, ticket_text: str, checklist: str = None) -> 
         "## The ticket — as drafted",
         "",
         (ticket_text or "").strip(),
+    ]
+    if evidence is not None:
+        parts += ["", _evidence_block(evidence).rstrip()]
+    parts += [
         "",
         "## The checklist — every item must pass",
         "",
         checklist or REVIEW_CHECKLIST,
         "",
         'Answer JSON only: {"ok": true|false, "problems": ["one sentence each"]}.',
-    ])
+    ]
+    return "\n".join(parts)
 
 
-def review_ticket(text, brief, review_call) -> ReviewResult:
+def review_ticket(text, brief, review_call, evidence=None) -> ReviewResult:
     """One ask of the reviewer — the gate model — as a verdict.
 
     *review_call* is a callable taking the prompt text and returning the reply:
@@ -810,13 +851,17 @@ def review_ticket(text, brief, review_call) -> ReviewResult:
     brief, the ticket and the checklist; the model, the URL and the key are the
     gate's own, resolved through the same call the gate's profile is.
 
+    *evidence* is the verified plan-task record (WORKFLOW-2B): when present it
+    is appended to the review prompt verbatim, so the reviewer judges the ticket
+    against the cited source evidence and flags unsupported claims.
+
     A reply that is not the JSON answer is ``ok: False`` with the raw reply as
     the one problem, and a call that raises or comes back empty is the same: a
     reviewer that cannot answer refuses the ticket rather than letting it through.
     """
     if not isinstance(text, str) or not text.strip():
         return ReviewResult(False, ("the draft is empty",))
-    reply = _call(review_call, build_review_prompt(brief, text))
+    reply = _call(review_call, build_review_prompt(brief, text, evidence=evidence))
     return _parse_review_reply(reply)
 
 
@@ -875,16 +920,19 @@ def _json_object(text: str):
 
 
 def _review_rounds(text, brief, *, prompt, llm_call, review_call, rounds,
-                   artifact, repo, tasks_dir, number) -> tuple:
+                   artifact, repo, tasks_dir, number, evidence=None) -> tuple:
     """`draft_ticket`'s review loop, as ``(text, problems)``.
 
     One review, then at most *rounds* rounds of "the problems go back to the
     drafter, the lint runs again, the review runs again". The first verdict that
     is ok — or the lint's problems, if a rework broke the ticket — stops the
     loop; the last refusal's problems are the ones the caller prints.
+
+    *evidence* is threaded to every review call, so a plan-task ticket's
+    reviewer always sees the identical record bytes and digest it saw first.
     """
     for attempt in range(rounds + 1):
-        verdict = review_ticket(text, brief, review_call)
+        verdict = review_ticket(text, brief, review_call, evidence=evidence)
         if verdict.ok:
             return text, ()
         if attempt >= rounds:
@@ -902,7 +950,8 @@ def _review_rounds(text, brief, *, prompt, llm_call, review_call, rounds,
 def draft_ticket(brief, *, repo, llm_call, config=None, round_no=None, out=None,
                  collect_fn: Optional[Callable] = None, write: bool = True,
                  format_spec: str = None, review_call: Optional[Callable] = None,
-                 review_rounds=None, commit: bool = False, out_dir=None) -> DraftResult:
+                 review_rounds=None, commit: bool = False, out_dir=None,
+                 plan_evidence=None) -> DraftResult:
     """One brief, one collect run, one ticket — drafted, reviewed, committed.
 
     *llm_call* is a callable taking the prompt text and returning the draft — a
@@ -966,10 +1015,15 @@ def draft_ticket(brief, *, repo, llm_call, config=None, round_no=None, out=None,
             return DraftResult(path=None, rejected=True, problems=(refusal,),
                                number=number, commit=CommitResult(False, refusal))
 
-    try:
-        (collect_fn or run_collect)(repo)
-    except Exception:  # noqa: BLE001 — a broken collect is "no collect data"
-        pass
+    # A plan-task draft (WORKFLOW-2B) already carries its verified evidence; the
+    # collect run that would refresh the target's artifacts is skipped, so
+    # importing an existing task never writes to the collect directory. The maps
+    # and the artifact are still read (read-only) for the lint's symbol check.
+    if plan_evidence is None:
+        try:
+            (collect_fn or run_collect)(repo)
+        except Exception:  # noqa: BLE001 — a broken collect is "no collect data"
+            pass
 
     maps = maps_text(collect_dir, budget)
     artifact = load_artifact(collect_dir)
@@ -978,7 +1032,8 @@ def draft_ticket(brief, *, repo, llm_call, config=None, round_no=None, out=None,
         number = next_round(tasks_dir)
     prompt = build_prompt(brief, maps, round_no=number, format_spec=format_spec,
                           sources=brief_sources(repo, brief, budget),
-                          rules=repo_rules(repo, budget))
+                          rules=repo_rules(repo, budget),
+                          evidence=plan_evidence)
 
     text = _call(llm_call, prompt)
     problems = lint_ticket(text, artifact, repo=repo, tasks_dir=tasks_dir, round_no=number)
@@ -991,7 +1046,7 @@ def draft_ticket(brief, *, repo, llm_call, config=None, round_no=None, out=None,
         text, problems = _review_rounds(
             text, brief, prompt=prompt, llm_call=llm_call, review_call=review_call,
             rounds=review_rounds, artifact=artifact, repo=repo, tasks_dir=tasks_dir,
-            number=number)
+            number=number, evidence=plan_evidence)
 
     target = Path(out) if out else write_dir / f"{number:02d}-{slug_for(title_of(text), round_no=number)}.md"
     if problems:

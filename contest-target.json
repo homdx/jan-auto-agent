@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "test_roots": ["tests", "tests_bugfix"],
+  "test_file_required": true,
+  "cross_mode": "pytest",
+  "full_test_command": ["python3", "-m", "pytest", "{test_roots}"],
+  "selected_test_command": ["python3", "-m", "pytest", "{test_files}"]
+}

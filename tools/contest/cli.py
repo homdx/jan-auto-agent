@@ -57,6 +57,7 @@ tools.contest` is argparse's usage, exit 2.
 from __future__ import annotations
 
 import argparse
+import configparser
 import copy
 import difflib
 from collections import Counter
@@ -74,7 +75,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from tools.contest import context_memory, draft, export, gates, probe_memory, pytest_report
+from tools.contest import context_memory, draft, export, gates, plan_input, probe_memory, pytest_report
 from tools.contest.backend import KiloBackend, OpenRouterBackend, drop_stale_kilo_file
 from tools.contest.kilo_client import (
     KiloClient,
@@ -154,6 +155,7 @@ __all__ = [
     "agents_from_models",
     "cmd_run",
     "cmd_draft",
+    "cmd_plan_check",
     "draft_callables",
     "cmd_status",
     "export_patches",
@@ -2728,6 +2730,310 @@ def draft_callables(config, no_review: bool) -> tuple:
     return draft.llm_call_for(config.draft_settings), review_call
 
 
+def _host_config(config_path: str) -> configparser.ConfigParser:
+    """The host `agents.ini` parsed, fail-open: a broken config file degrades
+    to built-in defaults rather than refusing the preflight.
+
+    `plan-check` and `draft --plan-task` read Auto settings (`[auto] task_mode`,
+    `[gate1] ...`, `[collect] ...`) from the host config, never from the contest
+    roster, which supplies only the contest model profiles.
+    """
+    cfg = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    path = Path(config_path)
+    if path.exists():
+        try:
+            cfg.read(path, encoding="utf-8-sig")
+        except (UnicodeDecodeError, configparser.Error) as exc:
+            logger.warning("plan-check: %s could not be read (%s) — using "
+                           "defaults for all config-driven options", config_path, exc)
+    return cfg
+
+
+def _config_path_for(args) -> str:
+    """The host config path: `--config`, else the running host's `agents.ini`."""
+    return str(getattr(args, "config", None) or "agents.ini")
+
+
+def _collect_readiness(target: Path, cfg, config_path: str, task_mode: str) -> dict:
+    """The collect facts available for *target*: enabled, use_in_auto, the
+    resolved dir, presence, freshness and usability — for the diagnostics.
+
+    Read-only and never raises: a missing artifact, a malformed `[collect]` key
+    or a broken read is "no collect data", not a failed preflight.  No LLM call
+    is made here.
+    """
+    from tools.collect.cli import resolve_collect_dir
+
+    try:
+        enabled = cfg.getboolean("collect", "enabled", fallback=False)
+    except ValueError:
+        enabled = False
+    key = "use_in_doc" if task_mode == "docs" else "use_in_auto"
+    try:
+        use_in_auto = cfg.getboolean("collect", key, fallback=False)
+    except ValueError:
+        use_in_auto = False
+    try:
+        collect_dir = resolve_collect_dir(target, cfg)
+        present = ((collect_dir / "manifest.json").is_file()
+                   and (collect_dir / "artifact.json").is_file())
+    except Exception:  # noqa: BLE001 — a bad [collect] dir is "no data"
+        collect_dir = target / ".collect"
+        present = ((collect_dir / "manifest.json").is_file()
+                   and (collect_dir / "artifact.json").is_file())
+    status, usable = "absent", False
+    try:
+        from tools.auto.collect_bridge import make_collect_bridge
+        bridge = make_collect_bridge(target, cfg, config_path=config_path,
+                                     task_mode=task_mode)
+        if bridge is not None:
+            status = str(getattr(bridge, "status", "absent") or "absent")
+            usable = bool(getattr(bridge, "usable", False))
+    except Exception:  # noqa: BLE001
+        status, usable = "absent", False
+    return {
+        "enabled": enabled,
+        "use_in_auto": use_in_auto,
+        "dir": str(collect_dir),
+        "present": present,
+        "status": status,
+        "usable": usable,
+    }
+
+
+def _presence_skip_info(cfg) -> str:
+    """The `[auto] task_mode` + `[gate1] skip_llm` presence-check disposition."""
+    from tools.auto.plan_validator import _presence_check_skip_reason
+
+    raw = cfg.get("auto", "task_mode", fallback="code")
+    from tools.auto.utils import normalize_task_mode
+    task_mode, _warning = normalize_task_mode(raw)
+    return _presence_check_skip_reason(cfg, task_mode)
+
+
+def _plan_path_for(target: Path, plan_arg) -> Path:
+    """The plan path: `--plan` (absolute or target-relative), else `<target>/.agent/plan.json`."""
+    if plan_arg:
+        path = Path(plan_arg)
+        return path if path.is_absolute() else target / path
+    return target / ".agent" / "plan.json"
+
+
+def _sh(path: Path) -> str:
+    """A shell-quoted path for the operator's next-action hint."""
+    import shlex
+    return shlex.quote(str(path))
+
+
+def cmd_plan_check(args: argparse.Namespace) -> int:
+    """`plan-check --target REPO [--config HOST_INI] [--plan PATH] [--task ID]`.
+
+    WORKFLOW-2B: read-only readiness for importing one Auto plan task into the
+    contest.  Without `--task` it inspects the plan locally and lists the
+    eligible task ids with zero model calls; with `--task` it checks the local
+    prerequisites and runs the one-task Gate 1 verification for exactly that id.
+
+    Exit codes: 0 when a usable plan with eligible tasks exists, or the
+    selected-task verification succeeds; 2 when no eligible plan/task exists or
+    the verification is unresolved; 1 for invalid inputs or configuration.
+    Missing optional collect data alone does not force failure.
+    """
+    target = _target_repo(args.target)
+    if not target.is_dir():
+        print(f"plan-check: --target {target} is not a directory", file=sys.stderr)
+        return EXIT_FAILED
+    config_path = _config_path_for(args)
+    cfg = _host_config(config_path)
+    plan_path = _plan_path_for(target, args.plan)
+    source_commit = getattr(args, "base", None) or "HEAD"
+
+    raw_mode = cfg.get("auto", "task_mode", fallback="code")
+    from tools.auto.utils import normalize_task_mode
+    task_mode, _warning = normalize_task_mode(raw_mode)
+
+    if not plan_path.is_file():
+        # Both artifacts are missing: show collection first, then planning, then
+        # the check — with quoted paths and the goal placeholder clearly marked.
+        print(
+            f"plan-check: no Auto plan at {plan_path} — task import is "
+            f"unavailable. Generate a plan with the operator's goal, then list "
+            f"eligible ids:\n"
+            f"  python3 main.py --base {_sh(target)} --config "
+            f"{_sh(Path(config_path))} --collect --check\n"
+            f"  python3 main.py --base {_sh(target)} --config "
+            f"{_sh(Path(config_path))} --collect --no-llm\n"
+            f"  python3 main.py --base {_sh(target)} --config "
+            f"{_sh(Path(config_path))} --auto \"YOUR GOAL\" --dry-run\n"
+            f"  python3 -m tools.contest plan-check --target {_sh(target)} "
+            f"--config {_sh(Path(config_path))}",
+            file=sys.stderr,
+        )
+        return EXIT_NO_READY
+
+    if args.task:
+        result = plan_input.prepare_plan_task(
+            target, source_commit, plan_path, args.task,
+            cfg, config_path=config_path,
+        )
+        if not result.ok:
+            if result.refusal is not None:
+                refusal = result.refusal
+                print(f"plan-check: {refusal.reason}", file=sys.stderr)
+                if refusal.kind in ("partial_emission", "malformed_plan", "wrong_target"):
+                    print(
+                        f"plan-check: recovery: preserve {plan_path} and its marker; "
+                        f"re-generate the plan with "
+                        f"`python3 main.py --base {_sh(target)} --config "
+                        f"{_sh(Path(config_path))} --auto \"YOUR GOAL\" --dry-run`",
+                        file=sys.stderr,
+                    )
+                return EXIT_FAILED if refusal.invalid_input else EXIT_NO_READY
+            evidence = result.evidence
+            print(
+                f"plan-check: task {evidence.task_id} is NOT verified "
+                f"(Gate 1 = {evidence.gate1_outcome}: {evidence.gate1_reason}) — "
+                f"it cannot be imported", file=sys.stderr,
+            )
+            return EXIT_NO_READY
+
+        evidence = result.evidence
+        print(f"plan-check: task {evidence.task_id}: {evidence.title}", file=sys.stderr)
+        print(
+            f"plan-check: Gate 1 = {evidence.gate1_outcome} "
+            f"({evidence.gate1_stage or 'no stage'}): {evidence.gate1_reason}",
+            file=sys.stderr,
+        )
+        if evidence.presence_skipped:
+            print(
+                f"plan-check: presence check was skipped ({evidence.presence_skip_reason}) "
+                f"— the citation still exists but the defect is NOT verified; "
+                f"hold for review", file=sys.stderr,
+            )
+        if evidence.new_file_exemption:
+            print(f"plan-check: {evidence.exemption_note}", file=sys.stderr)
+        if evidence.collect_used:
+            print(
+                f"plan-check: collect facts {'fresh' if evidence.collect_fresh else 'stale/partial'} "
+                f"were used", file=sys.stderr,
+            )
+        elif evidence.collect_status == "absent":
+            print(
+                f"plan-check: no fresh collect data (status={evidence.collect_status}) — "
+                f"source-only checks proceeded; never call stale evidence verified",
+                file=sys.stderr,
+            )
+        if evidence.gate1_outcome == "confirmed":
+            print(f"plan-check: ready — task {evidence.task_id} is verified", file=sys.stderr)
+            return EXIT_OK
+        print(
+            f"plan-check: task {evidence.task_id} is NOT ready "
+            f"({evidence.gate1_outcome}) — it cannot be imported",
+            file=sys.stderr,
+        )
+        return EXIT_NO_READY
+
+    # No task id: inspect readiness locally and list eligible ids, zero model calls.
+    try:
+        plan_text = plan_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"plan-check: cannot read {plan_path}: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    payload, error = plan_input._parse_no_duplicates(plan_text)
+    if error or not isinstance(payload, dict):
+        print(
+            f"plan-check: {plan_path} is {error or 'not a JSON object'} — "
+            f"refusing; preserve the file and re-generate the plan",
+            file=sys.stderr,
+        )
+        return EXIT_FAILED
+    problems = plan_input._validate_snapshot(payload, plan_path)
+    if problems:
+        print(f"plan-check: {plan_path}: {problems[0]}", file=sys.stderr)
+        return EXIT_FAILED
+    recorded = payload.get("base_dir")
+    canonical_target = str(target.resolve())
+    if recorded:
+        try:
+            recorded_target = str(Path(str(recorded)).resolve())
+        except OSError:
+            recorded_target = str(recorded)
+        if recorded_target != canonical_target:
+            print(
+                f"plan-check: {plan_path} records base_dir {recorded_target!r}, "
+                f"not this target {canonical_target!r} — the plan belongs to "
+                f"another repo; preserve it and run against the recorded target",
+                file=sys.stderr,
+            )
+            return EXIT_FAILED
+    emission = plan_input._emission_state(plan_path)
+    if emission in (plan_input._EMISSION_STARTED, "malformed"):
+        print(
+            f"plan-check: plan emission marker is "
+            f"{'started' if emission == plan_input._EMISSION_STARTED else 'malformed'} "
+            f"({plan_path.parent / 'plan.emitted'}) — the plan is partial; check "
+            f"for a {plan_path}.bak snapshot or re-generate it", file=sys.stderr,
+        )
+        return EXIT_NO_READY
+
+    collect = _collect_readiness(target, cfg, config_path, task_mode)
+    if not collect["enabled"]:
+        print(
+            "plan-check: [collect] enabled = true — collection is currently "
+            f"disabled; the resolved dir is {collect['dir']}", file=sys.stderr,
+        )
+    if not collect["use_in_auto"]:
+        print(
+            f"plan-check: [collect] use_in_auto = true — Auto consumption is "
+            f"currently off; the resolved dir is {collect['dir']}", file=sys.stderr,
+        )
+    if collect["present"] and collect["status"] == "stale":
+        print(
+            f"plan-check: collection is stale ({collect['dir']}) — source-only "
+            f"checks can proceed; inspect freshness and refresh with "
+            f"`python3 main.py --base {_sh(target)} --config "
+            f"{_sh(Path(config_path))} --collect --check`, then "
+            f"`--collect --no-llm`", file=sys.stderr,
+        )
+    elif not collect["present"]:
+        print(
+            f"plan-check: no collection at {collect['dir']} — source-only checks "
+            f"can proceed, but the collect facts are absent; refresh with "
+            f"`python3 main.py --base {_sh(target)} --config "
+            f"{_sh(Path(config_path))} --collect --check`, then "
+            f"`--collect --no-llm`", file=sys.stderr,
+        )
+    probe_enabled = cfg.get("architect", "probe_enabled", fallback="true")
+    if str(probe_enabled).strip().lower() not in ("1", "true", "yes", "on"):
+        print(
+            "plan-check: [architect] probe_enabled = true — recommend for future "
+            "code planning with fresh collection and use_in_auto = true; it is "
+            "optional when importing an existing task", file=sys.stderr,
+        )
+    skip = _presence_skip_info(cfg)
+    if skip:
+        print(
+            f"plan-check: presence verification is skipped ({skip}) — for code "
+            f"tasks set [auto] task_mode = code and [gate1] skip_llm = false "
+            f"only when current values prevent verification", file=sys.stderr,
+        )
+
+    eligible = plan_input.list_eligible_tasks(
+        target, plan_path, source_commit, cfg)
+    if not eligible:
+        print(
+            f"plan-check: no eligible todo task with all dependencies done in "
+            f"{plan_path} — list a plan with `--auto \"YOUR GOAL\" --dry-run`, "
+            f"or import a specific id with `plan-check --task ID`",
+            file=sys.stderr,
+        )
+        return EXIT_NO_READY
+    print(
+        f"plan-check: ready — {len(eligible)} eligible task(s) in {plan_path}: "
+        f"{', '.join(eligible)}", file=sys.stderr,
+    )
+    return EXIT_OK
+
+
 def cmd_draft(args: argparse.Namespace) -> int:
     """`draft --target REPO "brief" [--round NN] [--out FILE] [--run] [--no-review]`.
 
@@ -2754,6 +3060,64 @@ def cmd_draft(args: argparse.Namespace) -> int:
     if not repo.is_dir():
         print(f"draft: --target {repo} is not a directory", file=sys.stderr)
         return EXIT_FAILED
+    if not args.brief and not getattr(args, "plan_task", None):
+        print("draft: give a BRIEF or --plan-task ID — one of the two is required",
+              file=sys.stderr)
+        return EXIT_FAILED
+    if args.brief and getattr(args, "plan_task", None):
+        print("draft: BRIEF and --plan-task ID are mutually exclusive", file=sys.stderr)
+        return EXIT_FAILED
+
+    # WORKFLOW-2B: `draft --plan-task ID` imports exactly one Auto plan task. A
+    # refusal here stops before either ticket model is called and before a
+    # ticket file is written; nothing selects another task implicitly.
+    plan_evidence = None
+    collect_fn = None
+    brief = args.brief
+    if getattr(args, "plan_task", None):
+        config_path = _config_path_for(args)
+        host_cfg = _host_config(config_path)
+        plan_path = _plan_path_for(repo, getattr(args, "plan", None))
+        source_commit = getattr(args, "base", None) or "HEAD"
+        prepared = plan_input.prepare_plan_task(
+            repo, source_commit, plan_path, args.plan_task, host_cfg,
+            config_path=config_path,
+        )
+        if not prepared.ok:
+            if prepared.refusal is not None:
+                refusal = prepared.refusal
+                print(f"draft: plan task {args.plan_task} refused: {refusal.reason}",
+                      file=sys.stderr)
+                return EXIT_FAILED if refusal.invalid_input else EXIT_NO_READY
+            evidence = prepared.evidence
+            print(
+                f"draft: plan task {args.plan_task} is not verified "
+                f"(Gate 1 = {evidence.gate1_outcome}: {evidence.gate1_reason}) — "
+                f"refusing to draft an unverified ticket; hold for review",
+                file=sys.stderr,
+            )
+            return EXIT_NO_READY
+        evidence = prepared.evidence
+        if evidence.gate1_outcome != "confirmed":
+            print(
+                f"draft: plan task {args.plan_task} is not verified "
+                f"(Gate 1 = {evidence.gate1_outcome}: {evidence.gate1_reason}) — "
+                f"refusing to draft an unverified ticket; hold for review",
+                file=sys.stderr,
+            )
+            return EXIT_NO_READY
+        plan_evidence = evidence
+        brief = "\n".join(
+            part for part in (
+                str(evidence.goal or "").strip(),
+                f"Task {evidence.task_id}: {evidence.title}",
+                str(evidence.instruction or "").strip(),
+                f"Acceptance check:\n{str(evidence.acceptance_check or '').strip()}",
+            ) if part
+        ) or f"Task {evidence.task_id}: {evidence.title}"
+        # The evidence already records the collect facts; skip the collect run.
+        collect_fn = lambda _repo: None
+
     # WORKFLOW-1: load the target's contract before any draft/review model call. A
     # malformed external profile refuses the draft; the host keeps its built-ins.
     try:
@@ -2776,14 +3140,16 @@ def cmd_draft(args: argparse.Namespace) -> int:
 
     try:
         result = draft.draft_ticket(
-            args.brief,
+            brief,
             repo=repo,
             config=config,
             round_no=args.round,
             out=args.out,
             llm_call=llm_call,
             review_call=review_call,
+            collect_fn=collect_fn,
             commit=True,
+            plan_evidence=plan_evidence,
         )
     except ValueError as exc:
         print(f"draft: {exc}", file=sys.stderr)
@@ -3012,12 +3378,27 @@ def _parser() -> argparse.ArgumentParser:
                           help="the git repo the brief is about (default: the current "
                                "directory); `--collect` runs there, epic-tasks/ is "
                                "written there, and the commit lands there")
-    drafting.add_argument("brief", metavar="BRIEF",
-                          help="the task in one line, verbatim — the brief is never "
-                               "rewritten into a different task")
+    brief_group = drafting.add_mutually_exclusive_group()
+    brief_group.add_argument("brief", nargs="?", metavar="BRIEF",
+                             help="the task in one line, verbatim — the brief is never "
+                                  "rewritten into a different task")
+    brief_group.add_argument("--plan-task", default=None, metavar="ID",
+                             help="import exactly one Auto plan task by id: resolve it "
+                                  "through `prepare_plan_task` with the host config, "
+                                  "build the brief from its goal/title/instruction/"
+                                  "acceptance check, and pass its verified evidence to "
+                                  "the author and the reviewer (mutually exclusive with "
+                                  "the brief)")
+    drafting.add_argument("--config", default=None, metavar="HOST_INI",
+                          help="the host agents.ini Auto settings are read from for "
+                               "`--plan-task` (default agents.ini in the current "
+                               "directory)")
+    drafting.add_argument("--plan", default=None, metavar="PATH",
+                          help="the Auto plan.json to read for `--plan-task` (default "
+                               "<target>/.agent/plan.json)")
     drafting.add_argument("--round", dest="round", type=int, default=None, metavar="NN",
                           help="the ticket number (default: the next free one in "
-                               "epic-tasks/)")
+                               "epic-tasks/")
     drafting.add_argument("--out", default=None, metavar="FILE",
                           help="where the ticket goes (default "
                                "epic-tasks/<NN>-<slug>.md, from the ticket's own title)")
@@ -3033,6 +3414,35 @@ def _parser() -> argparse.ArgumentParser:
                                "--target REPO` with every run flag this command was given")
     _run_options(drafting)
     drafting.set_defaults(func=cmd_draft)
+
+    plancheck = sub.add_parser(
+        "plan-check",
+        help="check readiness for importing one Auto plan task",
+        description="WORKFLOW-2B: read-only readiness for `draft --plan-task ID`. "
+                    "Without `--task` it inspects the plan locally and lists the "
+                    "eligible task ids with zero model calls; with `--task` it "
+                    "checks the local prerequisites and runs the one-task Gate 1 "
+                    "verification for exactly that id. Nothing is edited: no config, "
+                    "no checkpoints, no plan pruning, no remediation.",
+    )
+    plancheck.add_argument("--target", default=None, metavar="REPO_PATH",
+                           help="the git repo whose plan is checked (default: the "
+                                "current directory)")
+    plancheck.add_argument("--config", default=None, metavar="HOST_INI",
+                           help="the host agents.ini Auto settings are read from "
+                                "(default agents.ini in the current directory)")
+    plancheck.add_argument("--plan", default=None, metavar="PATH",
+                           help="the Auto plan.json to read (default "
+                                "<target>/.agent/plan.json)")
+    plancheck.add_argument("--task", default=None, metavar="ID",
+                           help="verify exactly this one task id; without it only "
+                                "local readiness is inspected and eligible ids are "
+                                "listed")
+    plancheck.add_argument("--base", default="HEAD",
+                           help="the source commit the citations are validated against "
+                                "(default HEAD)")
+    plancheck.set_defaults(func=cmd_plan_check)
+
     # WORKFLOW-2: the black-box pack commands live in interface_check and are
     # imported here so the parser can register them; nothing else runs at import.
     from tools.contest.interface_check import add_blackbox_command
