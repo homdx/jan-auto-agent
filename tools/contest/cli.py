@@ -3038,6 +3038,11 @@ def _parser() -> argparse.ArgumentParser:
     from tools.contest.interface_check import add_blackbox_command
 
     add_blackbox_command(sub)
+    # WORKFLOW-2A: the host-side observer is a standalone command with its own
+    # start/resume, redacted status and digest-bound approval subcommands.
+    from tools.contest.blackbox_observer import add_observer_command
+
+    add_observer_command(sub)
     return parser
 
 

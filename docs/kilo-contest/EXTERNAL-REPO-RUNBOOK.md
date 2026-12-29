@@ -332,3 +332,90 @@ kill, missing/invalid results, and environment secret/proxy filtering; it carrie
 the `port_bound_http_servers` xdist group.  New tests go in `tests/` and are
 tiered with `python3 scripts/sync_test_tiers.py`.  The Gate 1
 `contest-bench/harness/` is unchanged by this work.
+
+## The blinded black-box observer (WORKFLOW-2A)
+
+A contest round can return READY while other entrants are still working, and
+handing the black-box pack to a coding agent makes it gameable.  The host-side
+observer (`tools/contest/blackbox_observer.py`) prepares a contract-only pack
+after the first READY, freezes it behind independent review and a human
+approval, and then checks each immutable READY candidate while the contest
+continues.
+
+### Blinding
+
+- The contest log is tailed only for low-latency *wakeups*; the validated round
+  `state.json` is the sole source of truth.  A candidate SHA or READY status is
+  never derived from log text (`parse_contest_event` returns only a wakeup hint).
+- Authoring and review receive the approved ticket bytes, the Acceptance map,
+  the base public contract and the pinned profile only — never candidate names,
+  code, diffs, prompts, turns, per-agent logs, test output, scores or outcomes.
+- The bundle and approval live in a host-side private directory outside the
+  target, the round output and every candidate worktree.  If the configured
+  runtime cannot prove candidate tools are denied that directory, hidden
+  execution is refused as `NOT RUN` with the missing isolation named — file mode
+  bits alone are never treated as isolation when contestant processes share the
+  host UID.
+- No probe runs before a matching human approval of the exact reviewed pack
+  digest.  A candidate that reaches READY during authoring/review is queued and
+  checked as soon as approval completes.
+- Status reports reveal only the stage and stable digests — never pack source,
+  pack path, probe input or detailed output.
+
+### Durable state and resume
+
+The observer persists `observer.state.json` atomically under a lock with the
+stage (`WAITING_FOR_READY`, `DRAFTING`, `REVIEWING`, `AWAITING_APPROVAL`,
+`RUNNING`, `REWORKING`, `COMPLETE`, `NOT RUN`, `PACK REVIEW REQUIRED`) and the
+pinned round identity (target/common dir, round/leg/state path, ticket blob,
+base SHA, profile and Acceptance-map digests, pack digest, reviewer, approval
+actor/time, candidate SHA, result digest, rework attempt).  Resume reconciles
+the state and the atomic pack artifacts; duplicate log lines, truncation,
+rotation, a restart and an interruption at each transition resume idempotently.
+A changed ticket, base, profile, pack or candidate SHA refuses stale reuse.
+
+### Rework
+
+Only a reproducible approved `FAIL` mapped to an explicit Acceptance ID sends one
+sanitized rework prompt to that candidate; `ERROR`, `NOT RUN`, a timeout,
+malformed output and an ambiguous Acceptance mapping never blame the candidate.
+The message carries the Acceptance ID and a short public-contract mismatch
+summary, never probe source, pack path, secret inputs or raw artifact contents.
+The observer enqueues an idempotent request keyed by round, leg, agent, old SHA,
+pack digest and attempt; the contest runner revalidates the expected READY SHA
+and budget before dispatch, so a stale request or an unchanged SHA cannot
+trigger an endless retry.  A pack correction after a result creates a new digest
+that requires fresh review and approval and preserves the prior evidence.
+
+### Commands
+
+```bash
+# Start observation (drafts once, then waits for approval).
+python3 -m tools.contest observe start \
+  --target REPO --state contest-out/NN/state.json \
+  --observer-dir ~/.kilo-contest/blackbox-observer/NN \
+  --acceptance-map acceptance.json --roster contest.ini --log contest.log
+
+# Resume the same observer from its durable state.
+python3 -m tools.contest observe resume \
+  --target REPO --state contest-out/NN/state.json \
+  --observer-dir ~/.kilo-contest/blackbox-observer/NN \
+  --acceptance-map acceptance.json --roster contest.ini --log contest.log
+
+# Redacted status (stage and stable digests only).
+python3 -m tools.contest observe status \
+  --state ~/.kilo-contest/blackbox-observer/NN/observer.state.json --json
+
+# Submit the digest-bound human approval with an actor.
+python3 -m tools.contest observe approve \
+  --state ~/.kilo-contest/blackbox-observer/NN/observer.state.json \
+  --digest REVIEWED_PACK_SHA256 --actor "me|http://me/v1|me" --roster contest.ini
+```
+
+For `status` and `approve`, `--state` names `observer.state.json` or its
+containing private directory. For `start` and `resume`, `--state` names the
+contest round's `state.json`. `--observer-dir` must be outside the target and every candidate worktree; the
+observer refuses to start if the isolation runtime cannot prove candidate tools
+are denied it.  A missing observer configuration is `NOT RUN` and is visible to
+the workflow that calls it.  All observer/privacy/rework tests use injected fake
+models, contest events and probe runners; no real provider call is required.

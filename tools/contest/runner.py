@@ -213,7 +213,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from tools.backoff import save_state
 from tools.contest import context_memory
@@ -1960,6 +1960,114 @@ class RoundState:
             "last_reason": run.last_reason(),
             "test_wait": run.test_wait(),
         } for run in self.agents]
+
+
+# ---------------------------------------------------------------------------
+# WORKFLOW-2A: the observer's rework queue.
+# ---------------------------------------------------------------------------
+
+def _rework_key(request: dict) -> tuple:
+    """The idempotency key: round, leg, agent, old SHA, pack digest, attempt.
+
+    A stale request or an unchanged SHA cannot trigger an endless retry because
+    the key includes the exact old SHA the request was written against and the
+    attempt number; a request whose SHA has moved no longer matches the live
+    READY state and is dropped by validation.
+    """
+    return (request.get("round"), request.get("leg"), request.get("agent"),
+            request.get("old_sha"), request.get("pack_digest"),
+            request.get("attempt"))
+
+
+def _read_rework_queue(path: Path) -> dict:
+    try:
+        if not Path(path).is_file():
+            return {"version": 1, "requests": []}
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — a broken queue degrades to empty
+        _log.warning("could not read rework queue %s: %s", path, exc)
+        return {"version": 1, "requests": []}
+    if not isinstance(data, dict) or not isinstance(data.get("requests"), list):
+        return {"version": 1, "requests": []}
+    return data
+
+
+def validate_blackbox_rework(request: Mapping, state: "RoundState", budget: int = 1,
+                             expected_digest: str = "") -> tuple[bool, str]:
+    """Recheck a rework request against the live READY state and budget.
+
+    The contest runner owns all round-state writes and must recheck the expected
+    READY SHA and the rework budget before dispatch, so the observer's intent can
+    never be dispatched against a candidate whose SHA has already moved or whose
+    budget is spent.  Returns ``(ok, reason)``.
+    """
+    if not isinstance(request, Mapping):
+        return False, "malformed rework request"
+    agent = request.get("agent")
+    old_sha = request.get("old_sha")
+    attempt = request.get("attempt")
+    if not agent or not old_sha:
+        return False, "rework request is missing agent or old SHA"
+    if not isinstance(attempt, int) or attempt < 1:
+        return False, "rework request has no valid attempt"
+    if attempt > budget:
+        return False, f"rework attempt {attempt} exceeds budget {budget}"
+    if expected_digest and request.get("pack_digest") != expected_digest:
+        return False, "pack digest changed since the request was written"
+    run = next((r for r in state.agents if r.agent.name == agent), None)
+    if run is None:
+        return False, f"agent {agent!r} is not in the round"
+    if run.state is not AgentState.READY:
+        return False, f"agent {agent!r} is {run.state.value}, not READY"
+    if run.commit != old_sha:
+        return False, f"agent {agent!r} SHA moved {old_sha!r} -> {run.commit!r}"
+    return True, ""
+
+
+class RunnerReworkQueue:
+    """The observer's idempotent, digest-bound rework queue.
+
+    Lives beside the round state (never inside a candidate worktree).  The
+    observer only *records intent* here; the runner's targeted rework path
+    (workflow 329) drains and dispatches after revalidating the READY SHA and
+    budget.  Duplicate events never repeat a completed request because a request
+    is keyed by round, leg, agent, old SHA, digest and attempt.
+    """
+
+    def __init__(self, path, *, budget: int = 1):
+        self.path = Path(path)
+        self.budget = int(budget)
+
+    def enqueue(self, request: Mapping, state: "RoundState | None" = None):
+        """Record one request idempotently.  Returns the stored request."""
+        request = dict(request)
+        request.setdefault("round", state.round_no if state is not None else 0)
+        if state is not None and request.get("leg") is None:
+            request["leg"] = state.leg
+        key = _rework_key(request)
+        if state is not None:
+            ok, reason = validate_blackbox_rework(
+                request, state, self.budget, expected_digest=request.get("pack_digest", ""))
+            if not ok:
+                raise ValueError(f"rework refused: {reason}")
+        data = _read_rework_queue(self.path)
+        for existing in data["requests"]:
+            if _rework_key(existing) == key:
+                return existing
+        data["requests"].append(request)
+        save_state(data, self.path)
+        return request
+
+    def drain(self, state: "RoundState", *, expected_digest: str = ""):
+        """The requests still valid against the live READY state and budget."""
+        data = _read_rework_queue(self.path)
+        valid = []
+        for request in data["requests"]:
+            ok, _reason = validate_blackbox_rework(
+                request, state, self.budget, expected_digest)
+            if ok:
+                valid.append(request)
+        return valid
 
 
 # The prompt
