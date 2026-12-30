@@ -25,6 +25,7 @@ required pack being executed without an approval that pins its inputs.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -1118,6 +1119,7 @@ def review_pack(source, reviewer_call, *, ticket=None, acceptance_ids=None,
         {aid for probe in pack.probes for check in probe.checks
          for aid in check.acceptance_ids})
     sources = probe_sources(bundle) if bundle is not None else None
+    _reject_private_test_imports(sources)
     prompt = build_review_prompt(ticket_text, ids, pack, sources,
                                 collect_context=collect_context)
     if isinstance(acceptance_ids, Mapping):
@@ -1141,6 +1143,35 @@ def review_pack(source, reviewer_call, *, ticket=None, acceptance_ids=None,
     elif bundle is not None:
         write_review(bundle / REVIEW_FILE, result)
     return result
+
+
+def _reject_private_test_imports(sources):
+    """Keep black-box probes on public interfaces, not the target's test suite.
+
+    The model reviewer also checks this boundary, but this simple deterministic
+    guard catches direct Python imports such as ``tests.test_foo`` even when a
+    reviewer overlooks them. Probe code remains in its own bundle.
+    """
+    for path, text in (sources or {}).items():
+        if not path.endswith(".py"):
+            continue
+        try:
+            tree = ast.parse(text, filename=path)
+        except SyntaxError:
+            # Syntax and behavior are checked by the pack runner after approval.
+            continue
+        for node in ast.walk(tree):
+            module = None
+            if isinstance(node, ast.Import):
+                names = [item.name for item in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            for name in names:
+                if name == "tests" or name.startswith("tests."):
+                    raise PackError(
+                        f"probe source {path!r} imports private test module {name!r}")
 
 
 def _review_verdict_parts(payload, pack):
@@ -1217,17 +1248,27 @@ def build_review_prompt(ticket_text, acceptance_ids, pack, probe_sources=None,
     if collect_context:
         lines.extend([
             _collect_section(collect_context),
+            "Use this verified map to locate architecture-relevant modules, public "
+            "functions/classes, dependencies and nearby test areas. Treat it as a "
+            "navigation aid; derive assertions from the accepted ticket and public "
+            "contract, and exercise behavior through the public interface.",
             "",
         ])
     lines.extend([
-        "Verify that all probe sources are under probes/, read CANDIDATE_ROOT, "
-        "and write version 1 JSON to RESULT_FILE with matching probe_id and checks "
-        "containing exactly id, status (PASS or FAIL), and string detail. "
-        "Require exit zero even for check failures.",
+        "Review statically; do not execute the probe or candidate code. Candidate "
+        "code and CANDIDATE_ROOT are not provided to this review session. Check that "
+        "every probe source is under probes/ and that, when the probe later runs, it "
+        "reads candidate files only through the supplied CANDIDATE_ROOT. Verify that "
+        "the probe is designed to write version 1 JSON to RESULT_FILE with matching "
+        "probe_id and checks containing exactly id, status (PASS or FAIL), and string "
+        "detail, and exits zero even when checks fail.",
         "## Answer",
         "",
         'Reply with one JSON object: {"verdict": "approve" | "revise", '
         '"findings": ["..."], "covered_acceptance_ids": ["..."]}.',
+        "Use an empty findings array when verdict is approve. Findings are only "
+        "concrete blocking defects that require revision; do not put positive evidence, "
+        "coverage summaries or protocol descriptions in findings.",
         "Approve only when every referenced Acceptance ID is covered, every probe's",
         "expectation is testable public behavior, and no probe depends on private",
         "candidate internals. A revise must name what is wrong.",
@@ -1388,6 +1429,9 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
     if collect_context:
         lines.extend([
             _collect_section(collect_context),
+            "Use this verified map to check that probe paths and claimed public "
+            "symbols fit the target architecture. It is structural context only; "
+            "do not infer unprovided runtime behavior from it.",
             "",
         ])
     lines.extend([
@@ -1407,6 +1451,28 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
         "argv is an executable plus arguments, not a shell string. Every check must "
         "state observable public behavior and the Acceptance IDs it covers. "
         "Put any probe source the argv names under \"sources\" with its bundle-relative path.",
+    ])
+    return "\n".join(lines)
+
+
+def build_revision_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
+                          pack, probe_sources, findings, *, pack_id=None,
+                          collect_context=None):
+    """Ask the original author to revise only its pack using reviewer findings."""
+    prompt = build_draft_prompt(
+        ticket_text, acceptance_ids, contract_text, profile_text, pack_id=pack_id,
+        collect_context=collect_context)
+    lines = [prompt, "", "## Reviewer findings to fix", ""]
+    lines.extend(f"- {str(item).strip()}" for item in findings if str(item).strip())
+    lines.extend(["", "## Previous pack", "", "```json",
+                  canonical_json(pack.to_dict()), "```", "",
+                  "## Previous probe sources", ""])
+    for path in sorted(probe_sources):
+        lines.extend([f"### {path}", "```", probe_sources[path].rstrip("\n"), "```", ""])
+    lines.extend([
+        "Revise the pack and its probe source to address every blocking finding. "
+        "Return one complete version-1 pack JSON object with all source files included. "
+        "Do not access candidate worktrees, contest logs, candidate outputs or hidden results.",
     ])
     return "\n".join(lines)
 

@@ -865,6 +865,19 @@ def test_exported_key_sets_match_the_dataclass():
         "agents", "gate_settings", "openrouter_settings", "draft_settings", "draft_review_settings",
         "workflow_endpoints",  # Runtime snapshot only, never configurable in contest.ini.
     }
+
+
+def test_blackbox_revision_limits_have_bounded_defaults_and_config(tmp_path):
+    cfg = load_roster(write_ini(tmp_path, add_to_contest(
+        MINIMAL, "blackbox_observer_enabled = true\n"
+        "blackbox_author_max_attempts = 2\n"
+        "blackbox_author_deadline_sec = 1200")))
+    assert cfg.blackbox_observer_enabled is True
+    assert cfg.blackbox_author_max_attempts == 2
+    assert cfg.blackbox_author_deadline_sec == 1200
+    defaults = load_roster(write_ini(tmp_path, MINIMAL, name="default.ini"))
+    assert defaults.blackbox_author_max_attempts == 3
+    assert defaults.blackbox_author_deadline_sec == 1500
     assert set(AGENT_KEYS) == {"model", "kilo_agent", "variant"}
     assert AGENT_SECTION_PREFIX == "contest.agent."
 

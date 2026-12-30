@@ -160,6 +160,8 @@ CONTEST_KEYS = (
     "draft_review_llm_profile",
     "blackbox_review_llm_profile",
     "blackbox_observer_enabled",
+    "blackbox_author_max_attempts",
+    "blackbox_author_deadline_sec",
     "draft_map_budget",
     "draft_review_rounds",
 )
@@ -506,6 +508,10 @@ class ContestConfig:
     #: WORKFLOW-2C: opt-in automatic blinded black-box observer flow. Absent
     #: or malformed means off, preserving today's single-pack observer.
     blackbox_observer_enabled: bool = False
+    #: WORKFLOW-2C: total author submissions per pack, including the first one.
+    blackbox_author_max_attempts: int = 3
+    #: WORKFLOW-2C: wall-clock budget for author/reviewer/revision per pack.
+    blackbox_author_deadline_sec: float = 1500.0
     # Workflow-only runtime binding. Never read credentials from round state.
     workflow_endpoints: dict | None = None
     #: Character budget for each collect map in the draft prompt; an operator setting (KC-79).
@@ -947,6 +953,13 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
     #: Fail-open on purpose: a typo keeps the automatic flow off rather than
     #: raising into contest intake.
     blackbox_observer_enabled = flag("blackbox_observer_enabled", False)
+    blackbox_author_max_attempts = safe_getint(
+        parser, "contest", "blackbox_author_max_attempts", fallback=3)
+    if blackbox_author_max_attempts < 1:
+        blackbox_author_max_attempts = 3
+    blackbox_author_deadline_sec = seconds("blackbox_author_deadline_sec", 1500.0)
+    if blackbox_author_deadline_sec <= 0:
+        blackbox_author_deadline_sec = 1500.0
 
     return ContestConfig(
         kilo_bin=scalar("kilo_bin", "auto"),
@@ -1033,6 +1046,8 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
         draft_review_rounds=draft_review_rounds,
         blackbox_review_llm_profile=blackbox_review_profile,
         blackbox_observer_enabled=blackbox_observer_enabled,
+        blackbox_author_max_attempts=blackbox_author_max_attempts,
+        blackbox_author_deadline_sec=blackbox_author_deadline_sec,
     )
 
 

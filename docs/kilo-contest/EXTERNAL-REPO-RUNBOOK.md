@@ -383,9 +383,11 @@ continues.
 - The contest log is tailed only for low-latency *wakeups*; the validated round
   `state.json` is the sole source of truth.  A candidate SHA or READY status is
   never derived from log text (`parse_contest_event` returns only a wakeup hint).
-- Authoring and review receive the approved ticket bytes, the Acceptance map,
-  the base public contract and the pinned profile only — never candidate names,
-  code, diffs, prompts, turns, per-agent logs, test output, scores or outcomes.
+- Authoring and review receive the approved ticket bytes, Acceptance map, base
+  public contract, pinned profile, sanitized Collect facts and bounded excerpts
+  of ticket-listed implementation files from the pinned base. They never receive
+  candidate names, candidate worktrees/diffs, prompts, turns, per-agent logs,
+  test output, scores or outcomes.
 - The bundle and approval live in a host-side private directory outside the
   target, the round output and every candidate worktree.  If the configured
   runtime cannot prove candidate tools are denied that directory, hidden
@@ -407,6 +409,10 @@ overrides in the adjacent `contest.local.ini`. The two model identities must
 differ and the reviewer must be independent of all entrant routes. See the
 327 instructions above for Kilo endpoints. The CLI reads the host roster,
 so a model set only in `agents.ini` needs a corresponding roster profile.
+The optional revision controls default to `blackbox_author_max_attempts = 3`
+(initial submission plus at most two revisions) and
+`blackbox_author_deadline_sec = 1500` (25 minutes per pack, including review
+and revisions). Set attempts to `1` for one submission with no author rework.
 
 Pass a trusted host executable as `--isolation-check`. This is a verifier of
 an **existing runtime boundary**. It does not create a sandbox. The verifier
@@ -484,6 +490,13 @@ python3 -m tools.contest observe approve \
   --digest REVIEWED_PACK_SHA256 --actor "me|http://me/v1|me" --roster contest.ini
 ```
 
+For a round that has already ended, `observe start` or `resume` may use
+`--terminal-review-only` to let the configured Kilo author and reviewer prepare
+the pack without an isolation verifier. This is only allowed when every run is
+terminal and at least one candidate is READY. It never allows hidden probe
+execution; that still requires the host isolation verifier and a matching human
+approval. The option is for manual pack preparation and review.
+
 For `status` and `approve`, `--state` names `observer.state.json` or its
 containing private directory. For `start` and `resume`, `--state` names the
 contest round's `state.json`. `--observer-dir` must be outside the target and every candidate worktree; the
@@ -509,20 +522,30 @@ uses the resolved entrant routes from the actual `contest run --models ...`
 (invoke `observe start` with the same `--models/--provider/--variant`, or the
 roster when `--models` was omitted), not a separate credential source.
 
-* **Authors.** One fresh, isolated Kilo session per distinct route
+* **Authors.** One fresh Kilo session per distinct route
   (`provider`, normalized endpoint, model ID, selected variant); duplicate
   identical slots collapse, variants stay separate routes but one model family.
-  Each author gets the same contract-only input — accepted ticket, ordered
-  Acceptance IDs, pinned target profile, public interface and the sanitized,
-  digest-pinned Collect context — in a private scratch with its own output. No
-  candidate names, source/diffs, prompts, turns, test output, outcomes or
-  worktree paths are included.
+  Each author gets the accepted ticket, ordered Acceptance IDs, pinned profile,
+  public contract, sanitized Collect context and bounded excerpts from safe
+  ticket-listed files at the pinned base. The Kilo workspace contains read-only
+  copies of those files and `collect-context.md`; only those paths are readable.
+  The author returns pack JSON including source code in its final answer; the
+  host saves it into the private bundle. Candidate files, outputs and worktrees
+  remain unavailable.
 * **Review.** Families are first-seen `(provider, endpoint, model)`; variants
   and duplicate slots do not create a family. Family A reviews packs from B,
-  B reviews C, and the last family reviews A, in fresh read-only sessions.
-  A same-family reviewer is refused. Fewer than two families means the whole
-  automatic flow is `NOT RUN` before any Kilo/model/probe call — there is no
-  author-self-review or fixed-reviewer fallback.
+  B reviews C, and the last family reviews A, in fresh read-only sessions. The
+  reviewer gets the same pinned-base project/Collect context plus the pack and
+  probe source; candidate worktrees and outcomes remain unavailable. A
+  same-family reviewer is refused. Fewer than two families means the automatic
+  flow is `NOT RUN` before any Kilo/model/probe call.
+* **Bounded revision.** A reviewer `revise` sends its blocking findings to that
+  pack's original author. The author may submit at most three versions total
+  (initial plus two revisions), within a 25-minute per-pack wall-clock budget.
+  Every new version gets a new digest and must be reviewed again. Timeout,
+  provider outage and malformed reviewer output stop at `PACK REVIEW REQUIRED`;
+  they do not trigger repeated revisions. Both limits are configurable with
+  `blackbox_author_max_attempts` and `blackbox_author_deadline_sec`.
 * **Collect.** The observer reads the configured `[collect] dir` for the pinned
   base SHA. Missing, stale, malformed or mismatched Collect is `NOT RUN` before
   any session or probe. Only structural module/test/risk facts are copied:

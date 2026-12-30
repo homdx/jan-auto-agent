@@ -11,10 +11,10 @@ The observer is deliberately *blinded*:
 - The contest log is tailed only for low-latency *wakeups*; the validated round
   ``state.json`` is the sole source of truth.  A candidate SHA or READY status is
   never derived from log text alone.
-- Authoring and review receive the approved ticket bytes, the ordered Acceptance
-  map, the base public contract and the pinned target profile only — never
-  candidate names, code, diffs, prompts, turns, per-agent logs, test output,
-  scores or outcomes.
+- Authoring and review receive the approved ticket, ordered Acceptance map,
+  pinned base contract/profile, sanitized Collect facts and bounded excerpts of
+  ticket-listed base files — never candidate worktrees, diffs, prompts, turns,
+  per-agent logs, test output, scores or outcomes.
 - The bundle and approval live behind the host-side agent-tool boundary, outside
   the target, the round output and every candidate worktree.  If the configured
   runtime cannot prove candidate tools are denied access to that private bundle,
@@ -1024,6 +1024,13 @@ class ObserverInputs:
     #: *entrant_routes* is an alias for callers using that name.
     routes: Any = None
     entrant_routes: Any = None
+    #: Explicit post-round author/review mode. It is allowed only after every
+    #: entrant is terminal and never authorizes hidden probe execution.
+    terminal_review_only: bool = False
+    #: Maximum total author submissions per pack, counting the first draft.
+    blackbox_author_max_attempts: int = 3
+    #: Shared wall-clock budget for author, reviewer and author revisions per pack.
+    blackbox_author_deadline_sec: float = 1500.0
     #: A ContestBackend (or factory) for isolated Kilo author/reviewer
     #: sessions. When absent, injected text callables are used.
     backend: Any = None
@@ -1175,7 +1182,8 @@ class BlackBoxObserver:
                     return self._advance(snapshot)
                 except Exception as exc:
                     self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
-                                    reason=f"observer operation failed ({type(exc).__name__})")
+                                    reason=(f"observer operation failed ({type(exc).__name__}): "
+                                            f"{str(exc)[:240]}"))
         except Exception as exc:
             self._state.stage = STAGE_NOT_RUN
             self._state.reason = f"observer preflight refused ({type(exc).__name__})"
@@ -1208,8 +1216,14 @@ class BlackBoxObserver:
             self._save()
             return state
 
-        if state.stage != STAGE_WAITING and not self._isolated(round_state):
-            return state
+        if state.stage != STAGE_WAITING:
+            review_stage = state.stage in (STAGE_DRAFTING, STAGE_REVIEWING,
+                                           STAGE_AWAITING_APPROVAL)
+            if review_stage and self.inputs.terminal_review_only:
+                if not self._author_review_clearance(round_state):
+                    return state
+            elif not self._isolated(round_state):
+                return state
         if state.routes_digest and not self._auto_enabled():
             raise ic.ApprovalError("automatic observation must resume in the same mode")
         if self._auto_enabled():
@@ -1291,7 +1305,7 @@ class BlackBoxObserver:
             return
         # First READY: begin authoring.  The pack inputs come only from the
         # approved ticket blob, Acceptance map, base contract and profile.
-        if not self._isolated(round_state):
+        if not self._author_review_clearance(round_state):
             return
         self._set_stage(STAGE_DRAFTING)
         self._draft(round_state)
@@ -1304,6 +1318,38 @@ class BlackBoxObserver:
         if not ok:
             self._set_stage(STAGE_NOT_RUN, reason="hidden execution refused: " + reason)
         return ok
+
+    def _terminal_review_only_ready(self, round_state) -> bool:
+        """Whether an operator explicitly requested review after the round closed."""
+        runs = list(getattr(round_state, "agents", ()) or ())
+        return (self.inputs.terminal_review_only and bool(runs)
+                and all(getattr(run, "terminal", False) for run in runs)
+                and any(getattr(run.state, "value", "") == "READY" for run in runs))
+
+    def _author_review_clearance(self, round_state) -> bool:
+        """Allow drafting/review after all contestant turns ended, never probes.
+
+        This mode is explicit and post-round only. It does not claim process
+        isolation: the generated pack stays unapproved for execution until a
+        real host isolation verifier is supplied on a later resume.
+        """
+        ok, reason = check_isolation(self.state_dir, self._candidate_paths(round_state),
+                                     self.inputs.isolation)
+        if ok:
+            self._state.isolated = True
+            self._state.isolation_reason = reason
+            return True
+        if self._terminal_review_only_ready(round_state):
+            self._state.isolated = False
+            self._state.isolation_reason = reason
+            self._state.reason = (
+                "terminal-round review-only mode: Kilo author/reviewer may prepare "
+                "packs for manual inspection; hidden probes remain blocked until "
+                "a host isolation verifier is configured")
+            self._save()
+            return True
+        self._set_stage(STAGE_NOT_RUN, reason="hidden execution refused: " + reason)
+        return False
 
     def _draft(self, round_state):
         if self._state.pack_digest:
@@ -1596,17 +1642,89 @@ class BlackBoxObserver:
             target=self.inputs.target,
             budget=getattr(self.inputs, "collect_budget_chars", DEFAULT_COLLECT_BUDGET),
             mentions=[ticket_text, contract_text])
+        project_sources = self._ticket_project_sources(ticket_text)
+        self._pinned_project_sources = project_sources
+        context += "\n\n" + self._ticket_project_context(project_sources)
         self._auto_context_cache = context
         return context
+
+    def _ticket_project_sources(self, ticket_text: str) -> dict:
+        """Read bounded, non-test source files from the exact pinned base."""
+        paths = []
+        for line in ticket_text.splitlines():
+            if not re.match(r"^\s*\*\*File:\*\*", line, flags=re.IGNORECASE):
+                continue
+            for value in re.findall(r"`([^`]+)`", line):
+                path = PurePosixPath(value.strip())
+                if (path.is_absolute() or ".." in path.parts or not path.parts
+                        or any(part.lower() in {"tests", "tests_bugfix", ".smoke_tests",
+                                                ".regression_tests"} for part in path.parts)
+                        or any(word in value.lower() for word in
+                               (".env", "credential", "secret", "agents.ini", "contest.ini"))):
+                    continue
+                normalized = path.as_posix()
+                if normalized not in paths:
+                    paths.append(normalized)
+        sources = {}
+        remaining = 12000
+        for path in paths[:5]:
+            try:
+                result = subprocess.run(
+                    ["git", "show", f"{self._state.base_sha}:{path}"],
+                    cwd=self.inputs.target, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, timeout=5,
+                    env=ic._minimal_env({}, False), check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if result.returncode:
+                continue
+            text = result.stdout.decode("utf-8", "replace")[:remaining]
+            text = re.sub(
+                r"(?i)(api[_-]?key|token|password|secret|authorization)(\s*[:=]\s*)"
+                r"([^\s,#]+)", r"\1\2[REDACTED]", text)
+            if not text.strip():
+                continue
+            sources[path] = text.rstrip()
+            remaining -= len(text)
+            if remaining <= 0:
+                break
+        return sources
+
+    @staticmethod
+    def _ticket_project_context(sources: Mapping[str, str]) -> str:
+        """Render exact pinned source excerpts for the model prompts."""
+        if not sources:
+            return ("## Pinned base project file excerpts\n"
+                    "No readable safe source files were found.")
+        excerpts = [f"### {path}\n```\n{text}\n```" for path, text in sources.items()]
+        return ("## Pinned base project file excerpts (read-only, ticket-listed; tests excluded)\n"
+                + "\n\n".join(excerpts))
+
+    def _prepare_model_workspace(self, scratch: Path, collect_context: str) -> None:
+        """Expose only pinned read-only project/Collect copies inside Kilo scratch."""
+        sources = getattr(self, "_pinned_project_sources", {}) or {}
+        root = scratch / "project"
+        for rel, text in sources.items():
+            path = PurePosixPath(rel)
+            if path.is_absolute() or ".." in path.parts:
+                continue
+            destination = root.joinpath(*path.parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                destination.chmod(0o600)
+            destination.write_text(text, encoding="utf-8")
+            destination.chmod(0o400)
+        collect_file = scratch / "collect-context.md"
+        if collect_file.exists():
+            collect_file.chmod(0o600)
+        collect_file.write_text(collect_context, encoding="utf-8")
+        collect_file.chmod(0o400)
 
     def _auto_preflight(self, round_state, *, advance=True) -> bool:
         """Verify every precondition before any model or probe call: routes,
         at least two independent families, and Collect for the pinned base."""
         try:
-            ok, reason = check_isolation(self.state_dir, self._candidate_paths(round_state),
-                                        self.inputs.isolation)
-            if not ok:
-                self._set_stage(STAGE_NOT_RUN, reason="hidden execution refused: " + reason)
+            if not self._author_review_clearance(round_state):
                 return False
             routes = self._auto_routes()
             families = []
@@ -1671,11 +1789,16 @@ class BlackBoxObserver:
         reply or an interrupted turn raises, never a synthesized pack.
         """
         scratch.mkdir(parents=True, exist_ok=True)
-        # A Kilo agent works in its workspace, so make the reply location
-        # explicit and relative: the same instruction for every author keeps
-        # the prompt byte-identical across routes (only the workspace differs).
-        session_prompt = (prompt + "\n\nWrite the complete JSON object to the file "
-                          "reply.json in your workspace and finish; do not print it.")
+        self._prepare_model_workspace(
+            scratch, getattr(self, "_auto_context_cache", "") or "")
+        # Kilo server versions normalize edit paths differently. Keep packs out
+        # of model-written files: models return strict JSON as final text, then
+        # the host persists that reply after the turn is idle.
+        session_prompt = (prompt + "\n\nRead-only workspace context is available under "
+                          "project/ (ticket-listed pinned-base source files) and in "
+                          "collect-context.md. Use it when needed. Return the complete "
+                          "JSON object as your final assistant response only. Do not "
+                          "edit or create files, and do not wrap JSON in Markdown fences.")
         input_path = scratch / "input.txt"
         input_path.write_text(session_prompt, encoding="utf-8")
         output_path = scratch / "reply.json"
@@ -1684,8 +1807,21 @@ class BlackBoxObserver:
         timeout = timeout if timeout is not None else max(60.0, 300.0 * self.inputs.timeout_scale)
         rules = [
             {"permission": "*", "pattern": "*", "action": "deny"},
-            {"permission": "edit", "pattern": "reply.json", "action": "allow"},
-            {"permission": "edit", "pattern": str(output_path.resolve()), "action": "allow"},
+            {"permission": "read", "pattern": "project/**", "action": "allow"},
+            {"permission": "list", "pattern": "project/**", "action": "allow"},
+            {"permission": "glob", "pattern": "project/**", "action": "allow"},
+            {"permission": "grep", "pattern": "project/**", "action": "allow"},
+            {"permission": "read", "pattern": "collect-context.md", "action": "allow"},
+            {"permission": "read", "pattern": str((scratch / "project").resolve()) + "/**",
+             "action": "allow"},
+            {"permission": "list", "pattern": str((scratch / "project").resolve()) + "/**",
+             "action": "allow"},
+            {"permission": "glob", "pattern": str((scratch / "project").resolve()) + "/**",
+             "action": "allow"},
+            {"permission": "grep", "pattern": str((scratch / "project").resolve()) + "/**",
+             "action": "allow"},
+            {"permission": "read", "pattern": str((scratch / "collect-context.md").resolve()),
+             "action": "allow"},
             # The session's workspace is private; anything outside it is denied.
             {"permission": "external_directory", "pattern": "*", "action": "deny"},
         ]
@@ -1695,6 +1831,7 @@ class BlackBoxObserver:
             session = backend.create_session(
                 route.provider_id, route.model_id, rules=rules,
                 title=f"blackbox-{role}-{ic.sha256_bytes(ic.canonical_bytes(prompt))[:12]}",
+                agent="ask",
                 variant=route.variant)
             meta = {"session_id": getattr(session, "id", ""), "role": role,
                     "route": route.to_dict(), "input_digest":
@@ -1710,6 +1847,22 @@ class BlackBoxObserver:
             if not output_path.is_file():
                 # Some backends expose the reply on the idle result.
                 reply = getattr(result, "reply", None) or getattr(result, "text", None)
+                if not isinstance(reply, str) or not reply.strip():
+                    last_text = getattr(backend, "last_assistant_text", None)
+                    if callable(last_text):
+                        reply = last_text(session)
+                if not isinstance(reply, str) or not reply.strip():
+                    messages = getattr(backend, "messages", None)
+                    if callable(messages):
+                        for message in reversed(messages(session) or []):
+                            info = message.get("info") if isinstance(message, dict) else None
+                            if not isinstance(info, dict) or info.get("role") != "assistant":
+                                continue
+                            parts = message.get("parts") or []
+                            reply = " ".join(
+                                part.get("text", "") for part in parts
+                                if isinstance(part, dict) and part.get("type") == "text")
+                            break
                 if not isinstance(reply, str) or not reply.strip():
                     raise ic.PackError(f"{role} session produced no pack reply")
                 output_path.write_text(reply, encoding="utf-8")
@@ -1773,9 +1926,13 @@ class BlackBoxObserver:
             collect_context=context)
         scratch = self.state_dir / "authors" / pack_id
         scratch.mkdir(parents=True, exist_ok=True)
+        started_at = time.time()
+        deadline_at = started_at + max(1.0, float(self.inputs.blackbox_author_deadline_sec))
         backend = self._backend_for(scratch)
         if backend is not None:
-            reply, meta = self._run_session(route, prompt, scratch, backend=backend, role="author")
+            reply, meta = self._run_session(
+                route, prompt, scratch, backend=backend, role="author",
+                timeout=self._remaining_pack_seconds(deadline_at))
         else:
             if self.inputs.author_call is None:
                 raise ic.PackError("missing author callable: no pack can be drafted")
@@ -1800,6 +1957,9 @@ class BlackBoxObserver:
             "input_digest": meta.get("input_digest", ""),
             "output_digest": meta.get("output_digest", ""),
             "status": "authored", "created_at": time.time(),
+            "author_started_at": started_at,
+            "author_deadline_at": deadline_at,
+            "author_attempts": 1,
             "approved_at": "", "approval_digest": "", "reviewer": "",
             "review_digest": "",
         }
@@ -1808,7 +1968,84 @@ class BlackBoxObserver:
         self._state.pack_path = str(bundle)
         return entry
 
-    def _review_pack(self, entry: dict, context: str) -> dict:
+    def _remaining_pack_seconds(self, deadline_at) -> float:
+        remaining = float(deadline_at) - time.time()
+        if remaining <= 0:
+            raise ic.PackError("black-box author/review deadline exhausted")
+        per_session = max(60.0, 300.0 * self.inputs.timeout_scale)
+        return min(per_session, remaining)
+
+    def _revise_pack(self, key: str, entry: dict, review, context: str) -> dict:
+        """Send bounded reviewer findings back to the same author route."""
+        attempts = int(entry.get("author_attempts", 1))
+        if attempts >= max(1, self.inputs.blackbox_author_max_attempts):
+            raise ic.PackError(
+                f"black-box author reached {attempts} submissions; revision limit exhausted")
+        deadline_at = float(entry.get("author_deadline_at") or 0)
+        timeout = self._remaining_pack_seconds(deadline_at)
+        route = _route_from_value(entry.get("route"))
+        old_bundle = Path(entry["path"])
+        old_pack = ic.load_pack(old_bundle)
+        ids = self._acceptance_ids()
+        ticket_bytes = self._ticket_blob_bytes()
+        ticket_text = bytes(ticket_bytes).decode("utf-8")
+        profile = self.inputs.profile
+        if isinstance(profile, ic.TargetProfile):
+            profile_text = ic.canonical_json({
+                "path": profile.path, "sha256": profile.sha256, "mode": profile.mode,
+                "test_roots": list(profile.test_roots),
+                "cross_mode": profile.cross_mode,
+                "full_test_command": list(profile.full_test_command),
+                "selected_test_command": list(profile.selected()),
+            })
+        elif isinstance(profile, Mapping):
+            profile_text = ic.canonical_json(profile)
+        else:
+            profile_text = ""
+        prompt = ic.build_revision_prompt(
+            ticket_text, ids, str(self.inputs.contract or ""), profile_text,
+            old_pack, ic.probe_sources(old_bundle), review.findings,
+            pack_id=old_pack.pack_id, collect_context=context)
+        scratch = self.state_dir / "authors" / old_pack.pack_id / f"attempt-{attempts + 1}"
+        scratch.mkdir(parents=True, exist_ok=True)
+        backend = self._backend_for(scratch)
+        if backend is not None:
+            reply, meta = self._run_session(
+                route, prompt, scratch, backend=backend, role="author", timeout=timeout)
+        else:
+            if self.inputs.author_call is None:
+                raise ic.PackError("missing author callable: pack revision cannot run")
+            ask = self._model_call("author", self.inputs.author_call)
+            reply = ask(prompt)
+            meta = {"input_digest": ic.sha256_bytes(ic.canonical_bytes(prompt)),
+                    "output_digest": ic.sha256_bytes(ic.canonical_bytes(reply)),
+                    "session_id": ""}
+        bundle = self.state_dir / "bundles" / f"{old_pack.pack_id}-attempt-{attempts + 1}"
+        draft = ic.draft_pack(
+            ticket_bytes, acceptance_ids=ids, contract=self.inputs.contract,
+            profile=self.inputs.profile, llm_call=lambda _prompt: reply, out=bundle,
+            pack_id=old_pack.pack_id, base_sha=self._state.base_sha,
+            ticket_sha=self._state.ticket_blob_sha256,
+            target_profile_sha256=self._state.profile_sha256,
+            collect_context=context)
+        ic.require_acceptance_ids(ic.load_pack(draft.bundle), ids)
+        entry.update({
+            "path": str(draft.bundle), "digest": ic.pack_content_hash(draft.bundle),
+            "status": "authored", "author_attempts": attempts + 1,
+            "author_session": meta.get("session_id", ""),
+            "input_digest": meta.get("input_digest", ""),
+            "output_digest": meta.get("output_digest", ""),
+            "reviewer": "", "review_session": "", "review_digest": "",
+            "review_input_digest": "", "review_output_digest": "",
+            "reviewed_at": 0, "approval_digest": "", "approved_at": "",
+        })
+        self._state.packs[key] = entry
+        self._state.pack_digest = entry["digest"]
+        self._state.pack_path = str(draft.bundle)
+        self._save()
+        return entry
+
+    def _review_pack(self, key: str, entry: dict, context: str):
         """Peer-review one pack with the assigned family's fresh read-only session.
 
         A reviewer in the author's own family is refused even when the variant
@@ -1828,13 +2065,32 @@ class BlackBoxObserver:
         ticket_bytes = self._ticket_blob_bytes()
         ticket_text = bytes(ticket_bytes).decode("utf-8")
         sources = ic.probe_sources(bundle)
+        try:
+            ic._reject_private_test_imports(sources)
+        except ic.PackError as exc:
+            review, body = ic._review_from_payload(
+                {"verdict": "revise", "findings": [str(exc)],
+                 "covered_acceptance_ids": ids}, pack, entry["digest"], None)
+            body["acceptance_map_sha256"] = self._state.acceptance_map_sha256
+            review = replace(review, acceptance_map_sha256=self._state.acceptance_map_sha256,
+                             review_digest=ic._review_digest(body))
+            ic.write_review(bundle / ic.REVIEW_FILE, review)
+            entry.update({"status": "review-required", "reviewer": "host-static-check",
+                          "review_digest": review.review_digest,
+                          "review_output_digest": review.review_digest,
+                          "reviewed_at": time.time()})
+            self._state.packs[key] = entry
+            self._save()
+            return review
         prompt = ic.build_review_prompt(ticket_text, ids, pack, sources,
                                        collect_context=context)
         scratch = self.state_dir / "reviews" / ic.sha256_bytes(ic.canonical_bytes(assignment.key))[:24]
         scratch.mkdir(parents=True, exist_ok=True)
         backend = self._backend_for(scratch)
         if backend is not None:
-            reply, meta = self._run_session(assignment.reviewer, prompt, scratch, backend=backend, role="reviewer")
+            reply, meta = self._run_session(
+                assignment.reviewer, prompt, scratch, backend=backend, role="reviewer",
+                timeout=self._remaining_pack_seconds(entry["author_deadline_at"]))
         else:
             if self.inputs.reviewer_call is None:
                 raise ic.PackError("missing reviewer callable: pack review required")
@@ -1853,21 +2109,25 @@ class BlackBoxObserver:
             bundle, lambda _prompt: reply, ticket=ticket_bytes, acceptance_ids=ids,
             reviewer=reviewer_identity, out=bundle / ic.REVIEW_FILE,
             collect_context=context)
-        if (review.pack_content_hash != entry["digest"] or review.verdict != "approve"
-                or review.findings
+        if (review.pack_content_hash != entry["digest"]
                 or review.acceptance_map_sha256 != self._state.acceptance_map_sha256):
             raise ic.PackError(f"pack review required: verdict={review.verdict}")
+        if review.verdict == "approve" and review.findings:
+            raise ic.PackError("reviewer approved while returning blocking findings")
         if review.reviewer and _identity_family(review.reviewer) == route.family:
             raise ic.PackError("refusing a same-family reviewer")
         entry.update({
-            "status": "reviewed", "reviewer": assignment.reviewer.label,
+            "status": "reviewed" if review.verdict == "approve" else "review-required",
+            "reviewer": assignment.reviewer.label,
             "review_session": meta.get("session_id", ""),
             "review_input_digest": meta.get("input_digest", ""),
             "review_output_digest": meta.get("output_digest", ""),
             "review_digest": review.review_digest,
             "reviewed_at": time.time(),
         })
-        return entry
+        self._state.packs[key] = entry
+        self._save()
+        return review
 
     def _auto_review(self, round_state) -> None:
         if not self._state.packs:
@@ -1893,7 +2153,27 @@ class BlackBoxObserver:
                     continue
                 # A lost or corrupted review is redone from the same inputs,
                 # never from a stale or partial record.
-            self._review_pack(entry, context)
+            if not entry.get("author_deadline_at"):
+                started = float(entry.get("created_at") or time.time())
+                entry["author_started_at"] = started
+                entry["author_deadline_at"] = started + max(
+                    1.0, float(self.inputs.blackbox_author_deadline_sec))
+                entry["author_attempts"] = max(1, int(entry.get("author_attempts", 1)))
+                self._state.packs[key] = entry
+                self._save()
+            while True:
+                review = self._review_pack(key, entry, context)
+                if review.verdict == "approve":
+                    break
+                if not review.findings:
+                    raise ic.PackError(
+                        "reviewer rejected the pack without actionable findings")
+                attempts = int(entry.get("author_attempts", 1))
+                if attempts >= max(1, self.inputs.blackbox_author_max_attempts):
+                    raise ic.PackError(
+                        f"pack {entry['pack_id']} review rejected after {attempts} "
+                        "author submissions; revision limit exhausted")
+                entry = self._revise_pack(key, entry, review, context)
         reviewed = all(entry.get("status") == "reviewed" for entry in self._state.packs.values())
         if reviewed:
             self._set_stage(STAGE_AWAITING_APPROVAL)
@@ -1914,6 +2194,17 @@ class BlackBoxObserver:
                 self._save()
             return self._state
         _key, entry, bundle, digest = approved[0]
+        if self.inputs.terminal_review_only:
+            ok, reason = check_isolation(
+                self.state_dir, self._candidate_paths(round_state), self.inputs.isolation)
+            if not ok:
+                self._state.isolated = False
+                self._state.isolation_reason = reason
+                self._state.reason = (
+                    "pack reviewed/approved; probe execution held because the host "
+                    "isolation verifier is still missing")
+                self._save()
+                return self._state
         approval = self._approval_for(bundle, digest)
         self._state.pack_digest = digest
         self._state.pack_path = str(bundle)
@@ -2337,6 +2628,9 @@ def add_observer_command(sub):
                        help="host config carrying [collect] dir")
         p.add_argument("--enabled", action="store_true",
                        help="force the automatic flow (mirrors the config key)")
+        p.add_argument("--terminal-review-only", action="store_true",
+                       help="after every entrant is terminal, allow Kilo pack author/review "
+                            "for manual inspection; never enables hidden probes")
         p.add_argument("--json", action="store_true")
 
     start = obs_cmds.add_parser("start", help="start or resume observation")
@@ -2439,6 +2733,13 @@ def _observer_from_args(args, *, require_author=True):
         contract=Path(args.contract).read_text(encoding="utf-8") if args.contract else "",
         log_path=Path(args.log) if args.log else None,
         roster=roster,
+        terminal_review_only=bool(getattr(args, "terminal_review_only", False)),
+        blackbox_author_max_attempts=(
+            max(1, int(getattr(roster, "blackbox_author_max_attempts", 3)))
+            if roster else 3),
+        blackbox_author_deadline_sec=(
+            max(1.0, float(getattr(roster, "blackbox_author_deadline_sec", 1500.0)))
+            if roster else 1500.0),
         rework_budget=args.rework_budget,
     )
     if getattr(args, "collect_dir", None):

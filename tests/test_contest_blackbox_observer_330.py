@@ -65,9 +65,9 @@ class FakeBackend:
         self.sessions = []
         self.prompts = []
 
-    def create_session(self, provider_id, model_id, *, rules, title, variant=None):
+    def create_session(self, provider_id, model_id, *, rules, title, agent=None, variant=None):
         self.sessions.append({"provider_id": provider_id, "model_id": model_id,
-                              "variant": variant, "title": title})
+                              "variant": variant, "title": title, "agent": agent})
         self.log.append(("create", provider_id, model_id, variant))
         return SimpleNamespace(id=f"s{len(self.sessions)}", provider_id=provider_id,
                               model_id=model_id, variant=variant,
@@ -448,7 +448,7 @@ def test_auto_flow_authors_per_route_reviews_ring_and_runs_both_packs(tmp_path, 
 
     monkeypatch.setattr(ic, "run_blackbox", fake_run)
     observer.step()  # preflight -> author 2 -> review 2 -> awaiting approval
-    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL, observer.state.reason
     authors = [entry for entry in observer.state.packs.values()]
     assert len(authors) == 2
     # One fresh author session per distinct route: p/m and q/m2.
@@ -474,12 +474,12 @@ def test_auto_flow_authors_per_route_reviews_ring_and_runs_both_packs(tmp_path, 
     assert "SECRET_SUMMARY_CANARY" not in "".join(prompts)
     assert "SECRET_TOP_LEVEL_CANARY" not in "".join(prompts)
     assert "canary_unrelated.py" not in "".join(prompts)
-    # The session instruction is identical for every author (relative reply
-    # path), so author prompts stay byte-identical across routes.
+    # The session instruction is identical for every author, so prompts stay
+    # byte-identical across routes.
     author_prompts = [p for p in prompts if "Author one version-1 black-box pack" in p]
     assert len(author_prompts) == 2
     assert author_prompts[0] == author_prompts[1]
-    assert all("reply.json" in prompt for prompt in author_prompts)
+    assert all("final assistant response only" in prompt for prompt in author_prompts)
     # Each reviewer prompt carries its assigned pack, not the other one.
     review_prompts = [p for p in prompts if "Review this black-box pack" in p]
     assert len(review_prompts) == 2
@@ -566,6 +566,180 @@ def test_malformed_author_result_is_not_promoted(tmp_path, monkeypatch):
     assert observer.state.stage == bo.STAGE_PACK_REVIEW_REQUIRED
     assert calls["run"] == 0
     assert all(entry.get("status") != "reviewed" for entry in observer.state.packs.values())
+
+
+def test_kilo_session_persists_final_json_text_without_edit_permission(tmp_path):
+    """The host persists Kilo's final answer; model file writes stay denied."""
+    answer = '{"verdict":"approve"}'
+
+    class TextBackend:
+        def create_session(self, provider_id, model_id, *, rules, title, agent=None,
+                           variant=None):
+            self.rules = rules
+            self.agent = agent
+            return SimpleNamespace(id="text-session")
+
+        def prompt(self, session, prompt):
+            self.prompt_text = prompt
+
+        def wait_idle(self, session, timeout, **kwargs):
+            return _Idle("idle")
+
+        def messages(self, session):
+            return [{"info": {"role": "assistant"},
+                     "parts": [{"type": "text", "text": answer}]}]
+
+    observer, *_ = _auto_inputs(tmp_path)
+    observer._pinned_project_sources = {"src/public_api.py": "def public_api(): return 1\n"}
+    observer._auto_context_cache = "## Verified Collect context\npublic_api"
+    backend = TextBackend()
+    scratch = tmp_path / "private" / "session"
+    reply, _meta = observer._run_session(
+        bo.ModelRoute("p", "https://p.invalid/v1", "m", None, "p/m"),
+        "Return a pack JSON.", scratch, backend=backend, role="reviewer")
+    assert reply == answer
+    assert (scratch / "reply.json").read_text() == answer
+    assert "final assistant response only" in backend.prompt_text
+    assert (scratch / "project/src/public_api.py").read_text() == "def public_api(): return 1\n"
+    assert (scratch / "collect-context.md").read_text() == observer._auto_context_cache
+    assert (scratch / "project/src/public_api.py").stat().st_mode & 0o222 == 0
+    assert any(rule == {"permission": "read", "pattern": "project/**",
+                        "action": "allow"} for rule in backend.rules)
+    assert any(rule == {"permission": "read", "pattern": "collect-context.md",
+                        "action": "allow"} for rule in backend.rules)
+    assert not any(rule["permission"] == "edit" and rule["action"] == "allow"
+                   for rule in backend.rules)
+    assert not any(rule["permission"] == "bash" and rule["action"] == "allow"
+                   for rule in backend.rules)
+    assert backend.agent == "ask"
+
+
+def test_terminal_review_only_authors_and_reviews_but_never_runs_probes(
+        tmp_path, monkeypatch):
+    """Closed rounds may prepare packs for review; probes still need isolation."""
+    log = []
+    observer, target, base, state_path, acceptance, _private, _log = _auto_inputs(
+        tmp_path, log=log)
+    observer.inputs.isolation = None
+    observer.inputs.terminal_review_only = True
+    probe_calls = []
+    monkeypatch.setattr(ic, "run_blackbox", lambda *a, **k: probe_calls.append(a))
+
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    assert len(observer.state.packs) == 2
+    assert sum(1 for entry in log if entry[0] == "create") == 4
+    assert observer.state.isolated is False
+    assert "review-only mode" in observer.state.reason
+
+    _approve(observer, target, base, acceptance)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    assert "probe execution held" in observer.state.reason
+    assert probe_calls == []
+
+
+def test_reviewer_findings_return_to_author_with_bounded_resubmission(tmp_path):
+    """A rejected pack is revised by its author, then reviewed again."""
+    log, review_count = [], {}
+
+    class RevisionBackend(FakeBackend):
+        def prompt(self, session, text):
+            self.prompt_text = text
+            self.prompts.append(text)
+            if "Review this black-box pack" in text:
+                key = self.scratch.name
+                review_count[key] = review_count.get(key, 0) + 1
+                verdict = "revise" if review_count[key] == 1 else "approve"
+                reply = json.dumps({
+                    "verdict": verdict,
+                    "findings": (["Use only the documented public operation."]
+                                 if verdict == "revise" else []),
+                    "covered_acceptance_ids": ["A1"],
+                })
+            else:
+                reply = json.dumps({
+                    "pack_id": "auto", "probes": [{
+                        "id": "cli", "argv": ["python3", "probes/check.py"],
+                        "timeout_sec": 20, "needs_port": False,
+                        "checks": [{"id": "behavior", "expectation": "public API works",
+                                    "acceptance_ids": ["A1"]}],
+                    }],
+                    "sources": {"probes/check.py": t.DEFAULT_PROBE},
+                })
+            (self.scratch / "reply.json").write_text(reply, encoding="utf-8")
+            self.log.append(("prompt", self.scratch.name, len(text)))
+
+    def factory(scratch):
+        return RevisionBackend(scratch, log)
+
+    observer, *_ = _auto_inputs(tmp_path, log=log, backend=factory)
+    observer.inputs.blackbox_author_max_attempts = 2
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL, observer.state.reason
+    assert all(entry["author_attempts"] == 2
+               for entry in observer.state.packs.values())
+    assert all(entry["status"] == "reviewed"
+               for entry in observer.state.packs.values())
+
+
+def test_blackbox_revision_limit_stops_after_configured_total_attempts(tmp_path):
+    log = []
+
+    class AlwaysRejectBackend(FakeBackend):
+        def prompt(self, session, text):
+            if "Review this black-box pack" in text:
+                reply = json.dumps({"verdict": "revise",
+                                    "findings": ["Fix public behavior check."],
+                                    "covered_acceptance_ids": ["A1"]})
+                (self.scratch / "reply.json").write_text(reply, encoding="utf-8")
+                self.log.append(("prompt", self.scratch.name, len(text)))
+                return
+            super().prompt(session, text)
+
+    observer, *_ = _auto_inputs(
+        tmp_path, log=log,
+        backend=lambda scratch: AlwaysRejectBackend(scratch, log))
+    observer.inputs.blackbox_author_max_attempts = 1
+    observer.step()
+    assert observer.state.stage == bo.STAGE_PACK_REVIEW_REQUIRED
+    assert all(entry["author_attempts"] == 1
+               for entry in observer.state.packs.values())
+    assert any(entry["status"] == "review-required"
+               for entry in observer.state.packs.values())
+    assert all(entry["author_attempts"] <= 1
+               for entry in observer.state.packs.values())
+
+
+def test_probe_review_rejects_direct_import_of_target_test_module(tmp_path):
+    """A model reviewer cannot approve a probe that imports private tests."""
+    with pytest.raises(ic.PackError, match="imports private test module"):
+        ic._reject_private_test_imports({
+            "probes/check.py": "from tests.test_private import helper\n"})
+
+
+def test_pinned_project_context_reads_ticket_files_from_base_and_excludes_tests(tmp_path):
+    observer, target, _base, *_rest = _auto_inputs(tmp_path)
+    sources = observer._ticket_project_sources(
+        "**File:** `calc.py`, `tests/test_calc.py`, `agents.ini`\n")
+    assert "calc.py" in sources
+    assert "tests/test_calc.py" not in sources
+    assert "agents.ini" not in sources
+    assert "def add" in sources["calc.py"]
+
+
+def test_review_prompt_requests_static_review_and_empty_findings_on_approval():
+    pack = ic.BlackBoxPack(
+        version=1, pack_id="p", required=True, ticket_sha="t", base_sha="b",
+        target_profile_sha256="h", probes=(ic.Probe(
+            id="p1", argv=("python3", "probes/check.py"), timeout_sec=10,
+            needs_port=False, checks=(ic.Check("c1", "public behavior", ("A1",)),)),))
+    prompt = ic.build_review_prompt(
+        "Ticket", ["A1"], pack, {"probes/check.py": "print('probe')\n"})
+    assert "Review statically; do not execute" in prompt
+    assert "Candidate code and CANDIDATE_ROOT are not provided" in prompt
+    assert "Use an empty findings array when verdict is approve" in prompt
+    assert "Findings are only concrete blocking defects" in prompt
 
 
 def test_changed_pack_invalidates_approval_and_blocks_run(tmp_path, monkeypatch):
