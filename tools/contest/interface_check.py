@@ -40,7 +40,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
 
 from tools.auto.llm_profile import LlmSettings, resolve_llm_profile
 from tools.contest.roster import AgentSpec, ContestConfig, ModelRef, RosterError, load_roster
@@ -2387,15 +2387,57 @@ def _effective_base_url(config, provider_id: str) -> str:
     if config.backend == "openrouter" and config.openrouter_settings is not None:
         url = config.openrouter_settings.base_url
     else:
-        try:
-            providers = loads_strict(os.environ.get("KILO_CONFIG_CONTENT") or "{}")["provider"]
-            url = providers[provider_id]["options"]["baseURL"]
-        except (ValueError, KeyError, TypeError) as exc:
+        url = _kilo_provider_base_url(provider_id)
+        if not url:
             raise IdentityError(f"unknown Kilo endpoint for {provider_id}, "
-                                "supply effective provider options.baseURL in KILO_CONFIG_CONTENT") from exc
+                                "configure provider options.baseURL in Kilo's host config "
+                                "or KILO_CONFIG_CONTENT")
     if not isinstance(url, str) or not url.strip():
         raise IdentityError(f"empty endpoint for {provider_id}")
     return _normalize_base_url(url)
+
+
+def _kilo_provider_base_url(provider_id: str) -> Optional[str]:
+    """Read only the provider endpoint from the host Kilo config and overlay.
+
+    Kilo normally loads its user JSONC config even when the caller did not set
+    ``KILO_CONFIG_CONTENT``. The observer still needs the effective endpoint to
+    pin independent reviewer identities, so use the same host config that Kilo
+    uses, then let an explicit environment overlay take precedence. Never copy
+    or log provider credentials.
+    """
+    from tools.contest.backend import _jsonc_value
+
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    configs = config_home / "kilo"
+    url = None
+    for name in ("config.json", "config.jsonc", "kilo.json", "kilo.jsonc",
+                 "opencode.json", "opencode.jsonc"):
+        path = configs / name
+        try:
+            data = _jsonc_value(path.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        providers = data.get("provider") if isinstance(data, Mapping) else None
+        provider = providers.get(provider_id) if isinstance(providers, Mapping) else None
+        options = provider.get("options") if isinstance(provider, Mapping) else None
+        candidate = options.get("baseURL") if isinstance(options, Mapping) else None
+        if isinstance(candidate, str) and candidate.strip():
+            url = candidate
+
+    raw_overlay = os.environ.get("KILO_CONFIG_CONTENT")
+    if raw_overlay:
+        try:
+            data = loads_strict(raw_overlay)
+        except ValueError as exc:
+            raise IdentityError("KILO_CONFIG_CONTENT is not valid JSON") from exc
+        providers = data.get("provider") if isinstance(data, Mapping) else None
+        provider = providers.get(provider_id) if isinstance(providers, Mapping) else None
+        options = provider.get("options") if isinstance(provider, Mapping) else None
+        candidate = options.get("baseURL") if isinstance(options, Mapping) else None
+        if isinstance(candidate, str) and candidate.strip():
+            url = candidate
+    return url
 
 
 def _norm_key(key):

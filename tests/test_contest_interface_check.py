@@ -882,6 +882,38 @@ model = openrouter/a/m
         ic.Identity("openrouter", "https://entrants/v1", "a/m"),)
 
 
+def test_kilo_routes_use_host_config_when_environment_overlay_is_absent(tmp_path, monkeypatch):
+    """The observer uses the same host Kilo JSONC endpoint config as Kilo."""
+    roster = tmp_path / "kilo.ini"
+    roster.write_text("""
+[contest]
+backend = kilo
+[contest.agent.a]
+model = openrouter/a/m
+""")
+    host = tmp_path / ".config" / "kilo"
+    host.mkdir(parents=True)
+    (host / "kilo.jsonc").write_text("""
+{
+  // This is the host endpoint Kilo already uses.
+  "provider": {"openrouter": {"options": {"baseURL": "https://host.example/v1"}}},
+}
+""")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.delenv("KILO_CONFIG_CONTENT", raising=False)
+
+    config = ic.load_roster(roster)
+    assert ic.entrants_from_config(config) == (
+        ic.Identity("openrouter", "https://host.example/v1", "a/m"),)
+
+    # An explicit round overlay remains authoritative over the host file.
+    monkeypatch.setenv("KILO_CONFIG_CONTENT", json.dumps({
+        "provider": {"openrouter": {"options": {"baseURL": "https://overlay.example/v1"}}}}))
+    assert ic.entrants_from_config(config) == (
+        ic.Identity("openrouter", "https://overlay.example/v1", "a/m"),)
+
+
 def test_empty_pack_is_not_run(tmp_path):
     target, base, bundle, approval, state, acceptance = prepared(tmp_path)
     empty = tmp_path / "empty"

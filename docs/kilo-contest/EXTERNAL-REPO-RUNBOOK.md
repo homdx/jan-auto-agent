@@ -268,12 +268,12 @@ authorize execution; a pinned `LEGACY_DEFAULTS` run is allowed but explicitly
 unverified and never reserialized.
 
 Use the same host roster at review, approval and run. The adjacent
-`contest.local.ini` supplies local overrides. For Kilo, supply the effective
-`provider.<provider_id>.options.baseURL` in `KILO_CONFIG_CONTENT` for every
-entrant and failover. Unknown routes are refused. OpenRouter uses its resolved
-profile. Keep the matching review record for resume. Re-review and approve old
-bundles if their review lacks the Acceptance-map digest or their approval
-contains the previous placeholder Git common directory.
+`contest.local.ini` supplies local overrides. For Kilo, the observer resolves
+`provider.<provider_id>.options.baseURL` from the host Kilo config, then applies
+any `KILO_CONFIG_CONTENT` overlay. Unknown routes are refused. OpenRouter uses
+its resolved profile. Keep the matching review record for resume. Re-review and
+approve old bundles if their review lacks the Acceptance-map digest or their
+approval contains the previous placeholder Git common directory.
 
 ### Commands
 
