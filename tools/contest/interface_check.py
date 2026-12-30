@@ -1255,6 +1255,8 @@ def build_review_prompt(ticket_text, acceptance_ids, pack, probe_sources=None,
             "",
         ])
     lines.extend([
+        "The pack is a JSON manifest and its probe source files, not a tar/zip "
+        "archive. The full source text is shown below; do not try to unpack anything.",
         "Review statically; do not execute the probe or candidate code. Candidate "
         "code and CANDIDATE_ROOT are not provided to this review session. Check that "
         "every probe source is under probes/ and that, when the probe later runs, it "
@@ -1408,6 +1410,9 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
     """
     lines = [
         "Author one version-1 black-box pack for this ticket.",
+        "A pack is a JSON manifest plus UTF-8 probe source files; it is not a tar "
+        "or zip archive. Do not try to unpack anything; return the manifest and "
+        "complete source map in the required JSON object.",
         "",
         "## Ticket",
         "",

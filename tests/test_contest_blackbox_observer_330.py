@@ -765,6 +765,13 @@ def test_review_prompt_requests_static_review_and_empty_findings_on_approval():
     assert "Candidate code and CANDIDATE_ROOT are not provided" in prompt
     assert "Use an empty findings array when verdict is approve" in prompt
     assert "Findings are only concrete blocking defects" in prompt
+    assert "not a tar/zip archive" in prompt
+
+
+def test_author_prompt_explains_pack_manifest_and_source_format():
+    prompt = ic.build_draft_prompt("Ticket", ["A1"], "public API", "profile")
+    assert "not a tar or zip archive" in prompt
+    assert "complete source map" in prompt
 
 
 def test_changed_pack_invalidates_approval_and_blocks_run(tmp_path, monkeypatch):
