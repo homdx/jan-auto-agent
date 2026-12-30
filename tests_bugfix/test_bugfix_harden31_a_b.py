@@ -21,6 +21,7 @@ import pytest
 
 from tools.auto.executor import Executor
 from tools.contest import testcache, testcache_glue
+from tests._contest_subprocess_env import clean_external_pytest_env
 
 
 def _src(tmp_path):
@@ -91,7 +92,8 @@ def test_b_the_two_runs_really_differ(tmp_path):
     (tmp_path / "tests").mkdir()
     (tmp_path / "mod.py").write_text("X = 1\n")
     (tmp_path / "tests" / "test_x.py").write_text("import mod\ndef test_x():\n    assert mod.X == 1\n")
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env = clean_external_pytest_env()
+    env.pop("PYTHONPATH", None)
     plain = subprocess.run(["bash", "-c", "pytest tests -q -p no:cacheprovider"], cwd=tmp_path, env=env,
                            capture_output=True)
     dotted = subprocess.run(["bash", "-c", "PYTHONPATH=. pytest tests -q -p no:cacheprovider"], cwd=tmp_path,

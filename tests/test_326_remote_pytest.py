@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from tests._contest_subprocess_env import clean_external_pytest_env
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -329,7 +330,8 @@ def test_remote_pipeline_preserves_pytest_exit_code(tmp_path, test_file, expecte
 
     # Execute the generated remote-shell payload locally, without SSH, to
     # verify the status the marker would carry back from this piped test.
-    completed = subprocess.run(["bash", "-c", argv[3]], capture_output=True, text=True)
+    completed = subprocess.run(["bash", "-c", argv[3]], capture_output=True, text=True,
+                               env=clean_external_pytest_env())
     baseline = Path(f"{repo}{executor_module._REMOTE_ARTIFACT_BASELINE}")
     baseline.unlink(missing_ok=True)
 

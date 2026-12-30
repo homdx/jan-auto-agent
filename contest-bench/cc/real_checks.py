@@ -31,6 +31,16 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
+# Contest Kilo sessions set these values to cap an entrant's own pytest pool.
+# Checks run against a pinned archive and can replace PYTHONPATH, so carrying
+# PYTEST_PLUGINS into that unrelated interpreter would request a plugin which
+# is no longer importable and change recorded interpreter behavior.
+_CONTEST_PYTEST_ENV = (
+    "PYTEST_PLUGINS",
+    "PYTEST_XDIST_AUTO_NUM_WORKERS",
+    "CONTEST_PYTEST_WORKERS_FILE",
+)
+
 # Runs in scope for every `python` check. `src` and `git` read the repo at the pinned sha; `decide` asks the contest policy with contest.ini's deny_commands, as kc-bug-report.md did.
 PRELUDE = r'''
 import importlib, inspect, os, subprocess, sys, tempfile
@@ -91,8 +101,11 @@ def run_check(check: dict, repo: Path, sha: str, tree: Path) -> "bool | None":
     if "grep" in check:
         proc = _git(repo, "show", f"{sha}:{check['grep']}")
         return proc.returncode == 0 and check["text"] in proc.stdout
-    env = {**os.environ, "CC_REPO": str(repo), "CC_SHA": sha, "PYTHONPATH": str(tree),
-           "GIT_CONFIG_NOSYSTEM": "1"}
+    env = dict(os.environ)
+    for key in _CONTEST_PYTEST_ENV:
+        env.pop(key, None)
+    env.update({"CC_REPO": str(repo), "CC_SHA": sha, "PYTHONPATH": str(tree),
+                "GIT_CONFIG_NOSYSTEM": "1"})
     proc = subprocess.run([sys.executable, "-c", PRELUDE + "\n" + check["python"]],
                           cwd=tree, env=env, capture_output=True, text=True, timeout=120)
     last = (proc.stdout.strip().splitlines() or [""])[-1]
