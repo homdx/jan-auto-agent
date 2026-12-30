@@ -35,9 +35,11 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import queue
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -1006,6 +1008,13 @@ def collect_context_digest(collect_dir, base_sha, **kwargs) -> str:
     return ic.sha256_bytes(ic.canonical_bytes(collect_context(collect_dir, base_sha, **kwargs)))
 
 
+def _format_elapsed(seconds: int) -> str:
+    """Competition-style compact elapsed time for operator heartbeats."""
+    seconds = max(0, int(seconds))
+    minutes, remainder = divmod(seconds, 60)
+    return f"{minutes}m {remainder:02d}s" if minutes else f"{remainder}s"
+
+
 @dataclass
 class ObserverInputs:
     """Everything the observer needs, injected so tests never touch a provider."""
@@ -1046,6 +1055,8 @@ class ObserverInputs:
     blackbox_author_max_attempts: int = 3
     #: Shared wall-clock budget for author, reviewer and author revisions per pack.
     blackbox_author_deadline_sec: float = 1500.0
+    #: Console heartbeat interval for long Kilo author/reviewer sessions.
+    status_interval_sec: float = 60.0
     #: A ContestBackend (or factory) for isolated Kilo author/reviewer
     #: sessions. When absent, injected text callables are used.
     backend: Any = None
@@ -1106,6 +1117,45 @@ class BlackBoxObserver:
             self._state.reason = reason
         self._state.updated_at = time.time()
         self._save()
+        if stage == STAGE_COMPLETE:
+            self._write_review_handoff()
+
+    def _wait_idle_with_heartbeat(self, backend, session, timeout, *, route, role,
+                                  **kwargs):
+        """Wait for Kilo without hiding long sessions from the operator log."""
+        interval = max(0.05, float(self.inputs.status_interval_sec))
+        started = time.monotonic()
+        done = threading.Event()
+        outcome = queue.Queue(maxsize=1)
+
+        def wait_for_idle():
+            try:
+                outcome.put((True, backend.wait_idle(session, timeout, **kwargs)))
+            except BaseException as exc:  # propagate backend failures on this thread
+                outcome.put((False, exc))
+            finally:
+                done.set()
+
+        _LOG.info("round %s blackbox %s %s: WAITING elapsed 0s",
+                  self._state.round_no or "-", role.upper(), route.label)
+        worker = threading.Thread(target=wait_for_idle,
+                                  name="blackbox-kilo-wait", daemon=True)
+        worker.start()
+        while not done.wait(interval):
+            elapsed = int(time.monotonic() - started)
+            _LOG.info("round %s blackbox %s %s: WAITING elapsed %s",
+                      self._state.round_no or "-", role.upper(), route.label,
+                      _format_elapsed(elapsed))
+        worker.join(timeout=1.0)
+        ok, value = outcome.get_nowait()
+        elapsed = int(time.monotonic() - started)
+        status = getattr(value, "status", "error") if ok else "ERROR"
+        _LOG.info("round %s blackbox %s %s: %s elapsed %s",
+                  self._state.round_no or "-", role.upper(), route.label,
+                  str(status).upper(), _format_elapsed(elapsed))
+        if not ok:
+            raise value
+        return value
 
     def _model_call(self, role, call):
         """Journal model intent. Retry a failed transport once, never a verdict."""
@@ -1972,8 +2022,8 @@ class BlackBoxObserver:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ic.PackError(f"{role} session deadline exhausted")
-                result = backend.wait_idle(
-                    session, remaining,
+                result = self._wait_idle_with_heartbeat(
+                    backend, session, remaining, route=route, role=role,
                     on_permission=lambda event: ("reject", ""),
                     on_question=lambda event: None,
                     on_deadline=on_deadline if role == "author" else None)
@@ -2423,6 +2473,8 @@ class BlackBoxObserver:
         if len(approved) != len(self._state.packs):
             # A human approval is per pack; no probe runs before the exact
             # digest of every pack is approved.
+            self._write_pending_blackbox_reports(
+                round_state, "waiting for operator approval")
             if approved:
                 self._save()
             return self._state
@@ -2436,6 +2488,8 @@ class BlackBoxObserver:
                 self._state.reason = (
                     "pack reviewed/approved; probe execution held because the host "
                     "isolation verifier is still missing")
+                self._write_pending_blackbox_reports(
+                    round_state, "NOT RUN: " + (reason or "isolation proof missing"))
                 self._save()
                 return self._state
         approval = self._approval_for(bundle, digest)
@@ -2665,6 +2719,106 @@ class BlackBoxObserver:
     def _results_dir(self):
         return self.inputs.private_dir / "results" / self._state.pack_digest
 
+    def _write_review_handoff(self):
+        """Write and log a concrete manual-review handoff after final checks."""
+        for key, entry in self._state.packs.items():
+            digest = str(entry.get("digest") or "")
+            if not digest:
+                continue
+            result_dir = self.inputs.private_dir / "results" / digest
+            report_md = result_dir / ic.REVIEW_REPORT_MD
+            report_json = result_dir / ic.REVIEW_REPORT_JSON
+            comparison = result_dir / ic.COMPARISON_JSON
+            manifest = result_dir / ic.MANIFEST_FILE
+            pack_dir = Path(entry.get("path") or "")
+            if not report_md.is_file() and not report_json.is_file():
+                continue
+            available = [path for path in
+                         (report_md, report_json, comparison, manifest)
+                         if path.is_file()]
+            prompt = (
+                "Independently review this completed black-box run. Read the report, "
+                "comparison, manifest, and the reviewed pack at the paths below. "
+                "Verify ticket/base/pack/candidate SHA identity, inspect each "
+                "candidate and probe/check result, and distinguish real regressions "
+                "from false positives. Treat NOT RUN as missing evidence, never as "
+                "PASS. Do not change files. Return a concise verdict with cited "
+                "file paths and specific findings; identify any claim that the "
+                "evidence does not support."
+            )
+            lines = [
+                "# Manual review handoff — black-box run",
+                "",
+                f"- Round: {self._state.round_no}",
+                f"- Pack key: {key}",
+                f"- Pack digest: `{digest}`",
+                f"- Overall observer stage: `{self._state.stage}`",
+                f"- Results folder: `{result_dir}`",
+                f"- Reviewed pack folder: `{pack_dir}`",
+                "",
+                "## Review files",
+            ]
+            lines.extend(f"- `{path}`" for path in available)
+            lines.extend([
+                "",
+                "## Prompt for the independent reviewer",
+                "",
+                prompt,
+                "",
+            ])
+            handoff = result_dir / "review-handoff.md"
+            try:
+                result_dir.mkdir(parents=True, exist_ok=True)
+                handoff.write_text("\n".join(lines), encoding="utf-8")
+            except OSError as exc:
+                _LOG.warning("could not write black-box review handoff: %s", exc)
+                continue
+            _LOG.info(
+                "round %s blackbox COMPLETE: manual review folder %s; "
+                "handoff %s\nReviewer prompt: %s",
+                self._state.round_no or "-", result_dir, handoff, prompt)
+
+    def _write_pending_blackbox_reports(self, round_state, reason):
+        """Publish an operator report with explicit NOT RUN cells before execution."""
+        try:
+            eligible, skipped = self._ready_candidates(round_state)
+            if isinstance(skipped, str):
+                eligible = []
+        except Exception:  # noqa: BLE001 — reporting cannot weaken execution gates
+            eligible = []
+        model_by_candidate = {}
+        for run in getattr(round_state, "agents", ()) or ():
+            try:
+                refs = ic._agent_refs(run.agent)
+                model_by_candidate[run.agent.name] = [
+                    f"{ref.provider_id}/{ref.model_id}" for ref in refs]
+            except Exception:  # noqa: BLE001 — model label is informational only
+                model_by_candidate[getattr(getattr(run, "agent", None), "name", "")] = []
+        for entry in self._state.packs.values():
+            bundle = Path(entry.get("path") or "")
+            digest = str(entry.get("digest") or "")
+            if not digest or not bundle.is_dir():
+                continue
+            try:
+                pack = ic.load_pack(bundle)
+                review = ic.read_review(bundle / ic.REVIEW_FILE)
+                manifest = {
+                    "round": self._state.round_no, "leg": self._state.leg,
+                    "ticket_path": self._state.ticket_path,
+                    "ticket_blob_sha256": self._state.ticket_blob_sha256,
+                    "base_sha": self._state.base_sha,
+                    "pack": {"id": pack.pack_id, "content_hash": digest},
+                    "candidates": [{"name": item["name"], "commit": item["commit"],
+                                    "models": model_by_candidate.get(item["name"], [])}
+                                   for item in eligible],
+                    "reason": reason,
+                }
+                report = ic.build_blackbox_report(
+                    manifest, pack, review, status="NOT RUN", reason=reason)
+                ic.write_blackbox_report(self.state_dir / "results" / digest, report)
+            except Exception as exc:  # noqa: BLE001 — keep the observer stage authoritative
+                _LOG.warning("could not write pending black-box report: %s", exc)
+
     def _load_comparison(self):
         path = self._results_dir() / ic.COMPARISON_JSON
         if not Path(path).is_file():
@@ -2724,6 +2878,10 @@ class BlackBoxObserver:
         steps = 0
         source = self.event_source
         if source is None:
+            heartbeat_interval = max(0.05, float(self.inputs.status_interval_sec))
+            started = time.monotonic()
+            next_heartbeat = 0.0
+            last_stage = None
             while not self._state.terminal:
                 self.step()
                 steps += 1
@@ -2732,7 +2890,18 @@ class BlackBoxObserver:
                 if deadline is not None and time.time() >= deadline:
                     break
                 if not self._state.terminal:
-                    self._wait_for_event(idle_poll)
+                    now = time.monotonic()
+                    if self._state.stage != last_stage or now >= next_heartbeat:
+                        pack = self._state.pack_digest[:12] if self._state.pack_digest else "-"
+                        _LOG.info(
+                            "round %s blackbox: %s pack=%s elapsed %s reason=%s",
+                            self._state.round_no or "-", self._state.stage, pack,
+                            _format_elapsed(int(now - started)),
+                            (self._state.reason or "-")[:180])
+                        last_stage = self._state.stage
+                        next_heartbeat = now + heartbeat_interval
+                    wait_for = min(float(idle_poll), max(0.05, next_heartbeat - now))
+                    self._wait_for_event(wait_for)
             return self._state
         if callable(source) and not hasattr(source, "read") and not hasattr(source, "__iter__"):
             source = iter(_repeated(source))

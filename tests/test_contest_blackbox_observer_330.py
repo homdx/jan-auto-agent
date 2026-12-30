@@ -761,17 +761,24 @@ def test_terminal_review_only_authors_and_reviews_but_never_runs_probes(
     monkeypatch.setattr(ic, "run_blackbox", lambda *a, **k: probe_calls.append(a))
 
     observer.step()
+    observer.step()  # reconcile the reviewed pack and write the pre-run NOT RUN report
     assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
     assert len(observer.state.packs) == 2
     assert sum(1 for entry in log if entry[0] == "create") == 4
     assert observer.state.isolated is False
     assert "review-only mode" in observer.state.reason
+    pending_reports = list((_private / "results").glob("*/" + ic.REVIEW_REPORT_JSON))
+    assert len(pending_reports) == 2
+    assert all(json.loads(path.read_text())["status"] == "NOT RUN"
+               for path in pending_reports)
 
     _approve(observer, target, base, acceptance)
     observer.step()
     assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
     assert "probe execution held" in observer.state.reason
     assert probe_calls == []
+    assert all("isolation" in json.loads(path.read_text())["reason"].lower()
+               for path in pending_reports)
 
 
 def test_reviewer_findings_return_to_author_with_bounded_resubmission(tmp_path):
@@ -1265,6 +1272,10 @@ def test_auto_flow_with_roster_and_peer_identities(tmp_path, monkeypatch):
     results = private / "results"
     comparisons = list(results.glob(f"*/{ic.COMPARISON_JSON}"))
     assert len(comparisons) == 2
+    handoffs = list(results.glob("*/review-handoff.md"))
+    assert len(handoffs) == 2
+    assert all("Prompt for the independent reviewer" in path.read_text()
+               and str(results) in path.read_text() for path in handoffs)
     for path in comparisons:
         comparison = json.loads(path.read_text())
         assert {c["name"]: c["status"] for c in comparison["candidates"]} == {
@@ -1275,6 +1286,29 @@ def test_auto_flow_with_roster_and_peer_identities(tmp_path, monkeypatch):
     assert set(aggregate) == {"c1", "c2"}
     assert all(entry["status"] == "PASS" and len(entry["packs"]) == 2
                for entry in aggregate.values())
+
+
+def test_blackbox_wait_logs_minute_heartbeat_and_final_state(tmp_path, caplog):
+    """Long Kilo waits expose role, model, state and elapsed time in console logs."""
+    import logging
+
+    observer, *_ = _auto_inputs(tmp_path)
+    observer._state.round_no = 184
+    observer.inputs.status_interval_sec = 0.02
+
+    class SlowBackend:
+        def wait_idle(self, session, timeout, **kwargs):
+            time.sleep(0.055)
+            return _Idle("idle")
+
+    with caplog.at_level(logging.INFO, logger=bo.__name__):
+        result = observer._wait_idle_with_heartbeat(
+            SlowBackend(), object(), 1, route=_routes()[0], role="reviewer")
+
+    assert result.status == "idle"
+    assert "round 184 blackbox REVIEWER" in caplog.text
+    assert "WAITING elapsed" in caplog.text
+    assert "IDLE elapsed" in caplog.text
 
 
 def test_cli_approval_preserves_routes_and_runs_all_packs(tmp_path):
@@ -1288,7 +1322,9 @@ def test_cli_approval_preserves_routes_and_runs_all_packs(tmp_path):
     assert cli.main([*args, "--pack-id", second["pack_id"]]) == 0
     observer.step()
     assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
-    assert not (private / "results").exists()
+    reports = list((private / "results").glob("*/" + ic.REVIEW_REPORT_JSON))
+    assert len(reports) == 2
+    assert all(json.loads(path.read_text())["status"] == "NOT RUN" for path in reports)
     assert cli.main([*args, "--all"]) == 0
     observer.step()
     assert observer.state.stage == bo.STAGE_COMPLETE, observer.state.reason

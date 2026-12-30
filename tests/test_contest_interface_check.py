@@ -594,6 +594,9 @@ def test_approval_distinction_and_empty_eligible_set(tmp_path):
     manifest = json.loads((out / "manifest.json").read_text())
     assert manifest["status"] == "NOT RUN"
     assert "no eligible candidate" in manifest["reason"]
+    report = json.loads((out / ic.REVIEW_REPORT_JSON).read_text())
+    assert report["status"] == "NOT RUN"
+    assert "no eligible candidate" in report["reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -732,6 +735,18 @@ def test_cli_validate_and_run(tmp_path):
         capture_output=True, text=True, env=env, timeout=120)
     assert ok.returncode == 0, ok.stderr
     assert (tmp_path / "out_cli2" / "comparison.md").is_file()
+    report_path = tmp_path / "out_cli2" / ic.REVIEW_REPORT_JSON
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text())
+    assert report["status"] == "PASS"
+    assert report["ticket_blob_sha256"] == ic._expected_ticket_blob(
+        ic._resolve_state(state), target)
+    assert report["base_sha"] == base
+    assert report["pack_digest"] == ic.pack_content_hash(bundle)
+    assert report["candidates"][0]["sha"]
+    assert report["candidates"][0]["models"]
+    assert report["candidates"][0]["probes"][0]["checks"]
+    assert (tmp_path / "out_cli2" / ic.REVIEW_REPORT_MD).is_file()
     # compare is read-only and starts no probes.
     before = {p: p.read_bytes() for p in (tmp_path / "out_cli2" / "results").glob("*.json")}
     comp = subprocess.run(
@@ -742,6 +757,47 @@ def test_cli_validate_and_run(tmp_path):
     assert comp.returncode == 0, comp.stderr
     after = {p: p.read_bytes() for p in (tmp_path / "out_cli2" / "results").glob("*.json")}
     assert before == after
+
+
+def test_system_report_covers_failures_and_redacts_probe_output(tmp_path):
+    pack = ic.BlackBoxPack(
+        version=1, pack_id="report-pack", required=True, ticket_sha="a" * 40,
+        base_sha="b" * 40, target_profile_sha256="c" * 64,
+        probes=(ic.Probe(
+            id="cli", argv=("python3", "probes/check.py"), timeout_sec=10,
+            needs_port=False,
+            checks=(ic.Check("behavior", "public command succeeds", ("A1",)),)),))
+    reviewer = ic.Identity("reviewer", "https://review.invalid/v1", "review-model")
+    review = ic.ReviewVerdict("approve", (), ("A1",), pack.pack_id, "d" * 64,
+                              reviewer, "e" * 64)
+    sha = "f" * 40
+    artifact_id = f"bb:{pack.pack_id}:cli:candidate:{sha}"
+    comparison = {
+        "candidates": [{"name": "candidate", "commit": sha, "status": "FAIL"}],
+        "rows": [{"artifact_id": artifact_id, "check_id": artifact_id + "#behavior",
+                  "probe_id": "cli", "check": "behavior", "base": "PASS",
+                  "candidate": "FAIL", "mapping": "regression"}],
+    }
+    cells = {artifact_id: {
+        "status": "FAIL", "reason": "check failed",
+        "checks": [{"id": "behavior", "status": "FAIL",
+                    "detail": "got api_key=SECRET_VALUE"}],
+        "stdout": "failure; token=SECRET_VALUE", "stderr": "",
+    }}
+    report = ic.build_blackbox_report({
+        "round": 184, "ticket_path": "epic-tasks/184.md",
+        "ticket_blob_sha256": "1" * 40, "base_sha": "b" * 40,
+        "pack": {"id": pack.pack_id, "content_hash": "d" * 64},
+        "candidates": [{"name": "candidate", "commit": sha}],
+    }, pack, review, comparison, cells, status="RUN")
+    out = tmp_path / "operator-report"
+    ic.write_blackbox_report(out, report)
+    markdown = (out / ic.REVIEW_REPORT_MD).read_text()
+    assert report["status"] == "FAIL"
+    assert report["candidates"][0]["sha"] == sha
+    assert report["candidates"][0]["probes"][0]["checks"][0]["acceptance_ids"] == ["A1"]
+    assert "SECRET_VALUE" not in markdown
+    assert "[REDACTED]" in markdown
 
 
 def test_candidate_profile_edit_does_not_change_pin(tmp_path):

@@ -90,6 +90,8 @@ RESULTS_DIR = "results"
 MANIFEST_FILE = "manifest.json"
 COMPARISON_MD = "comparison.md"
 COMPARISON_JSON = "comparison.json"
+REVIEW_REPORT_MD = "review-report.md"
+REVIEW_REPORT_JSON = "review-report.json"
 SCRATCH_DIRNAME = "scratch"
 PACK_KEYS = frozenset({
     "version", "pack_id", "required", "ticket_sha", "base_sha",
@@ -2362,6 +2364,216 @@ def _write_markdown(path, comparison):
     Path(path).write_text(_comparison_markdown(comparison), encoding="utf-8")
 
 
+def _report_text(value, *, limit=2400):
+    """Bound and redact untrusted probe output before it enters the report."""
+    text = _decode(value)
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    text = re.sub(
+        r"(?i)(\b(?:api[_-]?key|access[_-]?token|token|password|secret|authorization)"
+        r"\b\s*[:=]\s*)(?:Bearer\s+)?[^\s,;\]}]+",
+        r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{12,}", "Bearer [REDACTED]", text)
+    text = re.sub(r"\b(?:sk-or-v1-|nvapi-|sk_live_)[A-Za-z0-9_-]{12,}",
+                  "[REDACTED_KEY]", text)
+    text = "".join(char for char in text if char in "\n\r\t" or ord(char) >= 32)
+    text = text.strip()
+    if len(text) > limit:
+        text = text[:limit].rstrip() + "\n[output truncated]"
+    return text
+
+
+def build_blackbox_report(manifest, pack, review, comparison=None, cells=None,
+                          *, status=None, reason=""):
+    """Build operator evidence from pinned identities and saved probe results.
+
+    No model-written summary is accepted as evidence.  A missing run produces
+    explicit NOT RUN rows; ERROR is rendered as NOT RUN because infrastructure
+    failure is not proof that the candidate failed a check.
+    """
+    manifest = dict(manifest or {})
+    comparison = dict(comparison or {})
+    cells = dict(cells or {})
+    raw_candidates = manifest.get("candidates", ()) or ()
+    if not raw_candidates and comparison.get("candidates"):
+        raw_candidates = comparison["candidates"]
+    comparison_candidates = {
+        (row.get("name"), row.get("commit")): row
+        for row in comparison.get("candidates", ()) if isinstance(row, Mapping)
+    }
+    comparison_rows = {
+        row.get("check_id"): row
+        for row in comparison.get("rows", ()) if isinstance(row, Mapping)
+    }
+
+    def tri(value):
+        return value if value in ("PASS", "FAIL", "NOT RUN") else "NOT RUN"
+
+    candidate_reports = []
+    for candidate in raw_candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        name = str(candidate.get("name") or candidate.get("candidate") or "unknown")
+        sha = str(candidate.get("commit") or candidate.get("sha") or "")
+        models = candidate.get("models", ()) or ()
+        if isinstance(models, str):
+            models = [models]
+        compared = comparison_candidates.get((name, sha), {})
+        candidate_probes = []
+        for probe in pack.probes:
+            artifact_id = f"bb:{pack.pack_id}:{probe.id}:{name}:{sha}"
+            record = cells.get(artifact_id)
+            if not isinstance(record, Mapping):
+                record = {}
+            check_records = {item.get("id"): item for item in record.get("checks", ())
+                             if isinstance(item, Mapping)}
+            probe_status = tri(record.get("status"))
+            checks = []
+            for check in probe.checks:
+                result_check = check_records.get(check.id, {})
+                comparison_row = comparison_rows.get(f"{artifact_id}#{check.id}", {})
+                check_status = tri(result_check.get("status"))
+                checks.append({
+                    "id": check.id,
+                    "acceptance_ids": list(check.acceptance_ids),
+                    "base_status": tri(comparison_row.get("base")),
+                    "status": check_status,
+                    "mapping": str(comparison_row.get("mapping") or "NOT RUN"),
+                    "detail": _report_text(result_check.get("detail", "")),
+                })
+            candidate_probes.append({
+                "probe_id": probe.id,
+                "status": probe_status,
+                "reason": _report_text(record.get("reason", "")),
+                "checks": checks,
+                "stdout": _report_text(record.get("stdout", "")),
+                "stderr": _report_text(record.get("stderr", "")),
+            })
+        candidate_status = tri(compared.get("status"))
+        if not compared:
+            candidate_status = "NOT RUN"
+        candidate_reports.append({"name": name, "models": [str(item) for item in models],
+                                  "sha": sha,
+                                  "status": candidate_status,
+                                  "probes": candidate_probes})
+
+    skipped = []
+    for item in manifest.get("skipped", ()) or ():
+        if isinstance(item, Mapping):
+            models = item.get("models", ()) or ()
+            if isinstance(models, str):
+                models = [models]
+            skipped.append({"name": str(item.get("name") or "unknown"),
+                            "models": [str(model) for model in models],
+                            "sha": str(item.get("commit") or item.get("sha") or ""),
+                            "status": "NOT RUN",
+                            "reason": _report_text(item.get("reason", "not eligible"))})
+    if status != "RUN":
+        overall = "NOT RUN"
+    elif any(item["status"] == "FAIL" for item in candidate_reports):
+        overall = "FAIL"
+    elif candidate_reports and all(item["status"] == "PASS" for item in candidate_reports):
+        overall = "PASS"
+    else:
+        overall = "NOT RUN"
+
+    if review is None:
+        review_data = {"verdict": "NOT RUN", "reviewer": "", "digest": "",
+                       "covered_acceptance_ids": [], "findings": []}
+    else:
+        reviewer = getattr(review, "reviewer", None)
+        review_data = {
+            "verdict": str(getattr(review, "verdict", "NOT RUN")),
+            "reviewer": getattr(reviewer, "canonical", "") if reviewer else "",
+            "digest": str(getattr(review, "review_digest", "")),
+            "covered_acceptance_ids": list(
+                getattr(review, "covered_acceptance_ids", ()) or ()),
+            "findings": [_report_text(item) for item in
+                         (getattr(review, "findings", ()) or ())],
+        }
+    return {
+        "version": PROTOCOL_VERSION,
+        "round": manifest.get("round"),
+        "leg": manifest.get("leg"),
+        "ticket_path": manifest.get("ticket_path", ""),
+        "ticket_blob_sha256": manifest.get("ticket_blob_sha256", ""),
+        "base_sha": manifest.get("base_sha", ""),
+        "pack_id": pack.pack_id,
+        "pack_digest": manifest.get("pack", {}).get("content_hash", ""),
+        "review": review_data,
+        "status": overall,
+        "reason": _report_text(reason or manifest.get("reason", "")),
+        "candidates": candidate_reports,
+        "skipped": skipped,
+    }
+
+
+def _review_report_markdown(report):
+    lines = ["# Black-box review report", "",
+             f"**Result:** {report['status']}", "",
+             "## Pinned identity", "",
+             f"- Round: {report.get('round') or '—'}"
+             + (f".{report['leg']}" if report.get("leg") is not None else ""),
+             f"- Ticket: `{report.get('ticket_path') or '—'}`",
+             f"- Ticket blob SHA-256: `{report.get('ticket_blob_sha256') or '—'}`",
+             f"- Base SHA: `{report.get('base_sha') or '—'}`",
+             f"- Pack: `{report.get('pack_id')}`",
+             f"- Pack digest: `{report.get('pack_digest') or '—'}`", "",
+             "## Independent pack review", "",
+             f"- Verdict: {report['review']['verdict']}",
+             f"- Reviewer: `{report['review']['reviewer'] or '—'}`",
+             f"- Review digest: `{report['review']['digest'] or '—'}`",
+             "- Covered acceptance IDs: " +
+             (", ".join(f"`{item}`" for item in report['review']['covered_acceptance_ids'])
+              or "—"), ""]
+    if report["review"]["findings"]:
+        lines += ["### Review findings", ""]
+        lines.extend(f"- {item}" for item in report["review"]["findings"])
+        lines.append("")
+    lines += ["## Candidate results", "",
+              "| Candidate | Model | SHA | Result |", "|---|---|---|---|"]
+    for candidate in report["candidates"]:
+        models = ", ".join(candidate.get("models", [])) or "—"
+        lines.append(f"| `{candidate['name']}` | `{models}` | `{candidate['sha'] or '—'}` | "
+                     f"{candidate['status']} |")
+    for item in report["skipped"]:
+        models = ", ".join(item.get("models", [])) or "—"
+        lines.append(f"| `{item['name']}` | `{models}` | `{item['sha'] or '—'}` | NOT RUN |")
+    if not report["candidates"] and not report["skipped"]:
+        lines.append("| — | — | — | NOT RUN |")
+    lines.append("")
+    for candidate in report["candidates"]:
+        lines += [f"### {candidate['name']} — {candidate['status']}",
+                  f"Candidate SHA: `{candidate['sha'] or '—'}`", ""]
+        for probe in candidate["probes"]:
+            lines += [f"#### Probe `{probe['probe_id']}` — {probe['status']}", ""]
+            if probe["reason"]:
+                lines += [f"Reason: {probe['reason']}", ""]
+            lines += ["| Check | Acceptance | Base | Candidate | Mapping | Detail |",
+                      "|---|---|---|---|---|---|"]
+            for check in probe["checks"]:
+                acceptance = ", ".join(check["acceptance_ids"]) or "—"
+                detail = check["detail"].replace("|", "\\|").replace("\n", "<br>")
+                lines.append(f"| `{check['id']}` | {acceptance} | {check['base_status']} | "
+                             f"{check['status']} | {check['mapping']} | {detail or '—'} |")
+            lines.append("")
+            for label in ("stdout", "stderr"):
+                if probe[label]:
+                    lines += [f"**{label.upper()} (sanitized):**", "", "```text",
+                              probe[label], "```", ""]
+    if report["reason"]:
+        lines += ["## Report status reason", "", report["reason"], ""]
+    return "\n".join(lines) + "\n"
+
+
+def write_blackbox_report(output, report):
+    """Persist machine-readable and Markdown operator reports atomically."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(output / REVIEW_REPORT_JSON, report)
+    (output / REVIEW_REPORT_MD).write_text(
+        _review_report_markdown(report), encoding="utf-8")
+
+
 def build_comparison(round_no, leg, target, base_sha, pack, pack_hash,
                      base_results, candidate_results, eligible):
     """Build the JSON comparison from the saved base/candidate cells.
@@ -2472,12 +2684,15 @@ def _blocked_record(artifact_id, digest, reason, baseline_reason, name, commit, 
     }
 
 
-def _write_not_run(output, pack, pack_hash, state, reason):
+def _write_not_run(output, pack, pack_hash, state, reason, *, review=None,
+                   ticket_path="", ticket_sha=""):
     _write_json_atomic(output / MANIFEST_FILE, {
         "version": PROTOCOL_VERSION,
         "round": state.round_no,
         "leg": state.leg,
         "target": "",
+        "ticket_path": ticket_path or getattr(state, "ticket", ""),
+        "ticket_blob_sha256": ticket_sha,
         "base_sha": state.base_sha,
         "pack": {"id": pack.pack_id, "content_hash": pack_hash},
         "status": "NOT RUN",
@@ -2485,6 +2700,16 @@ def _write_not_run(output, pack, pack_hash, state, reason):
         "candidates": [],
         "cells": [],
     })
+    report_manifest = {
+        "round": state.round_no, "leg": state.leg,
+        "ticket_path": ticket_path or getattr(state, "ticket", ""),
+        "ticket_blob_sha256": ticket_sha, "base_sha": state.base_sha,
+        "pack": {"id": pack.pack_id, "content_hash": pack_hash},
+        "candidates": [], "reason": reason,
+    }
+    write_blackbox_report(
+        output, build_blackbox_report(report_manifest, pack, review, status="NOT RUN",
+                                      reason=reason))
 
 
 def _agent_refs(agent):
@@ -2817,7 +3042,10 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
         if verify_only:
             raise ApprovalError("no eligible candidate evidence")
         _write_not_run(output_path, pack_obj, pack_hash, state_obj,
-                       "no eligible candidate: zero READY entries with one commit above the base")
+                       "no eligible candidate: zero READY entries with one commit above the base",
+                       review=review,
+                       ticket_path=_expected_ticket_rel(state_obj, target_path),
+                       ticket_sha=_expected_ticket_blob(state_obj, target_path))
         return {"status": "NOT RUN",
                 "reason": "no eligible candidate: zero READY entries with one commit above the base",
                 "eligible": [], "skipped": skipped, "output": str(output_path)}
@@ -2971,6 +3199,11 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                           for key, value in cells.items()}}
     _write_json_atomic(output_path / COMPARISON_JSON, comparison)
     _write_markdown(output_path / COMPARISON_MD, comparison)
+    model_by_candidate = {
+        run.agent.name: [f"{ref.provider_id}/{ref.model_id}"
+                         for ref in _agent_refs(run.agent)]
+        for run in state_obj.agents
+    }
     manifest = {
         "version": PROTOCOL_VERSION,
         "round": state_obj.round_no,
@@ -2987,14 +3220,19 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
         "approval": {"path": str(approval_file), "digest": approval.pinned_digest(),
                      "approver": approval.approver.canonical,
                      "review_verdict": approval.review_verdict},
-        "candidates": [{"name": entry["name"], "commit": entry["commit"], "eligible": True,
+        "candidates": [{"name": entry["name"], "commit": entry["commit"],
+                        "models": model_by_candidate.get(entry["name"], []), "eligible": True,
                         "workspace": entry["workspace"]} for entry in eligible],
-        "skipped": skipped,
+        "skipped": [{**item, "models": model_by_candidate.get(item.get("name"), [])}
+                    for item in skipped],
         "cells": sorted(cells),
         "status": "RUN",
         "duration_sec": round(time.time() - started, 3),
     }
     _write_json_atomic(output_path / MANIFEST_FILE, manifest)
+    report = build_blackbox_report(
+        manifest, pack_obj, review, comparison, cells, status="RUN")
+    write_blackbox_report(output_path, report)
     shutil.rmtree(scratch_root, ignore_errors=True)
     return {"status": "RUN", "output": str(output_path),
             "round": state_obj.round_no, "leg": state_obj.leg,
