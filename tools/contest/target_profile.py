@@ -46,6 +46,7 @@ import json
 import posixpath
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Literal, Sequence
@@ -475,8 +476,12 @@ def _commit_mode(repo, ref: str, rel: str) -> str | None:
 def pinned_bytes(repo, ref: str, rel: str) -> bytes:
     """Read the exact blob, allowing a single repository-local tier link."""
     def read(path):
-        result = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{ref}:{path}"],
-                                capture_output=True, timeout=60)
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repo), "cat-file", "blob", f"{ref}:{path}"],
+                capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise TargetConfigError(f"cannot read {ref}:{path}: {exc}") from exc
         if result.returncode:
             raise TargetConfigError(f"cannot read {ref}:{path}")
         return result.stdout
@@ -594,29 +599,38 @@ def run_command(argv: Sequence[str], cwd, *, budget_sec: float | None = None,
     if not cmd:
         return CommandResult("NOT RUN", None, "", "", [], 0.0, "no command")
     start = _now()
-    try:
-        proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True)
-    except (OSError, ValueError) as exc:
-        return CommandResult("SPAWN_ERROR", None, "", "", cmd, _now() - start,
-                            f"could not start {cmd[0]!r}: {exc}")
-    try:
+    # Redirect output to files instead of pipes. A detached descendant can
+    # inherit stdout/stderr after the command leader exits; communicate() would
+    # wait for EOF forever even after the leader's process group was killed.
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
+        try:
+            proc = subprocess.Popen(cmd, cwd=str(cwd), stdout=out_file,
+                                    stderr=err_file, start_new_session=True)
+        except (OSError, ValueError) as exc:
+            return CommandResult("SPAWN_ERROR", None, "", "", cmd, _now() - start,
+                                f"could not start {cmd[0]!r}: {exc}")
         limit = budget_sec or timeout_sec
-        # Drain both pipes while the child runs. Waiting first deadlocks large suites.
-        out, err = proc.communicate(timeout=limit if limit and limit > 0 else None)
-        code = proc.returncode
-        status = "PASS" if code == 0 else "FAIL"
-        return CommandResult(status, code, _decode(out), _decode(err), cmd,
-                             _now() - start)
-    except subprocess.TimeoutExpired:
-        _terminate_group(proc)
-        out, err = proc.communicate()
-        return CommandResult("TIMEOUT", None, _decode(out), _decode(err), cmd,
-                             _now() - start, f"timed out after "
-                             f"{(budget_sec or timeout_sec):g}s")
-    except BaseException:
-        _terminate_group(proc)
-        raise
+        timed_out = False
+        try:
+            proc.wait(timeout=limit if limit and limit > 0 else None)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        except BaseException:
+            _terminate_group(proc)
+            raise
+        if timed_out or proc.returncode is not None:
+            # Also clean up same-group children when the command leader exits
+            # normally; they must not outlive a suite invocation.
+            _terminate_group(proc)
+        out_file.seek(0)
+        err_file.seek(0)
+        stdout, stderr = _decode(out_file.read()), _decode(err_file.read())
+    if timed_out:
+        return CommandResult("TIMEOUT", None, stdout, stderr, cmd, _now() - start,
+                             f"timed out after {limit:g}s")
+    code = proc.returncode
+    status = "PASS" if code == 0 else "FAIL"
+    return CommandResult(status, code, stdout, stderr, cmd, _now() - start)
 
 
 def _now() -> float:
@@ -633,17 +647,30 @@ def _decode(data) -> str:
 
 
 def _terminate_group(proc) -> None:
-    # The leader may already have exited while descendants hold the pipes.
+    """Best-effort bounded cleanup; timeout handling must never wait forever."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
-            break
+            pass
+        except OSError:
+            # If group signalling is unavailable, still try the leader itself.
+            try:
+                (proc.terminate if sig == signal.SIGTERM else proc.kill)()
+            except (OSError, ProcessLookupError):
+                pass
         try:
             proc.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
             continue
-    proc.wait()
+        except (OSError, subprocess.SubprocessError):
+            continue
+    # Reap promptly when possible, but preserve the command's TIMEOUT verdict
+    # if the OS cannot complete termination within this final bound.
+    try:
+        proc.wait(timeout=0.5)
+    except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError):
+        pass
 
 
 def run_profile_tests(cwd, profile: TargetProfile, *, budget_sec: float | None = None,

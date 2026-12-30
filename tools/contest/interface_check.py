@@ -1668,9 +1668,9 @@ def run_probe(probe, candidate_root, *, pack_dir=None, scratch_root=None,
         out = err = None
         try:
             out, err = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             return _error_record(probe_id, "ERROR", f"timeout after {timeout:g}s", {},
-                                stdout=_decode(out), stderr=_decode(err))
+                                stdout=_decode(exc.output), stderr=_decode(exc.stderr))
         finally:
             _kill_group(proc)
             with _ACTIVE_LOCK:

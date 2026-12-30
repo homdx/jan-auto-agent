@@ -247,6 +247,7 @@ class ObserverState:
             "packs": self.packs,
             "routes_digest": self.routes_digest,
             "collect_sha256": self.collect_sha256,
+            "blackbox_status": self.blackbox_status,
             "reason": self.reason,
             "updated_at": self.updated_at,
         }
@@ -1208,7 +1209,9 @@ class BlackBoxObserver:
                     return state
                 if not self._auto_preflight(round_state):
                     return self._state
-            elif getattr(self, "_auto_context_cache", None) is None:
+            else:
+                # Revalidate pinned routes and Collect evidence on every step.
+                # An in-process resume must not trust an old context cache.
                 if not self._auto_prepare(round_state):
                     return self._state
         if self._auto_enabled() and state.packs:
@@ -1623,10 +1626,10 @@ class BlackBoxObserver:
             return False
 
     def _auto_prepare(self, round_state) -> bool:
-        """Re-check the automatic preconditions without moving the stage (a
-        restart mid-flow must not rewind REVIEWING/AWAITING_APPROVAL)."""
-        if getattr(self, "_auto_context_cache", None) is not None:
-            return True
+        """Re-check pinned automatic inputs without rewinding the current stage."""
+        # A long-lived observer can resume after routes or Collect changed.
+        # Cached context is not evidence that the current inputs still match.
+        self._auto_context_cache = None
         return self._auto_preflight(round_state, advance=False)
 
     def _backend_for(self, scratch: Path):
