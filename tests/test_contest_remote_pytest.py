@@ -8,6 +8,7 @@ from tools.auto.executor import ExecutionResult, RemotePytestHost
 from tools.contest.remote_pytest import (
     RemotePytestSettings,
     execute_approved_pytest,
+    execute_profile_pytest,
     is_remote_pytest_request,
     load_remote_pytest_settings,
 )
@@ -183,6 +184,69 @@ def test_harvest_pytest_runs_through_remote_executor_and_keeps_budget(tmp_path):
     assert seen["kwargs"]["pytest_remote_host"] == "hp8.local"
     assert seen["kwargs"]["timeout_sec"] == 77.5
     assert seen["kwargs"]["pytest_serial"] is False
+
+
+def test_json_profile_pytest_argv_uses_remote_executor_and_keeps_budget(tmp_path):
+    import shlex
+
+    seen = {}
+
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            seen["kwargs"] = kwargs
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            seen["run"] = (command, cwd, task_id)
+            return ExecutionResult(exit_code=0, stdout="8 passed", command=command)
+
+    argv = ["python3", "-m", "pytest", "tests", "tests_bugfix",
+            "--junitxml=out dir/report.xml"]
+    settings = RemotePytestSettings(
+        enabled=True, hosts=(RemotePytestHost(alias="vm1", host="hp8.local"),),
+        host="hp8.local", remote_python="/venv/bin/python3")
+    result = execute_profile_pytest(
+        argv, tmp_path, budget_sec=81.5, settings=settings,
+        agent="profile-agent", executor_factory=FakeExecutor)
+
+    assert result.status == "PASS" and result.exit_code == 0
+    assert shlex.split(seen["run"][0]) == argv
+    assert seen["run"][1:] == (tmp_path, "profile-agent-profile")
+    assert seen["kwargs"]["pytest_remote"] is True
+    assert seen["kwargs"]["pytest_remote_hosts"] == settings.hosts
+    assert seen["kwargs"]["pytest_remote_python"] == "/venv/bin/python3"
+    assert seen["kwargs"]["timeout_sec"] == 81.5
+    assert seen["kwargs"]["pytest_serial"] is False
+
+
+def test_json_profile_non_pytest_command_does_not_dispatch_remote(tmp_path):
+    def forbidden_factory(**kwargs):
+        raise AssertionError("non-pytest JSON command reached remote executor")
+
+    assert execute_profile_pytest(
+        ["python3", "scripts/check_contract.py", "tests"], tmp_path,
+        settings=RemotePytestSettings(enabled=True, host="hp8.local"),
+        executor_factory=forbidden_factory) is None
+
+
+def test_json_profile_remote_executor_local_fallback_still_returns_local_result(tmp_path):
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            pass
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            return ExecutionResult(
+                exit_code=0,
+                stdout="[remote pytest] SSH failed; pytest retried locally\n5 passed",
+                command=command,
+            )
+
+    result = execute_profile_pytest(
+        ["python3", "-m", "pytest", "tests"], tmp_path,
+        settings=RemotePytestSettings(enabled=True, host="hp8.local"),
+        executor_factory=FakeExecutor)
+
+    assert result.status == "PASS"
+    assert result.stdout.endswith("5 passed")
 
 
 def test_non_pytest_command_never_constructs_executor(tmp_path):

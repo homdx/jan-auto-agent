@@ -2095,6 +2095,46 @@ def test_harvest_passes_remote_pytest_runner_to_the_judge(tmp_path, monkeypatch)
                        "hp8.local", "agent-a")]
 
 
+def test_profile_harvest_routes_json_pytest_command_to_remote_runner(tmp_path, monkeypatch):
+    """A pinned JSON target profile must not silently force harvest pytest local."""
+    import tools.contest.harvest as harvest_module
+    import tools.contest.remote_pytest as remote_module
+    import tools.contest.runner as runner_mod
+    from tools.contest.target_profile import CommandResult, TargetProfile
+
+    sb = Sandbox(tmp_path, ["agent-a"])
+    settings = remote_module.RemotePytestSettings(enabled=True, host="hp8.local")
+    routed = []
+    profile = TargetProfile(
+        version=1, test_roots=("tests", "tests_bugfix"), cross_mode="pytest",
+        full_test_command=("python3", "-m", "pytest", "{test_roots}"),
+        selected_test_command=("python3", "-m", "pytest", "{test_files}"),
+        mode="PROFILE")
+
+    def fake_execute(argv, cwd, *, budget_sec, settings, agent):
+        routed.append((argv, cwd, budget_sec, settings.host, agent))
+        return CommandResult("PASS", 0, "4 passed", "", list(argv), 0.1)
+
+    def fake_harvest(ws, ticket_path, **kwargs):
+        profile_runner = kwargs["profile_pytest_runner"]
+        result = profile_runner(
+            ["python3", "-m", "pytest", "tests", "tests_bugfix"],
+            cwd="/tmp/commit-worktree", budget_sec=45.0)
+        assert result.status == "PASS"
+        return harvest_module.Harvest(verdict="READY", reasons=(), commit="abc", facts={},
+                                      elapsed=0.1)
+
+    monkeypatch.setattr(runner_mod, "execute_profile_pytest", fake_execute)
+    monkeypatch.setattr(runner_mod, "harvest", fake_harvest)
+    verdict = runner_mod._harvest(
+        sb.ws("agent-a"), sb.ticket_path, True, None,
+        remote_pytest_settings=settings, target_profile=profile)
+
+    assert verdict.verdict == "READY"
+    assert routed == [(["python3", "-m", "pytest", "tests", "tests_bugfix"],
+                       "/tmp/commit-worktree", 45.0, "hp8.local", "agent-a")]
+
+
 def test_the_budget_comes_from_the_config_and_gives_up():
     """`_budget_left` reads `harvest_budget_sec`, defaults to 900, and gives up
     to no budget on a missing, negative or malformed value rather than raising

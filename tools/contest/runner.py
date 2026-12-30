@@ -233,6 +233,7 @@ from tools.contest.remote_pytest import (
     RemotePytestSettings,
     execute_approved_pytest,
     execute_harvest_pytest,
+    execute_profile_pytest,
     is_remote_pytest_request,
     load_remote_pytest_settings,
 )
@@ -1514,8 +1515,6 @@ def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=Non
     if not run_tests:
         return harvest(ws, ticket_path, budget_sec=budget,
                        **({"profile": target_profile} if target_profile else {}))
-    if target_profile is not None:
-        remote_pytest_settings = RemotePytestSettings()
     if remote_pytest_settings is None:
         try:
             remote_pytest_settings = (
@@ -1536,11 +1535,19 @@ def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=Non
                 cwd, *args, budget=budget, settings=remote_pytest_settings,
                 agent=getattr(ws, "agent", "contest"),
             )
+    profile_pytest_runner = None
+    if target_profile is not None and remote_pytest_settings.enabled:
+        def profile_pytest_runner(argv, *, cwd, budget_sec=None):
+            return execute_profile_pytest(
+                argv, cwd, budget_sec=budget_sec, settings=remote_pytest_settings,
+                agent=getattr(ws, "agent", "contest"),
+            )
     hold = _RootsHold(getattr(ws, "agent", ""), ws.path, budget, _suite_slots_armed(config))
     harvest_kwargs = dict(run_tests=True, budget_sec=budget, test_lock=hold)
     if target_profile is not None:
-        # An explicit profile runs locally: no remote dispatch, no fixed roots.
         harvest_kwargs["profile"] = target_profile
+        if profile_pytest_runner is not None:
+            harvest_kwargs["profile_pytest_runner"] = profile_pytest_runner
     elif pytest_runner is not None:
         harvest_kwargs["pytest_runner"] = pytest_runner
     h = harvest(ws, ticket_path, **harvest_kwargs)

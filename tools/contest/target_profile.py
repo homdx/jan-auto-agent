@@ -649,13 +649,15 @@ def _terminate_group(proc) -> None:
 def run_profile_tests(cwd, profile: TargetProfile, *, budget_sec: float | None = None,
                       timeout_sec: float | None = None,
                       files: Sequence[str] | None = None,
-                      repo=None) -> CommandResult:
+                      repo=None, pytest_runner=None) -> CommandResult:
     """Run a profile's full or selected command and return the structured result.
 
     *files* selects the selected command (pytest collision-safe renaming is the
     caller's business — the files it names are the exact paths it passes);
     without it the full command runs with the harvest budget. In pytest mode a
-    pytest exit 5 (no tests collected) is NOT RUN, not a pass.
+    pytest exit 5 (no tests collected) is NOT RUN, not a pass. An optional
+    ``pytest_runner`` may execute direct pytest argv remotely; non-pytest
+    commands always retain the local ``shell=False`` path.
     """
     root = Path(cwd).resolve()
     for rel in profile.roots():
@@ -673,7 +675,15 @@ def run_profile_tests(cwd, profile: TargetProfile, *, budget_sec: float | None =
                 raise TargetConfigError(f"selected test escapes tree: {file}")
         argv = expand_command(profile.selected(), repo or cwd, profile.roots(), files)
         budget = timeout_sec
-    result = run_command(argv, cwd, budget_sec=budget, timeout_sec=None)
+    # A host may provide the same remote pytest bridge used by legacy harvests.
+    # Keep target commands argv-based and only hand commands that are actually
+    # pytest to that bridge; arbitrary profile commands stay shell-free/local.
+    if pytest_runner is not None and invokes_pytest(argv):
+        result = pytest_runner(argv, cwd=cwd, budget_sec=budget)
+    else:
+        result = None
+    if result is None:
+        result = run_command(argv, cwd, budget_sec=budget, timeout_sec=None)
     if result.exit_code == 5 and invokes_pytest(argv):
         return CommandResult("NOT RUN", result.exit_code, result.stdout, result.stderr,
                             result.command, result.duration,

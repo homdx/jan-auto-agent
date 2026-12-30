@@ -15,6 +15,7 @@ import math
 import shlex
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -282,3 +283,76 @@ def execute_harvest_pytest(
     returncode = 124 if result.timed_out and budget > 0 else result.exit_code
     _log.info("%s: harvest pytest dispatched to %s (exit %s)", agent, location, returncode)
     return subprocess.CompletedProcess(argv, returncode, result.stdout, result.stderr)
+
+
+def execute_profile_pytest(
+    argv,
+    cwd: str | Path,
+    *,
+    budget_sec: float | None = None,
+    settings: RemotePytestSettings,
+    agent: str = "contest",
+    least_loaded: bool = False,
+    executor_factory: Callable | None = None,
+):
+    """Run a pytest command expanded from ``contest-target.json`` remotely.
+
+    The profile remains an argv contract: only pytest commands are handed to
+    the remote executor, serialized with ``shlex.join`` so spaces and shell
+    metacharacters in individual argv values retain their literal meaning.
+    Non-pytest profile commands return ``None`` for the profile runner to run
+    locally with ``shell=False``.
+    """
+    from tools.contest.target_profile import CommandResult, invokes_pytest
+
+    args = [str(part) for part in argv]
+    if not settings.enabled or not invokes_pytest(args):
+        return None
+
+    worktree = Path(cwd)
+    command = shlex.join(args)
+    factory = executor_factory or make_executor
+    timeout = max(0.0, float(budget_sec or 0.0))
+    executor = factory(
+        base_dir=worktree,
+        timeout_sec=timeout,
+        python_bin=sys.executable,
+        # A profile owns the full argv and pytest.ini policy; don't append -n 0.
+        pytest_serial=False,
+        pytest_remote=True,
+        pytest_remote_hosts=settings.hosts,
+        pytest_remote_host=settings.host,
+        pytest_remote_tmp=settings.remote_tmp,
+        pytest_remote_max_load_per_cpu=settings.max_load_per_cpu,
+        pytest_remote_python=settings.remote_python,
+        pytest_remote_activate=settings.remote_activate,
+        # Cross-test cells use the same all-host CPU preflight and
+        # least-loaded-first ordering as the legacy cross-test runner.
+        pytest_remote_least_loaded=bool(least_loaded),
+    )
+    started = time.monotonic()
+    result = executor.run_pytest_in_directory(command, cwd=worktree,
+                                               task_id=f"{agent}-profile")
+    duration = time.monotonic() - started
+    output = "\n".join(part for part in (result.stdout, result.stderr) if part)
+    fell_back = "pytest retried locally" in output.casefold()
+    host_label = (getattr(result, "_remote_host_label", "")
+                  or getattr(result, "_remote_host", "") or settings.host)
+    location = "local fallback" if fell_back else f"SSH {host_label}"
+    if result.timed_out:
+        status = "TIMEOUT"
+    elif result.exit_code < 0:
+        status = "SPAWN_ERROR"
+    else:
+        status = "PASS" if result.exit_code == 0 else "FAIL"
+    _log.info("%s: profile pytest dispatched to %s (%s, exit %s)",
+              agent, location, status, result.exit_code)
+    return CommandResult(
+        status=status,
+        exit_code=result.exit_code,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        command=args,
+        duration=duration,
+        error=(result.traceback if status == "SPAWN_ERROR" else ""),
+    )

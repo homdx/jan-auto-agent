@@ -363,6 +363,69 @@ def test_command_mode_cross_copies_the_authors_files_to_their_original_paths():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_json_profile_cross_pytest_uses_configured_remote_executor(tmp_path):
+    import shlex
+
+    from tools.auto.executor import ExecutionResult, RemotePytestHost
+    from tools.contest.remote_pytest import RemotePytestSettings
+    from scripts.judge_epic_round import _cross_cell_profile
+
+    provider = tmp_path / "provider"
+    provider.mkdir()
+    (provider / "tests").mkdir()
+    (provider / "tests" / "test_contract.py").write_text(
+        "def test_contract():\n    assert True\n", encoding="utf-8")
+    _git(provider, "init", "-q")
+    _git(provider, "config", "user.email", "wf1@example.com")
+    _git(provider, "config", "user.name", "WF1")
+    _commit(provider, "provider test")
+
+    impl = tmp_path / "impl"
+    impl.mkdir()
+    (impl / "tests").mkdir()
+    (impl / "tests" / "test_base.py").write_text(
+        "def test_base():\n    assert True\n", encoding="utf-8")
+    _git(impl, "init", "-q")
+    _git(impl, "config", "user.email", "wf1@example.com")
+    _git(impl, "config", "user.name", "WF1")
+    _commit(impl, "implementation base")
+    impl_ref = _git(impl, "rev-parse", "HEAD")
+
+    profile = TargetProfile(
+        version=1, test_roots=("tests",), cross_mode="pytest",
+        full_test_command=("python3", "-m", "pytest", "{test_roots}"),
+        selected_test_command=("python3", "-m", "pytest", "{test_files}"),
+        target=str(impl))
+    settings = RemotePytestSettings(
+        enabled=True, host="hp8.local",
+        hosts=(RemotePytestHost(alias="vm1", host="hp8.local"),
+               RemotePytestHost(alias="vm2", host="hp-uz.local")))
+    seen = {}
+
+    class FakeExecutor:
+        def __init__(self, **kwargs):
+            seen["kwargs"] = kwargs
+
+        def run_pytest_in_directory(self, command, *, cwd, task_id):
+            seen["run"] = (command, cwd, task_id)
+            return ExecutionResult(exit_code=0, stdout="1 passed in 0.01s",
+                                   command=command)
+
+    cell = _cross_cell_profile(
+        "provider", str(provider), ["tests/test_contract.py"], "implementation",
+        impl_ref, impl, 10.0, None, profile, remote_settings=settings,
+        executor_factory=FakeExecutor)
+
+    assert cell["status"] == "PASS"
+    parsed = shlex.split(seen["run"][0])
+    assert parsed[:3] == ["python3", "-m", "pytest"]
+    assert any("_xcross_provider_test_contract.py" in arg for arg in parsed)
+    assert seen["kwargs"]["pytest_remote"] is True
+    assert seen["kwargs"]["pytest_remote_least_loaded"] is True
+    assert [host.host for host in seen["kwargs"]["pytest_remote_hosts"]] == [
+        "hp8.local", "hp-uz.local"]
+
+
 # ── pytest mode with a .smoke_tests-only root and collision-safe copies ─────
 
 

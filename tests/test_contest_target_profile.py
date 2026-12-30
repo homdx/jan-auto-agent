@@ -345,6 +345,58 @@ def test_profile_full_command_runs_in_the_candidate_tree(tmp_path):
     assert result.status == "PASS"
 
 
+def test_profile_pytest_command_uses_remote_runner_without_changing_json_argv(tmp_path):
+    from tools.contest.target_profile import CommandResult
+
+    profile = TargetProfile(
+        version=1, test_roots=("tests", "tests_bugfix"), cross_mode="pytest",
+        full_test_command=("python3", "-m", "pytest", "{test_roots}"),
+        selected_test_command=("python3", "-m", "pytest", "{test_files}"),
+    )
+    calls = []
+
+    def remote(argv, *, cwd, budget_sec):
+        calls.append((argv, cwd, budget_sec))
+        return CommandResult("PASS", 0, "4 passed", "", list(argv), 0.1)
+
+    result = run_profile_tests(tmp_path, profile, budget_sec=45, pytest_runner=remote)
+
+    assert result.status == "PASS"
+    assert calls == [(["python3", "-m", "pytest", "tests", "tests_bugfix"],
+                      tmp_path, 45)]
+
+
+def test_profile_non_pytest_command_stays_local_with_remote_runner_configured(tmp_path):
+    profile = TargetProfile(
+        version=1, test_roots=("tests",), cross_mode="command",
+        full_test_command=(sys.executable, "-c", "raise SystemExit(0)"),
+        selected_test_command=(sys.executable, "-c", "raise SystemExit(0)", "{test_files}"),
+    )
+    def forbidden_remote(*args, **kwargs):
+        raise AssertionError("non-pytest profile command was sent to remote pytest")
+
+    result = run_profile_tests(tmp_path, profile, pytest_runner=forbidden_remote)
+
+    assert result.status == "PASS"
+
+
+def test_profile_pytest_runner_disabled_falls_back_to_local_argv(tmp_path):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_local.py").write_text(
+        "def test_local():\n    assert True\n", encoding="utf-8")
+    profile = TargetProfile(
+        version=1, test_roots=("tests",), cross_mode="pytest",
+        full_test_command=(sys.executable, "-m", "pytest", "{test_roots}"),
+        selected_test_command=(sys.executable, "-m", "pytest", "{test_files}"),
+    )
+
+    result = run_profile_tests(
+        tmp_path, profile,
+        pytest_runner=lambda argv, *, cwd, budget_sec: None)
+
+    assert result.status == "PASS"
+
+
 def test_in_tree_symlink_tier_link_counts_through_its_referent(tmp_path):
     from tools.contest.gates import judge_worktree
 

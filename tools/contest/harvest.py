@@ -462,7 +462,7 @@ def _uncommitted_reason(lines: list[str]) -> Reason:
 
 def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
             budget_sec: float = 0.0, waited: float = 0.0, ahead: int = 0,
-            test_lock=None, pytest_runner=None,
+            test_lock=None, pytest_runner=None, profile_pytest_runner=None,
             profile: TargetProfile | None = None) -> Harvest:
     """Score one worktree against its ticket and return the verdict.
 
@@ -473,8 +473,10 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
     scorecard counts files under those roots whatever their extension, and the
     full command runs with the harvest budget, its structured status mapped to
     `tests_slow`/`tests_failed`. An explicit profile never uses the fixed-root
-    pytest runner, the remote dispatch, the flake rerun or the tier-skipping
-    heuristic, and no spawn/timeout error becomes a pass. With the roots
+    pytest runner, flake rerun or tier-skipping heuristic. Its configured pytest
+    command may use the host's remote pytest bridge; non-pytest profile commands
+    retain the local argv execution path. No spawn/timeout error becomes a pass.
+    With the roots
     on they run on the claim's commit, checked out into a throwaway worktree
     that is removed again in `finally`: this tree is never stashed, cleaned or
     checked out, and whatever it holds beyond the commit is reported as the
@@ -657,7 +659,8 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
                             # command, locally, with the harvest budget. The
                             # structured status decides; a token string never does.
                             result = run_profile_tests(
-                                target, profile, budget_sec=budget or None)
+                                target, profile, budget_sec=budget or None,
+                                pytest_runner=profile_pytest_runner)
                             facts["tests_run"] = result.summary()
                             if result.status == "TIMEOUT":
                                 reasons.append(Reason(

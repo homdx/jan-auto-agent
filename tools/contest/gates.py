@@ -430,7 +430,8 @@ def _budget_tail(header: str, r: subprocess.CompletedProcess) -> list[str]:
 
 
 def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None,
-                     profile=None, files=None, timeout_sec=None) -> tuple[str, list[str]]:
+                     profile=None, files=None, timeout_sec=None,
+                     profile_pytest_runner=None) -> tuple[str, list[str]]:
     """Same four roots as `run_tests`, plus the tail of the failing output.
 
     With a *profile* the command is the target's own, not the fixed-root pytest
@@ -471,7 +472,8 @@ def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None,
     tail: list[str] = []
     if profile is not None:
         result = run_profile_tests(cwd, profile, budget_sec=budget_sec,
-                                   timeout_sec=timeout_sec, files=files, repo=cwd)
+                                   timeout_sec=timeout_sec, files=files, repo=cwd,
+                                   pytest_runner=profile_pytest_runner)
         lines = ((result.stdout or "") + "\n" + (result.stderr or "")).strip().splitlines()
         tail.append(f"--- {'full' if files is None else 'selected'} command")
         tail.append("$ " + " ".join(result.command))
@@ -569,7 +571,8 @@ def _on_ticket(f: str, declared) -> bool:
     return any(d.endswith("/") and f.startswith(d) for d in declared)
 
 
-def judge_worktree(name, path, base, declared, want_tests, profile=None):
+def judge_worktree(name, path, base, declared, want_tests, profile=None,
+                   profile_pytest_runner=None):
     """The mechanical scorecard row for one agent worktree — facts only.
 
     *name* is the agent label, *path* its checkout, *base* the ref every agent
@@ -684,7 +687,9 @@ def judge_worktree(name, path, base, declared, want_tests, profile=None):
         row["off_ticket_files"] = ""
 
     if want_tests:
-        row["tests_run"] = (run_tests_detail(path, profile=profile)[0]
+        row["tests_run"] = (run_tests_detail(
+                                path, profile=profile,
+                                profile_pytest_runner=profile_pytest_runner)[0]
                            if profile is not None else run_tests(path))
     else:
         row["tests_run"] = "—"

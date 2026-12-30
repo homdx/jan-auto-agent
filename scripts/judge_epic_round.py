@@ -95,6 +95,7 @@ from tools.contest.target_profile import (  # noqa: E402 — the target-owned co
 from tools.auto.executor import make_executor  # noqa: E402
 from tools.contest.remote_pytest import (  # noqa: E402
     RemotePytestSettings,
+    execute_profile_pytest,
     load_remote_pytest_settings,
 )
 
@@ -759,6 +760,20 @@ def _cross_cell_id(p_name, i_name):
     return f"{_slug(p_name)}-on-{_slug(i_name)}-{digest}"
 
 
+def _profile_pytest_runner(settings, agent, executor_factory=None, *, least_loaded=False):
+    """Adapt pinned profile pytest argv to the configured remote pytest pool."""
+    if settings is None or not settings.enabled:
+        return None
+
+    def run(argv, *, cwd, budget_sec=None):
+        return execute_profile_pytest(
+            argv, cwd, budget_sec=budget_sec, settings=settings, agent=agent,
+            least_loaded=least_loaded,
+            executor_factory=executor_factory)
+
+    return run
+
+
 def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, workers,
                 out_dir=None, remote_settings=None, local_only=False,
                 executor_factory=None, remote_pytest_settings=None,
@@ -781,7 +796,10 @@ def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, work
                 "note": "NOT APPLICABLE: no selected test files"}
     if profile is not None:
         return _cross_cell_profile(p_name, p_path, files, i_name, i_ref, i_repo,
-                                  cell_timeout, out_dir, profile)
+                                  cell_timeout, out_dir, profile,
+                                  remote_settings=remote_settings,
+                                  local_only=local_only,
+                                  executor_factory=executor_factory)
     # The scratch dir name avoids xcross-, which a test of another entry may sweep (rc 127).
     scratch = tempfile.mkdtemp(prefix=f"judgecell-{_slug(p_name)}-{_slug(i_name)}-")
     basetemp = os.path.join(scratch, ".pytest_basetemp")
@@ -842,7 +860,8 @@ def _cross_cell(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout, work
 
 
 def _cross_cell_profile(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeout,
-                        out_dir, profile):
+                        out_dir, profile, remote_settings=None, local_only=False,
+                        executor_factory=None):
     """One cross cell for an explicit profile: P's files on I's code, profile command.
 
     pytest mode keeps the collision-safe `_xcross_` renaming and root tags and
@@ -864,8 +883,14 @@ def _cross_cell_profile(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeo
         if len(copied) != len(files):
             raise TargetConfigError("incomplete test selection")
         artifact_before = _cross_artifact_snapshot(scratch)
+        profile_runner = None
+        if remote_settings is not None and remote_settings.enabled and not local_only:
+            profile_runner = _profile_pytest_runner(
+                remote_settings, f"cross-{p_name}-on-{i_name}",
+                executor_factory=executor_factory, least_loaded=True)
         result = run_profile_tests(scratch, profile, timeout_sec=cell_timeout,
-                                  files=copied, repo=scratch)
+                                  files=copied, repo=scratch,
+                                  pytest_runner=profile_runner)
         artifacts = _save_cross_artifact_delta(
             scratch, artifact_before, out_dir, _cross_cell_id(p_name, i_name))
         execution = {"runner": "profile", "selected": profile.cross_mode,
@@ -1219,7 +1244,6 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
 
     log(f"\nCross — every entry's own tests, run on every implementation "
         f"(cells: {len(providers)} × {len(impls)})")
-    local_only = local_only or profile is not None
     remote_settings = remote_settings or RemotePytestSettings()
     if local_only:
         log("cross: local-only mode; remote pytest is bypassed")
@@ -2225,8 +2249,15 @@ def main():
 
     if profile is not None and profile.mode == LEGACY_MODE:
         profile = None
+    # Keep unit tests offline even when the operator's host agents.ini enables
+    # SSH pytest. In an actual judge process, profile pytest follows the same
+    # host pool as the harvest unless --cross-local-only is selected.
+    remote_settings = (RemotePytestSettings() if os.environ.get("PYTEST_CURRENT_TEST")
+                       else load_remote_pytest_settings())
     try:
-        rows = [judge_worktree(n, p, base, declared, a.tests, profile=profile)
+        rows = [judge_worktree(
+                    n, p, base, declared, a.tests, profile=profile,
+                    profile_pytest_runner=_profile_pytest_runner(remote_settings, n))
                 for n, p in trees]
     except (TargetConfigError, subprocess.TimeoutExpired) as exc:
         print(f"judge: NOT RUN — {exc}", file=sys.stderr)
@@ -2261,8 +2292,8 @@ def main():
         data = cross_tests(trees, base, ideal=a.ideal, jobs=a.jobs,
                            cell_timeout=a.cell_timeout, out_dir=out_dir,
                            round_no=a.round, ticket=name,
-                           remote_settings=(RemotePytestSettings() if a.cross_local_only or profile
-                                            else load_remote_pytest_settings()),
+                           remote_settings=(RemotePytestSettings()
+                                            if a.cross_local_only else remote_settings),
                            local_only=a.cross_local_only, provider=a.cross_provider,
                            profile=profile)
         crossed = not data.get("nothing_crossed", False) and not any(
