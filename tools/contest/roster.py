@@ -160,6 +160,8 @@ CONTEST_KEYS = (
     "draft_review_llm_profile",
     "blackbox_review_llm_profile",
     "blackbox_observer_enabled",
+    "blackbox_author_models",
+    "blackbox_reviewer_models",
     "blackbox_author_max_attempts",
     "blackbox_author_deadline_sec",
     "draft_map_budget",
@@ -505,6 +507,10 @@ class ContestConfig:
     draft_review_settings: LlmSettings | None = None
     #: WORKFLOW-2: profile of the independent reviewer of a black-box pack.
     blackbox_review_llm_profile: str = ""
+    #: WORKFLOW-2C: optional explicit model routes for black-box authors.
+    blackbox_author_models: tuple[str, ...] = ()
+    #: WORKFLOW-2C: optional independent reviewer routes for black-box packs.
+    blackbox_reviewer_models: tuple[str, ...] = ()
     #: WORKFLOW-2C: opt-in automatic blinded black-box observer flow. Absent
     #: or malformed means off, preserving today's single-pack observer.
     blackbox_observer_enabled: bool = False
@@ -950,6 +956,12 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
     # Read fail-open: only `blackbox review` needs it, and a typo there must not
     # stop the rest of the contest (KC-79's lazy profile rule).
     blackbox_review_profile = scalar("blackbox_review_llm_profile", "")
+    blackbox_author_models = tuple(
+        value.strip() for value in scalar("blackbox_author_models", "").split(",")
+        if value.strip())
+    blackbox_reviewer_models = tuple(
+        value.strip() for value in scalar("blackbox_reviewer_models", "").split(",")
+        if value.strip())
     #: Fail-open on purpose: a typo keeps the automatic flow off rather than
     #: raising into contest intake.
     blackbox_observer_enabled = flag("blackbox_observer_enabled", False)
@@ -1045,6 +1057,8 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
         draft_map_budget=draft_map_budget,
         draft_review_rounds=draft_review_rounds,
         blackbox_review_llm_profile=blackbox_review_profile,
+        blackbox_author_models=blackbox_author_models,
+        blackbox_reviewer_models=blackbox_reviewer_models,
         blackbox_observer_enabled=blackbox_observer_enabled,
         blackbox_author_max_attempts=blackbox_author_max_attempts,
         blackbox_author_deadline_sec=blackbox_author_deadline_sec,

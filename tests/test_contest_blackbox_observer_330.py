@@ -306,6 +306,42 @@ def test_routes_dedupe_identical_slots_keep_variants(monkeypatch):
     assert any(r.variant == "high" for r in routes)
 
 
+def test_explicit_blackbox_author_and_reviewer_models_are_independent(tmp_path, monkeypatch):
+    """Role-specific routes do not replace the contestant roster."""
+    from tools.contest.roster import load_roster
+    monkeypatch.setenv("KILO_CONFIG_CONTENT", json.dumps({"provider": {
+        "p": {"options": {"baseURL": "https://p.invalid/v1"}},
+        "q": {"options": {"baseURL": "https://q.invalid/v1"}},
+        "r": {"options": {"baseURL": "https://r.invalid/v1"}},
+    }}))
+    roster_path = _roster(tmp_path, enabled="true", agents=(
+        ("contestant", "p/contestant-model"),))
+    roster_text = roster_path.read_text().replace(
+        "[g]", "blackbox_author_models = q/author-model\n"
+        "blackbox_reviewer_models = r/reviewer-model\n[g]", 1)
+    roster_path.write_text(roster_text)
+    roster = load_roster(roster_path)
+    assert roster.blackbox_author_models == ("q/author-model",)
+    assert roster.blackbox_reviewer_models == ("r/reviewer-model",)
+    assert [(agent.provider_id, agent.model_id) for agent in roster.agents] == [
+        ("p", "contestant-model")]
+
+    authors = bo.routes_from_config(roster, models=",".join(roster.blackbox_author_models))
+    reviewers = bo.routes_from_config(roster, models=",".join(roster.blackbox_reviewer_models))
+    assignments = bo.review_assignments(authors, reviewer_routes=reviewers)
+    assert len(assignments) == 1
+    assert assignments[0].author.model_id == "author-model"
+    assert assignments[0].reviewer.model_id == "reviewer-model"
+    assert assignments[0].author.family != assignments[0].reviewer.family
+
+
+def test_explicit_reviewer_from_author_family_does_not_assign(tmp_path):
+    """A different variant of one model family is still self-review."""
+    author = bo.ModelRoute("p", "https://p.invalid/v1", "same-model", "high")
+    reviewer = bo.ModelRoute("p", "https://p.invalid/v1", "same-model", "low")
+    assert bo.review_assignments((author,), reviewer_routes=(reviewer,)) == ()
+
+
 def _tmp():
     import tempfile
     return Path(tempfile.mkdtemp())
@@ -358,9 +394,32 @@ def test_one_family_reports_not_run_before_any_model_or_probe():
     observer = bo.BlackBoxObserver(inputs, event_source=[])
     observer.step()
     assert observer.state.stage == bo.STAGE_NOT_RUN
-    assert "two distinct model families" in observer.state.reason
+    assert "at least two distinct model families" in observer.state.reason
     assert calls == {"author": 0, "review": 0, "run": 0}
     assert not log
+
+
+def test_empty_blackbox_author_routes_stop_before_model_calls():
+    root = _tmp()
+    target, base = t.init_target(root)
+    t.tmp_target = (target, base)
+    candidate, sha = t.clone_candidate(root, target, "c1", t.FIXED)
+    state_path = t.make_state(root, target, base,
+                              [t.agent_entry("c1", candidate, sha, "clone", base)])
+    acceptance = t.make_acceptance(root)
+    calls = []
+    observer = bo.BlackBoxObserver(bo.ObserverInputs(
+        target=target, state_path=state_path, private_dir=_tmp() / "private",
+        acceptance_map=acceptance, ticket_path=f"epic-tasks/{t.TICKET_NAME}",
+        contract="contract", profile=t.PROFILE,
+        author_call=lambda prompt: calls.append("author"),
+        reviewer_call=lambda prompt: calls.append("review"),
+        isolation=bo.RuntimeIsolation(lambda p, c: (True, "")), enabled=True,
+        routes=(), collect_dir=_collect_dir(root, base)), event_source=[])
+    observer.step()
+    assert observer.state.stage == bo.STAGE_NOT_RUN
+    assert "no author routes" in observer.state.reason
+    assert calls == []
 
 
 # ---------------------------------------------------------------------------

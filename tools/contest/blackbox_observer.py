@@ -733,7 +733,7 @@ def review_map(routes) -> dict:
             for assignment in review_assignments(routes)}
 
 
-def review_assignments(routes, packs=None) -> tuple:
+def review_assignments(routes, packs=None, reviewer_routes=None) -> tuple:
     """Assign every distinct author route to the previous family in the ring.
 
     *packs* is accepted for call-site symmetry; assignments are per distinct
@@ -741,6 +741,16 @@ def review_assignments(routes, packs=None) -> tuple:
     variant in a family gets a reviewer from the same previous family.
     """
     routes = _dedupe_routes(routes)
+    if reviewer_routes is not None:
+        reviewers = _dedupe_routes(reviewer_routes)
+        assignments = []
+        for route in routes:
+            reviewer = next((candidate for candidate in reviewers
+                             if candidate.family != route.family), None)
+            if reviewer is not None:
+                assignments.append(ReviewAssignment(
+                    route, reviewer, route.family, reviewer.family))
+        return tuple(assignments)
     families = []
     for route in routes:
         if route.family not in families:
@@ -1024,6 +1034,8 @@ class ObserverInputs:
     #: *entrant_routes* is an alias for callers using that name.
     routes: Any = None
     entrant_routes: Any = None
+    #: Dedicated reviewer routes, separate from the author route list.
+    reviewer_routes: Any = None
     #: Explicit post-round author/review mode. It is allowed only after every
     #: entrant is terminal and never authorizes hidden probe execution.
     terminal_review_only: bool = False
@@ -1622,8 +1634,18 @@ class BlackBoxObserver:
         if routes is not None:
             return _dedupe_routes(routes)
         if self.inputs.roster is not None:
-            return routes_from_config(self.inputs.roster)
+            config = self.inputs.roster
+            models = getattr(config, "blackbox_author_models", ())
+            return routes_from_config(config, models=",".join(models) if models else None)
         raise RouteError("no effective entrant routes: pass --models/--roster or inject routes")
+
+    def _auto_review_assignments(self) -> tuple:
+        reviewers = self.inputs.reviewer_routes
+        if reviewers is None and self.inputs.roster is not None:
+            models = getattr(self.inputs.roster, "blackbox_reviewer_models", ())
+            if models:
+                reviewers = routes_from_config(self.inputs.roster, models=",".join(models))
+        return review_assignments(self._auto_routes(), reviewer_routes=reviewers)
 
     def _auto_context(self) -> str:
         if getattr(self, "_auto_context_cache", None) is not None:
@@ -1721,27 +1743,32 @@ class BlackBoxObserver:
         collect_file.chmod(0o400)
 
     def _auto_preflight(self, round_state, *, advance=True) -> bool:
-        """Verify every precondition before any model or probe call: routes,
-        at least two independent families, and Collect for the pinned base."""
+        """Verify author/reviewer independence and Collect before model calls."""
         try:
             if not self._author_review_clearance(round_state):
                 return False
             routes = self._auto_routes()
-            families = []
-            for route in routes:
-                if route.family not in families:
-                    families.append(route.family)
-            if len(families) < 2:
+            if not routes:
                 self._set_stage(
                     STAGE_NOT_RUN,
-                    reason=("automatic black-box flow needs at least two distinct model "
-                            f"families; got {len(families)} "
-                            f"({', '.join(r.label for r in routes) or 'none'})"))
+                    reason="automatic black-box flow has no author routes")
+                return False
+            assignments = self._auto_review_assignments()
+            if len(assignments) != len(routes):
+                self._set_stage(
+                    STAGE_NOT_RUN,
+                    reason=("automatic black-box flow needs an independent reviewer "
+                            "route for every author; configure blackbox_reviewer_models "
+                            "or provide at least two distinct model families in the "
+                            "launch roster"))
                 return False
             context = self._auto_context()
             self._auto_context_cache = context
-            routes_digest = ic.sha256_bytes(
-                ic.canonical_bytes([route.to_dict() for route in routes]))
+            reviewer_routes = _dedupe_routes(self.inputs.reviewer_routes or ())
+            routes_digest = ic.sha256_bytes(ic.canonical_bytes({
+                "authors": [route.to_dict() for route in routes],
+                "reviewers": [route.to_dict() for route in reviewer_routes],
+            }))
             collect_digest = ic.sha256_bytes(ic.canonical_bytes(context))
             if self._state.routes_digest and self._state.routes_digest != routes_digest:
                 raise RouteError("entrant routes changed since observation")
@@ -2053,7 +2080,7 @@ class BlackBoxObserver:
         """
         route = ModelRoute(**{k: entry["route"][k] for k in
                              ("provider_id", "base_url", "model_id", "variant", "name")})
-        assignments = review_assignments(self._auto_routes())
+        assignments = self._auto_review_assignments()
         assignment = next((item for item in assignments if item.author.key == route.key), None)
         if assignment is None:
             raise ic.PackError("no reviewer assignment for this author route")
@@ -2785,9 +2812,18 @@ def _wire_models(inputs: ObserverInputs, config: ContestConfig) -> None:
         inputs.enabled = True
         if inputs.routes is None:
             try:
-                inputs.routes = routes_from_config(config)
+                inputs.routes = routes_from_config(
+                    config,
+                    models=(",".join(config.blackbox_author_models)
+                            if config.blackbox_author_models else None))
             except Exception:  # noqa: BLE001 — preflight records NOT RUN
                 inputs.routes = ()
+        if inputs.reviewer_routes is None and config.blackbox_reviewer_models:
+            try:
+                inputs.reviewer_routes = routes_from_config(
+                    config, models=",".join(config.blackbox_reviewer_models))
+            except Exception:  # noqa: BLE001 — preflight records NOT RUN
+                inputs.reviewer_routes = ()
     from tools.contest.draft import llm_call_for
     author = config.draft_llm_profile or config.gate_llm_profile
     reviewer = config.blackbox_review_llm_profile
