@@ -558,3 +558,156 @@ All added tests are offline (fake ContestBackend/fake Collect, no real VM or
 provider); a fixture that binds an HTTP port carries
 `@pytest.mark.xdist_group("port_bound_http_servers")`. Tier with
 `python3 scripts/sync_test_tiers.py`.
+
+---
+
+## WORKFLOW-3 — run and resume one target workflow
+
+The workflow connects drafting, the contest, the observer/pack approval, the
+mechanical report and recovery in one durable state. It never bypasses ticket
+lint, independent review or the human approval, and it never launches a queued
+ticket directly.
+
+### Start, inspect, resume
+
+```text
+python3 -m tools.contest workflow start --target REPO --brief 'TEXT'
+python3 -m tools.contest workflow start --target REPO --ticket epic-tasks/07-x.md
+python3 -m tools.contest workflow start --target REPO --plan .agent/plan.json --task AUTO-T1
+python3 -m tools.contest workflow status --target REPO --id ID [--json]
+python3 -m tools.contest workflow resume --target REPO --id ID
+python3 -m tools.contest workflow resume --target REPO --id ID --approve-ticket DIGEST --actor NAME
+python3 -m tools.contest workflow resume --target REPO --id ID --approve-pack DIGEST --actor NAME
+python3 -m tools.contest workflow resume --target REPO --id ID --revise ticket|pack --reason TEXT
+python3 -m tools.contest workflow resume --target REPO --id ID --disposition LEAD_ID accept|confirm --digest DIGEST --actor NAME --reason TEXT
+```
+
+`--brief`, `--ticket` or the `--plan` + `--task` pair is exactly one input.
+`--ticket` selects an already committed target ticket; it still goes through
+lint, independent review and user approval, and a queued ticket is routed
+through a revision instead of being launched. `--plan/--task` uses
+`prepare_plan_task(allow_unmarked=False)` and holds before any model call when
+the plan evidence is missing, incomplete, stale or ineligible; a brief or
+`--ticket` start proceeds with missing Auto/collect data as advisory.
+
+Start accepts `--config HOST_INI` (host `agents.ini` for Auto settings, default
+the running host's), `--roster PATH` (the host roster; default the host's
+`contest.ini`), `--observer-dir DIR`, `--isolation-check HOST_EXECUTABLE` and
+`--contract FILE`. The host is the running checkout, never the target's CWD or
+a caller-supplied mode: an isolated checkout that is both host and target may
+use `BUILTIN_DEFAULTS`, while an external target must load a valid committed
+`contest-target.json` as `PROFILE` before any model call or contest dispatch.
+`LEGACY_DEFAULTS`, a missing/malformed profile or drift holds at
+`target_setup_required` with the exact problem and starts no contest. The
+resolved host roster and the pinned observer settings are reused on resume; only
+secret-free paths/identities and effective non-secret settings are stored.
+
+Quotes are part of the interface, in the CLI and in the REPL:
+
+```text
+/workflow start --target '/tmp/my repo' --brief 'add --flag and another'
+/workflow status --target '/tmp/my repo' --id ID
+/workflow resume --target '/tmp/my repo' --id ID --approve-ticket DIGEST --actor op
+```
+
+Both `/workflow` and `/contest` parse with `shlex.split`, so quoted paths and
+briefs with spaces survive; malformed quoting prints usage and leaves the REPL
+alive. The help texts carry the same examples.
+
+### State and allocation
+
+The authoritative record is
+`<target>/contest-out/workflows/<workflow-id>/workflow.json` with an adjacent
+`workflow.lock`. Writes use a temp file in the same directory, flush/fsync and
+atomic replace under the workflow lock; number allocation uses a target-wide
+lock and checks live tickets, the intended branch and active reservations. A
+new brief or imported plan task uses `epic-tasks/NN-workflow-ID.md` (the number
+is reserved up front); `--ticket` reserves the existing tracked number/path at
+the source commit and exempts only that verified path from the taken-round
+check. Any other file with the same number is refused. The state records the
+target real path/common dir, original HEAD, host roster, secret-free drafter
+and entrant identities with alternatives, the allocated ticket number/path,
+ticket workflow ID, Git blob ID and commit SHA, review/approval hashes, the
+contest round/base/output, target profile hash, entrant states/commits, stage
+statuses/artifact digests and the current phase. `contest-out` is output-only;
+workflow artifacts never modify tracked target source.
+
+### Ticket review, approval and publication
+
+The workflow stamps `**Workflow-ID:**` and `**Brief-SHA256:**` before lint and
+review, requires an `## Acceptance` section with at least one top-level list
+item (dash/star/numbered, continuations preserved, fenced examples ignored),
+assigns `acceptance:01`, `acceptance:02`, … in source order, and requires an
+explicit `**Public behavior:** required` or `none`. The independent review must
+return the same decision and a reason; a missing decision, a disagreement or a
+missing review holds at `ticket_needs_revision`.
+
+A queued ticket is never launchable. A `--ticket` that is queued keeps its
+original bytes and is revised/re-reviewed; a generated open draft that fails is
+demoted to queued and its prior review invalidated. After a revision passes,
+it is set to `open` and put through the final digest, lint, independent review
+and user approval. Approval must match the displayed SHA-256 exactly; stale
+actions are refused before any write. On approval the workflow publishes only
+the reviewed bytes on `contest-legs`, with the clean-tree guard (unrelated
+tracked edits refuse), the branch/base preflight, the journaled path only
+(plus genuinely missing helper scripts), and reuse of an identical commit when
+nothing changed. The pinned base is that commit; the round runs with
+`--ticket NN --base <commit> --out <target>/contest-out/NN --legs 1` and the
+host roster. Before dispatch the workflow verifies the base contains exactly
+that ticket path and blob, and refuses a foreign file with the same number.
+
+`--revise ticket` persists the prior bytes and findings before writing a saved
+revision, reruns lint and independent review, and keeps the revision queued
+until it passes, then opens it for the final gate. `--revise pack` records the
+revision and invalidates affected pack approvals and downstream evidence.
+Pack approvals are digest-bound, one action per invocation, and never imply
+consent to another pack; an approved `none` public-behavior exemption skips
+pack approval and execution, while a decline leaves a hold. `--disposition
+LEAD_ID accept|confirm` requires `--digest` in addition to the lead id and
+records the actor and UTC time.
+
+### Observer, rework and report
+
+When the host roster enables the black-box observer, the workflow hands the
+observer its exact inputs (state path, target, ticket-relative path, Acceptance
+map, public contract, private revision directory, isolation and effective
+roster) and a pinned route snapshot; the observer must not re-resolve routes
+from a mutable environment on resume. An unresolved endpoint is observer
+`NOT RUN` without rewriting candidate READY/harvest state, and a missing
+boundary is visible `NOT RUN` without authoring or execution. Rework requests
+are journaled by round/leg/agent/old SHA/pack digest/attempt, revalidated
+against the pinned digest, current READY SHA, workspace and budget, claimed
+atomically, and never reopen a READY round through ordinary resume.
+
+After the contest, the workflow writes
+`<target>/contest-out/NN/workflow/REPORT.md` and `report.json` (version 1,
+stable stage IDs). Eligible candidates are only `READY` entrants whose
+`AgentRun.commit` is exactly one commit above base in their own recorded
+workspace; non-READY entrants are diagnostics and cannot become model
+recommendations. Suites, cross tests and the observer run against immutable
+identities, checkpoints are atomic and reused only after schema/hash
+verification, and the aggregate precedence is `FAIL`, required `NOT RUN`,
+`NEEDS REVIEW`, `PASS`. Missing evidence, a missing cell, a failing cell, a
+black-box timeout, an empty cross with tests expected, a `behaviour` lead
+without a digest-bound disposition, malformed state or target/profile/base
+drift produce the exact non-PASS status; `model_review` is
+`NOT RUN (ticket 332 not installed)` until 332 lands. The phase becomes
+`mechanical_complete` when the report is durable, independently of pass/fail.
+
+### Recovery
+
+Interruptions after ticket write, ticket commit, pack approval, contest state
+write or a completed cell recover by exact workflow/ticket/base/pack/candidate
+identity without duplicate commits or checks. A pending write/commit finishes
+from saved bytes after verifying the staged changes belong exclusively to that
+operation; an existing matching commit is reused; an unrelated change is never
+overwritten and a saved revision is never redrafted. A contest runner that
+exits `EXIT_NO_READY` with a valid terminal state is a completed no-READY
+outcome; an intake failure or missing/malformed state blocks advancement.
+Resume a nonterminal round with the runner's `--resume` rather than creating a
+new round, and reuse terminal rounds even after a crash before the workflow
+checkpoint. A workflow lock is held during state writes and released during the
+blocking contest call; a second CLI invocation may submit a digest-bound
+approval to the existing owner but must not dispatch another runner. Repeated
+resume with unchanged inputs is idempotent and does not alter candidate
+worktrees or tracked target files.

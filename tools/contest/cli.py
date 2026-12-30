@@ -2380,8 +2380,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
                argv=getattr(args, "argv", None), dry_run=True)
         return EXIT_FAILED
     try:
+        # WORKFLOW-3: the host is the running checkout when --target names one,
+        # so an isolated checkout that is both host and target uses
+        # BUILTIN_DEFAULTS while a genuinely external target is external. A
+        # standalone `run` with no --target keeps the historical CWD-is-the-target
+        # default; the workflow always passes --target and its trusted host.
+        from tools.contest.workflow import _host_root as _running_host_root
+        if args.target:
+            _host_root = _running_host_root()
+            _external = repo != _host_root
+        else:
+            _host_root = repo
+            _external = False
         target_profile = load_target_profile(
-            repo, pinned_base, external=bool(args.target),
+            repo, pinned_base, host_repo=_host_root, external=_external,
             warn=lambda message: print(f"intake: {message}", file=sys.stderr))
     except TargetConfigError as exc:
         print(f"intake: target profile refused: {exc}", file=sys.stderr)
@@ -3034,6 +3046,98 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _workflow_driver(args: argparse.Namespace):
+    """Build a WorkflowDriver from the parsed workflow flags."""
+    from tools.contest.workflow import WorkflowDriver, WorkflowError
+    return WorkflowDriver(
+        target=getattr(args, "target", None),
+        roster=getattr(args, "roster", None),
+        config_path=getattr(args, "config", None),
+        auto_config_path=getattr(args, "config", None),
+        observer_dir=getattr(args, "observer_dir", None),
+        isolation_check=getattr(args, "isolation_check", None),
+        contract=getattr(args, "contract", None),
+    )
+
+
+def cmd_workflow_start(args: argparse.Namespace) -> int:
+    """`workflow start --target REPO (--brief TEXT | --ticket PATH | --plan PATH --task ID)`.
+
+    Creates the authoritative state, allocates the ticket number under the
+    target-wide lock, and runs the host/target preflight before any model call.
+    A hold (drafting, review, approval) is a successful start that the operator
+    resumes; invalid input or a duplicate start is exit 1.
+    """
+    from tools.contest.workflow import (EXIT_FAILED, EXIT_HOLD, EXIT_OK,
+                                       PHASE_TARGET_SETUP, PHASE_TICKET_READY,
+                                       PHASE_TICKET_NEEDS_REVISION, PHASE_PACK_READY,
+                                       WorkflowError, WorkflowDriver)
+    driver = _workflow_driver(args)
+    try:
+        state = driver.start(
+            brief=getattr(args, "brief", None),
+            ticket=getattr(args, "ticket", None),
+            plan=getattr(args, "plan", None),
+            task=getattr(args, "task", None),
+            workflow_id=getattr(args, "id", None))
+    except WorkflowError as exc:
+        print(f"workflow start: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+    if state.phase in (PHASE_TICKET_READY, PHASE_TICKET_NEEDS_REVISION,
+                      PHASE_PACK_READY, PHASE_TARGET_SETUP):
+        print(f"workflow {state.workflow_id}: {state.phase}", file=sys.stderr)
+        if state.phase == PHASE_TICKET_READY:
+            print(f"  ticket: {state.ticket_path} sha256={state.ticket_sha256}",
+                  file=sys.stderr)
+            print(f"  approve: workflow resume --target {state.target} "
+                  f"--id {state.workflow_id} --approve-ticket {state.ticket_sha256} "
+                  f"--actor NAME", file=sys.stderr)
+        elif state.phase == PHASE_TARGET_SETUP and state.extra.get("target_setup_error"):
+            print(f"  {state.extra['target_setup_error']}", file=sys.stderr)
+        return EXIT_OK
+    return EXIT_OK
+
+
+def cmd_workflow_status(args: argparse.Namespace) -> int:
+    """`workflow status --target REPO --id ID` — read-only."""
+    from tools.contest.workflow import EXIT_FAILED
+    driver = _workflow_driver(args)
+    try:
+        return driver.status(getattr(args, "id", None),
+                             json=getattr(args, "json", False))
+    except Exception as exc:  # noqa: BLE001 — status never raises into the CLI
+        print(f"workflow status: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+
+
+def cmd_workflow_resume(args: argparse.Namespace) -> int:
+    """`workflow resume --target REPO --id ID [one action]`."""
+    from tools.contest.workflow import EXIT_FAILED
+    driver = _workflow_driver(args)
+    disposition = None
+    if getattr(args, "disposition", None):
+        if len(args.disposition) != 2:
+            print("workflow resume: --disposition needs LEAD_ID accept|confirm",
+                  file=sys.stderr)
+            return EXIT_FAILED
+        disposition = (args.disposition[0], args.disposition[1])
+    try:
+        return driver.resume(
+            getattr(args, "id", None),
+            approve_ticket=getattr(args, "approve_ticket", None),
+            approve_pack=getattr(args, "approve_pack", None),
+            revise=getattr(args, "revise", None),
+            disposition=disposition[0] if disposition else None,
+            decision=disposition[1] if disposition else None,
+            digest=getattr(args, "digest", None),
+            actor=getattr(args, "actor", None),
+            reason=getattr(args, "reason", None),
+        )
+    except Exception as exc:  # noqa: BLE001 — a refused action is a clean exit
+        print(f"workflow resume: {exc}", file=sys.stderr)
+        return EXIT_FAILED
+
+
 def cmd_draft(args: argparse.Namespace) -> int:
     """`draft --target REPO "brief" [--round NN] [--out FILE] [--run] [--no-review]`.
 
@@ -3442,6 +3546,10 @@ def _parser() -> argparse.ArgumentParser:
                            help="the source commit the citations are validated against "
                                 "(default HEAD)")
     plancheck.set_defaults(func=cmd_plan_check)
+
+    # WORKFLOW-3: the durable target workflow (start/status/resume).
+    from tools.contest.workflow import add_workflow_command
+    add_workflow_command(sub)
 
     # WORKFLOW-2: the black-box pack commands live in interface_check and are
     # imported here so the parser can register them; nothing else runs at import.

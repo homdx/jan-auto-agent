@@ -1907,10 +1907,23 @@ def _resolve_state(state):
     return RoundState.from_dict(dict(data))
 
 
-def load_profile_for(target, base_sha):
-    """Load the pinned target profile, external, with the loader's sentinel hash."""
+def load_profile_for(target, base_sha, *, host_repo=None):
+    """Load the pinned target profile, deciding external from the running host.
+
+    WORKFLOW-3: the host is the running checkout (or an explicit *host_repo*),
+    not a caller-supplied mode and not the target's own directory. A target
+    equal to the host may use BUILTIN_DEFAULTS; any other target is external and
+    keeps the loader's LEGACY_DEFAULTS sentinel when it has no profile.
+    """
+    if host_repo is None:
+        from tools.contest.workflow import _host_root
+        host_repo = _host_root()
+    target_path = Path(target).resolve()
+    host_path = Path(host_repo).resolve()
+    external = target_path != host_path
     try:
-        return load_target_profile(Path(target), base_sha, external=True)
+        return load_target_profile(Path(target), base_sha, host_repo=host_path,
+                                  external=external)
     except TargetConfigError as exc:
         raise PackError(str(exc)) from exc
 

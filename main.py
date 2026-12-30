@@ -692,6 +692,13 @@ Available commands
                               Passes every flag straight to
                               `python3 -m tools.contest run`.
                               /contest --help for the full flag list.
+  /workflow start --target REPO --brief 'TEXT'   Start a durable workflow
+                         (or --ticket PATH / --plan PATH --task ID).
+  /workflow status --target REPO --id ID     Read-only state.
+  /workflow resume --target REPO --id ID [--approve-ticket DIGEST --actor NAME]
+                         Apply one action or stop at the hold.
+                         Quote paths/briefs with spaces:
+                         /workflow start --target '/tmp/my repo' --brief 'add --flag'
   /collect             Bring the structural project model in [collect] dir
                         (default .collect/) up to date. Read-only to the
                         source tree. Freshness-gated: a no-op (no writes) if
@@ -1391,10 +1398,17 @@ def main():
                 print()
                 continue
 
-            # KC-33: /contest forwards everything after it to tools.contest.cli.main; a bare /contest prints its help.
-            if _command == "/contest":
-                body = user_input[len("/contest"):].strip()
-                argv = body.split() if body else ["--help"]
+            # KC-33: /contest and /workflow forward everything after them to
+            # tools.contest.cli.main with shlex.split, so quoted external paths
+            # and briefs with spaces survive; a bare command prints its help.
+            if _command in ("/contest", "/workflow"):
+                body = user_input[len(_command):].strip()
+                import shlex
+                try:
+                    argv = shlex.split(body) if body else ["--help"]
+                except ValueError as exc:
+                    print(f"[{_ts()}] ⚠️  malformed quoting in {_command}: {exc}")
+                    continue
                 from tools.contest.cli import main as _contest_main
                 try:
                     _rc = _contest_main(argv)

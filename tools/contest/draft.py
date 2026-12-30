@@ -214,10 +214,18 @@ _FENCE_RE = re.compile(r"```[^\n]*\n([\s\S]*?)```")
 
 @dataclass(frozen=True)
 class ReviewResult:
-    """The reviewer's verdict on one draft: ``ok`` and one problem per line."""
+    """The reviewer's verdict on one draft: ``ok`` and one problem per line.
+
+    WORKFLOW-3 extends the result with the independent review's public-behavior
+    decision (``required`` or ``none``, or ``unknown`` when the reply did not
+    name one) and a short reason. Standalone reviews leave them unset, so the
+    old ``ok``/``problems`` reading is unchanged.
+    """
 
     ok: bool
     problems: tuple
+    public_behavior: str = "unknown"
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -247,6 +255,11 @@ class DraftResult:
     rejected_path: Optional[Path] = None
     number: Optional[int] = None
     commit: Optional[CommitResult] = None
+    # WORKFLOW-3: the workflow-mode stamp, Acceptance mapping and decision.
+    workflow_id: Optional[str] = None
+    brief_sha256: Optional[str] = None
+    acceptance_map: tuple = ()
+    public_behavior: Optional[str] = None
 
 
 # Reading the collect output
@@ -574,7 +587,7 @@ def _evidence_block(evidence) -> str:
 
 def build_prompt(brief: str, maps: list, *, round_no: int, format_spec: str = None,
                  sources: list = None, rules: Optional[tuple] = None,
-                 evidence=None) -> str:
+                 evidence=None, workflow_block: dict = None) -> str:
     """The one prompt the draft call gets: the brief, the maps, the format.
 
     *maps* is `maps_text`, already cut. The brief is copied verbatim and the
@@ -616,6 +629,25 @@ def build_prompt(brief: str, maps: list, *, round_no: int, format_spec: str = No
             "No collect data was available for this repo. Write the ticket from the "
             "brief alone and keep `**File:**` and `**Symbol:**` to paths and names "
             "the brief itself names.",
+        ]
+    if workflow_block is not None:
+        parts += [
+            "",
+            "## The workflow — provenance and explicit decisions",
+            "",
+            f"Workflow: {workflow_block.get('workflow_id', '')}",
+            f"Brief SHA-256: {workflow_block.get('brief_sha256', '')}",
+            "",
+            "The ticket must carry these exact header fields, in addition to the "
+            "usual ones:",
+            "",
+            f"- `**Workflow-ID:** {workflow_block.get('workflow_id', '')}`",
+            f"- `**Brief-SHA256:** {workflow_block.get('brief_sha256', '')}`",
+            "- `**Public behavior:** required` or `**Public behavior:** none`",
+            "",
+            "The `## Acceptance` section must hold at least one top-level list "
+            "item (dash, star or numbered); that list is the acceptance mapping "
+            "and must not be empty. Do not put acceptance items inside a fence.",
         ]
     parts += [
         "",
@@ -696,7 +728,159 @@ def _new_under_existing(repo: Path, rel: str) -> bool:
     return parent.is_dir() or (parent != repo and parent.parent.is_dir())
 
 
-def lint_ticket(text, artifact, *, repo=None, tasks_dir=None, round_no=None) -> list:
+#: `**Public behavior:** required|none` — the ticket's explicit declaration.
+_PUBLIC_BEHAVIOR_RE = re.compile(
+    r"^\*\*Public behavior:\*\*\s*([^\n]*?)\s*$", re.MULTILINE)
+
+#: `## Acceptance` → its body, up to the next heading.
+_ACCEPTANCE_HEADING_RE = re.compile(r"^##\s+Acceptance\s*$", re.MULTILINE)
+_NEXT_HEADING_RE = re.compile(r"^##\s+", re.MULTILINE)
+
+#: A top-level list item (dash, star or numbered) — the only things that
+#: count toward the Acceptance mapping. Indented nested lists are continuations.
+_ACCEPTANCE_ITEM_RE = re.compile(r"^\s{0,3}(?:[-*+]|\d+[.)])\s+(.*)$")
+
+
+def parse_acceptance(text: str) -> list:
+    """The Acceptance section's top-level list items, in source order.
+
+    Returns ``[{"id": "acceptance:01", "text": ...}, ...]``. Fenced examples
+    are ignored, numbered and dash items both count, and continuation lines
+    (indented, or an unindented line that is not a new item) join the item
+    above them. An absent section or an empty list gives ``[]``.
+    """
+    if not isinstance(text, str):
+        return []
+    match = _ACCEPTANCE_HEADING_RE.search(text)
+    if match is None:
+        return []
+    body = text[match.end():]
+    next_heading = _NEXT_HEADING_RE.search(body)
+    if next_heading is not None:
+        body = body[:next_heading.start()]
+    # Fenced examples are not claims; drop whole fences before scanning.
+    body = _FENCE_RE.sub("", body)
+    items = []
+    current = None
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        item_match = _ACCEPTANCE_ITEM_RE.match(line)
+        if item_match is not None:
+            if current is not None:
+                items.append(current)
+            current = {"id": None, "text": item_match.group(1).strip()}
+        elif current is not None:
+            # A continuation of the previous item, including a nested bullet.
+            current["text"] = f"{current['text']} {stripped}"
+    if current is not None:
+        items.append(current)
+    for index, item in enumerate(items, 1):
+        item["id"] = f"acceptance:{index:02d}"
+    return items
+
+
+def public_behavior(text: str) -> Optional[str]:
+    """The ticket's `**Public behavior:**` decision: ``required``, ``none`` or None."""
+    if not isinstance(text, str):
+        return None
+    match = _PUBLIC_BEHAVIOR_RE.search(text)
+    if match is None:
+        return None
+    value = match.group(1).strip().lower()
+    if value.startswith("required"):
+        return "required"
+    if value.startswith("none"):
+        return "none"
+    return None
+
+
+_public_behavior = public_behavior
+
+
+def _stamp_workflow(text: str, workflow_id: str, brief_sha256: str) -> str:
+    """Add the workflow and brief header fields, after the title line.
+
+    The stamp is inserted, never appended to the model's reply as a whole, so
+    the ticket still starts with its H1 and the slug keeps working.
+    """
+    stamp = (f"**Workflow-ID:** {workflow_id}\n"
+             f"**Brief-SHA256:** {brief_sha256}\n\n")
+    title = re.match(r"^#\s+[^\n]*\n", text)
+    if title is not None:
+        return text[:title.end()] + "\n" + stamp + text[title.end():]
+    return stamp + text
+
+
+def _open_rendering(text: str) -> str:
+    """The text with `**Status:** queued` rendered open, for the lint gate."""
+    return re.sub(r"^\*\*Status:\*\*\s*queued\b", "**Status:** open", text,
+                  count=1, flags=re.IGNORECASE | re.MULTILINE)
+
+
+def _workflow_block(workflow: Optional[dict]) -> Optional[dict]:
+    """The build_prompt/review block for workflow mode.
+
+    The authoring prompt gets the workflow id and brief digest but not a fixed
+    public-behavior value: the drafter decides and states it, and the lint
+    requires it. The review block carries the same id, digest and decision that
+    the finished ticket must show.
+    """
+    if workflow is None:
+        return None
+    return {
+        "workflow_id": workflow.get("workflow_id", ""),
+        "brief_sha256": workflow.get("brief_sha256", ""),
+        "acceptance_map": workflow.get("acceptance_map") or (),
+        "public_behavior": workflow.get("public_behavior") or "",
+    }
+
+
+def _add_public_behavior(text: str, value: str) -> str:
+    """Insert `**Public behavior:** <value>` as a header field."""
+    field = f"**Public behavior:** {value}"
+    pattern = re.compile(r"^\*\*(?:Status|Severity|File|Symbol|Round|Size|Also touches):\*\*[^\n]*\n",
+                        re.MULTILINE)
+    match = pattern.search(text)
+    if match is not None:
+        return text[:match.end()] + field + "\n" + text[match.end():]
+    return field + "\n" + text
+
+
+def _workflow_problems(text: str, *, round_no: Optional[int],
+                      tasks_dir, exempt_path: Optional[str] = None,
+                      artifact=None, repo=None) -> list:
+    """The lint plus the workflow's own ticket requirements.
+
+    A queued draft is linted on a temporary open-status rendering — only the
+    final open bytes may satisfy the launch gate, so the queued bytes must be
+    otherwise identical. The workflow stamp, a non-empty Acceptance mapping and
+    an explicit `**Public behavior:**` are required before a ticket can be
+    reviewed or launched.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return ["the draft is empty"]
+    problems = []
+    if "**Workflow-ID:**" not in text:
+        problems.append("missing **Workflow-ID:** header field")
+    if "**Brief-SHA256:**" not in text:
+        problems.append("missing **Brief-SHA256:** header field")
+    if parse_acceptance(text) == []:
+        problems.append("'## Acceptance' must hold at least one top-level list item")
+    behavior = public_behavior(text)
+    if behavior is None:
+        problems.append("missing **Public behavior:** header field (required or none)")
+    elif behavior not in ("required", "none"):
+        problems.append(f"**Public behavior:** must be 'required' or 'none', got '{behavior}'")
+    problems.extend(
+        lint_ticket(_open_rendering(text), artifact, repo=repo, tasks_dir=tasks_dir,
+                    round_no=round_no, exempt_path=exempt_path))
+    return problems
+
+
+def lint_ticket(text, artifact, *, repo=None, tasks_dir=None, round_no=None,
+                exempt_path=None) -> list:
     """The problems with a drafted ticket, one string each — pure, no LLM.
 
     ``artifact`` is `load_artifact` (so it may be ``None``), *repo* and
@@ -768,8 +952,22 @@ def lint_ticket(text, artifact, *, repo=None, tasks_dir=None, round_no=None) -> 
                     f"**Round:** must be {int(round_no)}, the round this draft writes, "
                     f"got {wanted}")
             elif tasks_dir is not None and round_taken(tasks_dir, wanted):
-                problems.append(
-                    f"**Round:** {wanted} is taken — {TASKS_DIR}/{wanted:02d}-*.md already exists")
+                existing = _ticket_paths_for_number(tasks_dir, wanted)
+                if exempt_path is not None:
+                    exempt_path_obj = Path(exempt_path)
+                    if not exempt_path_obj.is_absolute() and repo is not None:
+                        exempt_path_obj = (Path(repo) / exempt_path_obj)
+                    exempt = exempt_path_obj.resolve()
+                else:
+                    exempt = None
+                foreign = [
+                    path for path in existing
+                    if exempt is None or path.resolve() != exempt
+                ]
+                if foreign:
+                    problems.append(
+                        f"**Round:** {wanted} is taken — "
+                        f"{TASKS_DIR}/{wanted:02d}-*.md already exists")
     elif round_no is not None:
         problems.append(f"**Round:** must be {int(round_no)}")
 
@@ -777,6 +975,19 @@ def lint_ticket(text, artifact, *, repo=None, tasks_dir=None, round_no=None) -> 
 
 
 # Round number and file name
+
+def _ticket_paths_for_number(tasks_dir, number: int) -> list:
+    """Every `epic-tasks/NN-*.md` for *number*, including zero-padded forms."""
+    try:
+        folder = Path(tasks_dir)
+        if not folder.is_dir():
+            return []
+        return [path for path in folder.glob("*.md")
+                if (match := _TICKET_RE.match(path.name))
+                and int(match.group(1)) == int(number)]
+    except (TypeError, ValueError, OSError):
+        return []
+
 
 def round_taken(tasks_dir, number) -> bool:
     """Whether `<tasks_dir>/<NN>-*.md` exists for *number* — `False` for no folder."""
@@ -804,7 +1015,7 @@ def next_round(tasks_dir, start: int = 1) -> int:
 # The review: the gate model's verdict on the draft
 
 def build_review_prompt(brief: str, ticket_text: str, checklist: str = None,
-                        evidence=None) -> str:
+                        evidence=None, workflow: dict = None) -> str:
     """The one prompt the review call gets: the brief, the ticket, the checklist.
 
     The same shape as `build_prompt`: the brief first, because the ticket has to
@@ -815,6 +1026,12 @@ def build_review_prompt(brief: str, ticket_text: str, checklist: str = None,
     is appended verbatim, so the reviewer compares the proposed ticket with the
     cited source evidence and flags unsupported claims — the identical record
     bytes and digest the author was shown, on every attempt and rework.
+
+    *workflow* is the workflow-mode block (WORKFLOW-3): the workflow id, the
+    brief digest, the ordered Acceptance mapping and the public-behavior
+    decision the ticket must carry. The reviewer answers those two extra JSON
+    fields, so a workflow review cannot silently approve a ticket that never
+    declared its public behavior or skipped the Acceptance mapping.
     """
     parts = [
         "Decide whether the ticket below is worth an agent's hour. Judge it "
@@ -831,37 +1048,66 @@ def build_review_prompt(brief: str, ticket_text: str, checklist: str = None,
     ]
     if evidence is not None:
         parts += ["", _evidence_block(evidence).rstrip()]
+    if workflow is not None:
+        mapping = "\n".join(
+            f"- {item.get('id')}: {item.get('text', '')}"
+            for item in (workflow.get("acceptance_map") or ())) or "(none)"
+        parts += [
+            "",
+            "## The workflow — the ticket's declared provenance",
+            "",
+            f"Workflow: {workflow.get('workflow_id', '')}",
+            f"Brief SHA-256: {workflow.get('brief_sha256', '')}",
+            f"Public behavior: {workflow.get('public_behavior', '')}",
+            "",
+            "Acceptance mapping (source order):",
+            "",
+            mapping,
+            "",
+            "The ticket must carry these exact header fields:",
+            "",
+            f"- `**Workflow-ID:** {workflow.get('workflow_id', '')}`",
+            f"- `**Brief-SHA256:** {workflow.get('brief_sha256', '')}`",
+            "- `**Public behavior:** required` or `**Public behavior:** none`",
+            "",
+            "The ticket's `## Acceptance` list is the mapping above; the reviewer "
+            "checks that every id exists in the section and that the ticket never "
+            "drops or reorders it.",
+        ]
     parts += [
         "",
         "## The checklist — every item must pass",
         "",
         checklist or REVIEW_CHECKLIST,
         "",
-        'Answer JSON only: {"ok": true|false, "problems": ["one sentence each"]}.',
+        'Answer JSON only: {"ok": true|false, "problems": ["one sentence each"]'
+        + (', "public_behavior": "required|none", "reason": "one sentence"}'
+           if workflow is not None else "") + ".",
     ]
     return "\n".join(parts)
 
 
-def review_ticket(text, brief, review_call, evidence=None) -> ReviewResult:
+def review_ticket(text, brief, review_call, evidence=None, workflow: dict = None) -> ReviewResult:
     """One ask of the reviewer — the gate model — as a verdict.
 
     *review_call* is a callable taking the prompt text and returning the reply:
     a fake in tests, `llm_call_for(config.gate_settings,
-    system=REVIEW_SYSTEM_PROMPT)` on the real path. This module supplies only the
-    brief, the ticket and the checklist; the model, the URL and the key are the
-    gate's own, resolved through the same call the gate's profile is.
+    system=REVIEW_SYSTEM_PROMPT)` on the real path. This module supplies only
+    the brief, the ticket and the checklist; the model, the URL and the key are
+    the gate's own, resolved through the same call the gate's profile is.
 
     *evidence* is the verified plan-task record (WORKFLOW-2B): when present it
     is appended to the review prompt verbatim, so the reviewer judges the ticket
     against the cited source evidence and flags unsupported claims.
 
-    A reply that is not the JSON answer is ``ok: False`` with the raw reply as
-    the one problem, and a call that raises or comes back empty is the same: a
-    reviewer that cannot answer refuses the ticket rather than letting it through.
+    *workflow* is the workflow-mode review block (WORKFLOW-3): when present the
+    prompt also carries the workflow id, brief digest, Acceptance mapping and
+    public-behavior decision, and the reply must carry both back.
     """
     if not isinstance(text, str) or not text.strip():
         return ReviewResult(False, ("the draft is empty",))
-    reply = _call(review_call, build_review_prompt(brief, text, evidence=evidence))
+    reply = _call(review_call, build_review_prompt(brief, text, evidence=evidence,
+                                                  workflow=workflow))
     return _parse_review_reply(reply)
 
 
@@ -874,6 +1120,10 @@ def _parse_review_reply(reply: str) -> ReviewResult:
     missing or non-list ``problems`` on a refusal is not what an approval owes. A
     refusal without a list gets the reply itself as the problem, so the drafter
     always has one thing to work with.
+
+    WORKFLOW-3: an approval may also carry ``public_behavior`` and ``reason``.
+    Missing or unknown values keep ``unknown``; the caller rejects them for a
+    workflow review that required an explicit decision.
     """
     raw = (reply or "").strip()
     payload = _json_object(raw)
@@ -882,15 +1132,24 @@ def _parse_review_reply(reply: str) -> ReviewResult:
     ok = payload.get("ok")
     if not isinstance(ok, bool):
         return ReviewResult(False, (raw or "the reviewer answered nothing",))
+    behavior = payload.get("public_behavior")
+    if not isinstance(behavior, str):
+        behavior = "unknown"
+    else:
+        behavior = behavior.strip().lower()
+        if behavior not in ("required", "none"):
+            behavior = "unknown"
+    reason = payload.get("reason")
+    reason = str(reason).strip() if isinstance(reason, str) else ""
     if ok:
-        return ReviewResult(True, ())
+        return ReviewResult(True, (), behavior, reason)
     problems = payload.get("problems")
     if not isinstance(problems, list):
-        return ReviewResult(False, (raw or "the reviewer answered nothing",))
+        return ReviewResult(False, (raw or "the reviewer answered nothing",), behavior, reason)
     found = tuple(str(item).strip() for item in problems if str(item).strip())
     if not found:
         found = ("the reviewer refused it without naming a problem",)
-    return ReviewResult(False, found)
+    return ReviewResult(False, found, behavior, reason)
 
 
 def _json_object(text: str):
@@ -920,7 +1179,8 @@ def _json_object(text: str):
 
 
 def _review_rounds(text, brief, *, prompt, llm_call, review_call, rounds,
-                   artifact, repo, tasks_dir, number, evidence=None) -> tuple:
+                   artifact, repo, tasks_dir, number, evidence=None,
+                   workflow=None) -> tuple:
     """`draft_ticket`'s review loop, as ``(text, problems)``.
 
     One review, then at most *rounds* rounds of "the problems go back to the
@@ -930,10 +1190,24 @@ def _review_rounds(text, brief, *, prompt, llm_call, review_call, rounds,
 
     *evidence* is threaded to every review call, so a plan-task ticket's
     reviewer always sees the identical record bytes and digest it saw first.
+    *workflow* is the workflow-mode block: an ok verdict must also carry the
+    ticket's public-behavior decision and a reason, or it is a problem.
     """
     for attempt in range(rounds + 1):
-        verdict = review_ticket(text, brief, review_call, evidence=evidence)
+        verdict = review_ticket(text, brief, review_call, evidence=evidence,
+                                workflow=workflow)
         if verdict.ok:
+            if workflow is not None:
+                expected = public_behavior(text)
+                if verdict.public_behavior not in ("required", "none"):
+                    return text, ("the independent review did not record the "
+                                  "public-behavior decision",)
+                if verdict.public_behavior != expected:
+                    return text, (f"the independent review decided "
+                                  f"{verdict.public_behavior!r}, the ticket says "
+                                  f"{expected!r}",)
+                if not verdict.reason:
+                    return text, ("the independent review recorded no reason",)
             return text, ()
         if attempt >= rounds:
             return text, verdict.problems
@@ -951,7 +1225,11 @@ def draft_ticket(brief, *, repo, llm_call, config=None, round_no=None, out=None,
                  collect_fn: Optional[Callable] = None, write: bool = True,
                  format_spec: str = None, review_call: Optional[Callable] = None,
                  review_rounds=None, commit: bool = False, out_dir=None,
-                 plan_evidence=None) -> DraftResult:
+                 plan_evidence=None, workflow_id: Optional[str] = None,
+                 brief_sha256: Optional[str] = None,
+                 workflow_mode: Optional[bool] = None,
+                 exempt_path: Optional[str] = None,
+                 public_behavior: Optional[str] = None) -> DraftResult:
     """One brief, one collect run, one ticket — drafted, reviewed, committed.
 
     *llm_call* is a callable taking the prompt text and returning the draft — a
@@ -1030,29 +1308,87 @@ def draft_ticket(brief, *, repo, llm_call, config=None, round_no=None, out=None,
 
     if number is None:
         number = next_round(tasks_dir)
+
+    workflow = None
+    workflow_id_text = str(workflow_id) if workflow_id is not None else None
+    brief_sha_text = str(brief_sha256) if brief_sha256 is not None else None
+    if workflow_mode is None:
+        workflow_mode = bool(workflow_id_text and brief_sha_text)
+    if workflow_mode:
+        if not workflow_id_text or not brief_sha_text:
+            return DraftResult(path=None, rejected=True, problems=(
+                "draft_ticket: workflow mode needs both a workflow id and the brief SHA-256",
+            ), number=number)
+        workflow = {
+            "workflow_id": workflow_id_text,
+            "brief_sha256": brief_sha_text,
+            "acceptance_map": (),
+            "public_behavior": public_behavior or "",
+        }
     prompt = build_prompt(brief, maps, round_no=number, format_spec=format_spec,
                           sources=brief_sources(repo, brief, budget),
                           rules=repo_rules(repo, budget),
-                          evidence=plan_evidence)
+                          evidence=plan_evidence,
+                          workflow_block=_workflow_block(workflow))
 
-    text = _call(llm_call, prompt)
-    problems = lint_ticket(text, artifact, repo=repo, tasks_dir=tasks_dir, round_no=number)
+    def finalize(raw: str) -> str:
+        text = _stamp_workflow(raw, workflow_id_text, brief_sha_text) if workflow else raw
+        if workflow is not None and public_behavior:
+            # A model that omitted the explicit declaration is still refused by
+            # the lint; this only fills the value the workflow already fixed.
+            if not public_behavior(text):
+                text = _add_public_behavior(text, public_behavior)
+        return text
 
-    if problems:
-        text = _call(llm_call, _rework_prompt(prompt, text, problems))
-        problems = lint_ticket(text, artifact, repo=repo, tasks_dir=tasks_dir, round_no=number)
+    text = finalize(_call(llm_call, prompt))
+    if workflow:
+        problems = _workflow_problems(
+            text, round_no=number, tasks_dir=tasks_dir, exempt_path=exempt_path,
+            artifact=artifact, repo=repo)
+        if problems:
+            for _ in range(max(1, review_rounds)):
+                text = finalize(_call(llm_call, _rework_prompt(prompt, text, problems)))
+                problems = _workflow_problems(
+                    text, round_no=number, tasks_dir=tasks_dir,
+                    exempt_path=exempt_path, artifact=artifact, repo=repo)
+                if not problems:
+                    break
+        if not problems and review_call is not None:
+            workflow_review = dict(workflow)
+            workflow_review["acceptance_map"] = parse_acceptance(text)
+            text, problems = _review_rounds(
+                text, brief, prompt=prompt, llm_call=llm_call,
+                review_call=review_call, rounds=review_rounds, artifact=artifact,
+                repo=repo, tasks_dir=tasks_dir, number=number,
+                evidence=plan_evidence, workflow=workflow_review)
+    else:
+        problems = lint_ticket(text, artifact, repo=repo, tasks_dir=tasks_dir,
+                               round_no=number, exempt_path=exempt_path)
 
-    if not problems and review_call is not None:
-        text, problems = _review_rounds(
-            text, brief, prompt=prompt, llm_call=llm_call, review_call=review_call,
-            rounds=review_rounds, artifact=artifact, repo=repo, tasks_dir=tasks_dir,
-            number=number, evidence=plan_evidence)
+        if problems:
+            text = _call(llm_call, _rework_prompt(prompt, text, problems))
+            problems = lint_ticket(text, artifact, repo=repo, tasks_dir=tasks_dir,
+                                   round_no=number, exempt_path=exempt_path)
+
+        if not problems and review_call is not None:
+            text, problems = _review_rounds(
+                text, brief, prompt=prompt, llm_call=llm_call, review_call=review_call,
+                rounds=review_rounds, artifact=artifact, repo=repo, tasks_dir=tasks_dir,
+                number=number, evidence=plan_evidence)
+
+    acceptance = tuple(parse_acceptance(text)) if workflow else ()
+    decision = _public_behavior(text) if workflow else None
 
     target = Path(out) if out else write_dir / f"{number:02d}-{slug_for(title_of(text), round_no=number)}.md"
     if problems:
         rejected_path = _write(target.with_name(target.stem + REJECTED_SUFFIX), text) if write else None
-        return DraftResult(path=None, rejected=True, problems=tuple(problems),
-                           rejected_path=rejected_path, number=number)
+        return DraftResult(
+            path=None, rejected=True, problems=tuple(problems),
+            rejected_path=rejected_path, number=number,
+            workflow_id=workflow_id_text if workflow else None,
+            brief_sha256=brief_sha_text if workflow else None,
+            acceptance_map=acceptance,
+            public_behavior=decision)
 
     path = _write(target, text) if write else target
     commit_result = None
@@ -1062,9 +1398,15 @@ def draft_ticket(brief, *, repo, llm_call, config=None, round_no=None, out=None,
             return DraftResult(
                 path=None, rejected=True,
                 problems=(f"{path} is written but not committed: {commit_result.message}",),
-                number=number, commit=commit_result)
+                number=number, commit=commit_result,
+                workflow_id=workflow_id_text if workflow else None,
+                brief_sha256=brief_sha_text if workflow else None,
+                acceptance_map=acceptance, public_behavior=decision)
     return DraftResult(path=path, rejected=False, problems=(), number=number,
-                       commit=commit_result)
+                       commit=commit_result,
+                       workflow_id=workflow_id_text if workflow else None,
+                       brief_sha256=brief_sha_text if workflow else None,
+                       acceptance_map=acceptance, public_behavior=decision)
 
 
 def _call(llm_call: Callable, prompt: str) -> str:
