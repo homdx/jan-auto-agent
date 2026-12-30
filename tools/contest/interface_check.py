@@ -1157,9 +1157,10 @@ def _reject_private_test_imports(sources):
             continue
         try:
             tree = ast.parse(text, filename=path)
-        except SyntaxError:
-            # Syntax and behavior are checked by the pack runner after approval.
-            continue
+        except SyntaxError as exc:
+            raise PackError(
+                f"probe source {path!r} has invalid Python syntax at line "
+                f"{exc.lineno or '?'}: {exc.msg}") from exc
         for node in ast.walk(tree):
             module = None
             if isinstance(node, ast.Import):
@@ -1172,6 +1173,64 @@ def _reject_private_test_imports(sources):
                 if name == "tests" or name.startswith("tests."):
                     raise PackError(
                         f"probe source {path!r} imports private test module {name!r}")
+
+
+def validate_draft_reply(reply, *, pack_id=None, base_sha="", ticket_sha="",
+                         target_profile_sha256="", required=True,
+                         require_complete=False):
+    """Validate the complete JSON envelope before accepting an author reply.
+
+    This is also used inside the Kilo session retry loop, so malformed JSON,
+    unexpected fields, bad source paths and Python syntax errors can be
+    returned to the author before the session is closed.
+    """
+    payload = _parse_review_reply(reply)
+    if payload is None:
+        raise DraftPackError("reply must be one strict JSON object")
+    payload = dict(payload)
+    if require_complete:
+        expected = set(PACK_KEYS) | {"sources"}
+        if set(payload) != expected:
+            missing = sorted(expected - set(payload))
+            extra = sorted(set(payload) - expected)
+            raise DraftPackError(
+                f"reply fields do not match schema (missing={missing}, extra={extra})")
+    if "probes" not in payload:
+        raise DraftPackError("reply is missing required field 'probes'")
+    sources = payload.pop("sources", None)
+    if sources is None:
+        sources = {}
+    if not isinstance(sources, Mapping) or any(
+            not isinstance(name, str) or not name.startswith("probes/")
+            or PurePosixPath(name).is_absolute()
+            or ".." in PurePosixPath(name).parts
+            or not isinstance(text, str)
+            for name, text in sources.items()):
+        raise DraftPackError("sources must map safe probes/ paths to text")
+    for key, value in (("pack_id", pack_id), ("base_sha", base_sha),
+                       ("ticket_sha", ticket_sha),
+                       ("target_profile_sha256", target_profile_sha256)):
+        if value:
+            payload[key] = value
+    payload.setdefault("version", PROTOCOL_VERSION)
+    payload.setdefault("required", required)
+    payload.setdefault("base_sha", base_sha or "0" * 40)
+    payload.setdefault("ticket_sha", ticket_sha or "0" * 40)
+    payload.setdefault("target_profile_sha256", target_profile_sha256 or "0" * 64)
+    pack = BlackBoxPack.from_dict(payload)
+    if pack_id and pack.pack_id != pack_id:
+        raise DraftPackError("reply changed pack_id")
+    # Validate that every source-looking relative argv path is safe before any
+    # bundle files are created. This mirrors _write_pack_and_probes.
+    for probe in pack.probes:
+        for item in probe.argv:
+            if not _looks_like_source(item, sources) or item.startswith(("/", "~")):
+                continue
+            if ".." in PurePosixPath(item).parts:
+                raise DraftPackError(
+                    f"probe {probe.id!r} argv escapes the bundle: {item!r}")
+    _reject_private_test_imports(sources)
+    return pack, dict(sources)
 
 
 def _review_verdict_parts(payload, pack):
@@ -1413,6 +1472,9 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
         "A pack is a JSON manifest plus UTF-8 probe source files; it is not a tar "
         "or zip archive. Do not try to unpack anything; return the manifest and "
         "complete source map in the required JSON object.",
+        "Do not execute probes or candidate commands. The environment and RESULT_FILE "
+        "instructions below describe how your generated probe will behave later when "
+        "the host runs it; they are not instructions for this authoring session.",
         "",
         "## Ticket",
         "",
@@ -1446,10 +1508,11 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
         '"argv": ["...", "..."], "timeout_sec": 5, "needs_port": false, '
         '"checks": [{"id": "...", "expectation": "...", "acceptance_ids": ["..."]}]}], '
         '"sources": {"probes/check.py": "#!/usr/bin/env python3\\n..."}}.',
-        "Provide complete UTF-8 sources under probes/. Use argv such as "
-        '["python3","probes/check.py"]. Run from the bundle directory. '
-        "Read CANDIDATE_ROOT, CANDIDATE_SHA, SCRATCH_DIR and RESULT_FILE from the environment. "
-        "Write exactly one JSON object to RESULT_FILE and exit zero even for check failures. "
+        "Return complete UTF-8 source text under probes/. Use argv such as "
+        '["python3","probes/check.py"]. The host will run it from the bundle directory. '
+        "When run later, the generated probe must read CANDIDATE_ROOT, CANDIDATE_SHA, "
+        "SCRATCH_DIR and RESULT_FILE from the environment, write exactly one JSON object "
+        "to RESULT_FILE and exit zero even for check failures. "
         'Use {"version":1,"probe_id":"<probe id>","checks":[{"id":"<check id>",'
         '"status":"PASS","detail":"..."}]} with PASS or FAIL for each declared check. '
         "Use the same probe and check IDs in the manifest and result.",
@@ -1535,28 +1598,9 @@ def draft_pack(ticket, acceptance_ids=None, contract=None, profile=None, llm_cal
     if isinstance(acceptance_ids, Mapping):
         prompt += "\nAcceptance map\n" + canonical_json(acceptance_ids)
     reply = _call_model(llm_call, prompt)
-    payload = _parse_review_reply(reply)
-    if payload is None:
-        raise DraftPackError("the drafter did not answer with a pack JSON object")
-    if "probes" not in payload:
-        raise DraftPackError("the drafter's reply has no probes")
-    sources = payload.pop("sources", None) or {}
-    for key, value in (("pack_id", pack_id), ("base_sha", base_sha),
-                      ("ticket_sha", ticket_sha),
-                      ("target_profile_sha256", target_profile_sha256)):
-        if value:
-            payload[key] = value
-    payload.setdefault("version", PROTOCOL_VERSION)
-    payload.setdefault("required", required)
-    # A draft without explicit pins still has to be a structurally valid v1
-    # bundle; the operator fills the pins before approving it.
-    payload.setdefault("base_sha", base_sha or "0" * 40)
-    payload.setdefault("ticket_sha", ticket_sha or "0" * 40)
-    payload.setdefault("target_profile_sha256",
-                      target_profile_sha256 or "0" * 64)
-    pack = BlackBoxPack.from_dict(payload)
-    if pack_id and pack.pack_id != pack_id:
-        raise DraftPackError("the drafter changed pack_id")
+    pack, sources = validate_draft_reply(
+        reply, pack_id=pack_id, base_sha=base_sha, ticket_sha=ticket_sha,
+        target_profile_sha256=target_profile_sha256, required=required)
     bundle = Path(out) if out is not None else Path(tempfile.mkdtemp(prefix="blackbox-draft-"))
     _write_pack_and_probes(pack, bundle, sources)
     meta = {

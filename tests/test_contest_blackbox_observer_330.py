@@ -11,8 +11,10 @@ stands in for the host artifact.
 from __future__ import annotations
 
 import json
+import ast
 import re
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -78,7 +80,12 @@ class FakeBackend:
         self.prompts.append(text)
         if "Author one version-1 black-box pack" in text:
             reply = json.dumps({
+                "version": 1,
                 "pack_id": "auto",
+                "required": True,
+                "ticket_sha": "0" * 40,
+                "base_sha": "0" * 40,
+                "target_profile_sha256": "0" * 64,
                 "probes": [{
                     "id": "cli",
                     "argv": ["python3", "probes/check.py"],
@@ -334,6 +341,23 @@ def test_explicit_blackbox_author_and_reviewer_models_are_independent(tmp_path, 
     assert assignments[0].reviewer.model_id == "reviewer-model"
     assert assignments[0].author.family != assignments[0].reviewer.family
 
+    target = tmp_path / "target"
+    target.mkdir()
+    args = SimpleNamespace(
+        target=str(target), state=str(tmp_path / "state.json"),
+        observer_dir=str(tmp_path / "observer"),
+        acceptance_map=str(tmp_path / "acceptance.json"),
+        isolation_check=None, profile=None, roster=str(roster_path),
+        _workflow_launch=None, models="p/contestant-model", provider=None,
+        variant=None, ticket_path=None, contract=None, log=None,
+        rework_budget=1, collect_dir=None, collect_config=None, enabled=False,
+    )
+    wired, _target, _state = bo._observer_from_args(args)
+    assert [route.model_id for route in wired.inputs.routes] == ["author-model"]
+    assert [route.model_id for route in wired.inputs.reviewer_routes] == ["reviewer-model"]
+    assert [(agent.provider_id, agent.model_id) for agent in wired.inputs.roster.agents] == [
+        ("p", "contestant-model")]
+
 
 def test_explicit_reviewer_from_author_family_does_not_assign(tmp_path):
     """A different variant of one model family is still self-review."""
@@ -538,7 +562,8 @@ def test_auto_flow_authors_per_route_reviews_ring_and_runs_both_packs(tmp_path, 
     author_prompts = [p for p in prompts if "Author one version-1 black-box pack" in p]
     assert len(author_prompts) == 2
     assert author_prompts[0] == author_prompts[1]
-    assert all("final assistant response only" in prompt for prompt in author_prompts)
+    assert all("or save exactly that JSON to reply.json" in prompt
+               for prompt in author_prompts)
     # Each reviewer prompt carries its assigned pack, not the other one.
     review_prompts = [p for p in prompts if "Review this black-box pack" in p]
     assert len(review_prompts) == 2
@@ -673,6 +698,57 @@ def test_kilo_session_persists_final_json_text_without_edit_permission(tmp_path)
     assert backend.agent == "ask"
 
 
+def test_kilo_author_can_write_private_scratch_but_not_project_context(tmp_path):
+    """Kilo can build a pack in scratch while pinned inputs stay read-only."""
+    answer = '{"pack_id":"p","probes":[],"sources":{}}'
+
+    class TextBackend:
+        def create_session(self, provider_id, model_id, *, rules, title, agent=None,
+                           variant=None):
+            self.rules = rules
+            self.agent = agent
+            return SimpleNamespace(id="author-session")
+
+        def prompt(self, session, prompt):
+            self.prompt_text = prompt
+
+        def wait_idle(self, session, timeout, **kwargs):
+            return _Idle("idle")
+
+        def messages(self, session):
+            return [{"info": {"role": "assistant"},
+                     "parts": [{"type": "text", "text": answer}]}]
+
+    observer, *_ = _auto_inputs(tmp_path)
+    backend = TextBackend()
+    scratch = tmp_path / "private" / "author"
+    reply, _meta = observer._run_session(
+        bo.ModelRoute("p", "https://p.invalid/v1", "m"), "Return a pack JSON.",
+        scratch, backend=backend, role="author")
+    assert reply == answer
+    assert backend.agent == "build"
+    assert "save exactly that JSON to reply.json" in backend.prompt_text
+    allowed_edits = [rule["pattern"] for rule in backend.rules
+                     if rule["permission"] == "edit" and rule["action"] == "allow"]
+    scratch_path = str(scratch.resolve())
+    assert allowed_edits == [scratch_path.lstrip("/") + "/**", scratch_path + "/**"]
+    denied_edits = [rule["pattern"] for rule in backend.rules
+                    if rule["permission"] == "edit" and rule["action"] == "deny"]
+    assert {"project/**", "collect-context.md", scratch_path.lstrip("/") + "/project/**",
+            scratch_path.lstrip("/") + "/collect-context.md"}.issubset(set(denied_edits))
+    assert backend.rules.index(next(rule for rule in backend.rules
+                                    if rule["permission"] == "edit"
+                                    and rule["pattern"] == scratch_path.lstrip("/") + "/**")) < backend.rules.index(
+        next(rule for rule in backend.rules if rule["permission"] == "*"))
+    assert not any(rule["permission"] == "bash" and rule["action"] == "allow"
+                   for rule in backend.rules)
+
+
+def test_pack_session_timeout_uses_shared_deadline_without_five_minute_cap(tmp_path):
+    observer, *_ = _auto_inputs(tmp_path)
+    assert observer._remaining_pack_seconds(time.time() + 600) > 300
+
+
 def test_terminal_review_only_authors_and_reviews_but_never_runs_probes(
         tmp_path, monkeypatch):
     """Closed rounds may prepare packs for review; probes still need isolation."""
@@ -718,7 +794,9 @@ def test_reviewer_findings_return_to_author_with_bounded_resubmission(tmp_path):
                 })
             else:
                 reply = json.dumps({
-                    "pack_id": "auto", "probes": [{
+                    "version": 1, "pack_id": "auto", "required": True,
+                    "ticket_sha": "0" * 40, "base_sha": "0" * 40,
+                    "target_profile_sha256": "0" * 64, "probes": [{
                         "id": "cli", "argv": ["python3", "probes/check.py"],
                         "timeout_sec": 20, "needs_port": False,
                         "checks": [{"id": "behavior", "expectation": "public API works",
@@ -795,11 +873,224 @@ def test_resume_rechecks_old_reviewed_pack_and_returns_source_finding_to_author(
         Path(updated["path"]) / "probes" / "check.py").read_text(encoding="utf-8")
 
 
+def test_resume_rechecks_old_reviewed_pack_and_returns_syntax_finding_to_author(tmp_path):
+    log = []
+    observer, *_ = _auto_inputs(tmp_path, log=log)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    key, entry = next(iter(observer.state.packs.items()))
+    bundle = Path(entry["path"])
+    (bundle / "probes" / "check.py").write_text(
+        "if ',' in item and ('\n' in item:\n    pass\n", encoding="utf-8")
+    entry["digest"] = ic.pack_content_hash(bundle)
+    entry["author_attempts"] = 1
+    entry["status"] = "reviewed"
+    observer.state.pack_digest = entry["digest"]
+    observer.state.pack_path = str(bundle)
+    observer.state.packs[key] = entry
+    observer._save()
+
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    updated = observer.state.packs[key]
+    assert updated["author_attempts"] == 2
+    source = (Path(updated["path"]) / "probes" / "check.py").read_text(encoding="utf-8")
+    ast.parse(source)
+
+
 def test_probe_review_rejects_direct_import_of_target_test_module(tmp_path):
     """A model reviewer cannot approve a probe that imports private tests."""
     with pytest.raises(ic.PackError, match="imports private test module"):
         ic._reject_private_test_imports({
             "probes/check.py": "from tests.test_private import helper\n"})
+
+
+def test_probe_review_rejects_python_syntax_error_before_model_review():
+    with pytest.raises(ic.PackError, match="invalid Python syntax.*line"):
+        ic._reject_private_test_imports({
+            "probes/check.py": "if ',' in item and ('\n' in item:\n    pass\n"})
+
+
+def test_kilo_session_retries_invalid_json_schema_once_in_same_session(tmp_path):
+    observer, *_ = _auto_inputs(tmp_path)
+    invalid = '{"version":1,"probes":[]}'
+    valid = json.dumps({
+        "version": 1, "pack_id": "auto", "required": True,
+        "ticket_sha": "0" * 40, "base_sha": "0" * 40,
+        "target_profile_sha256": "0" * 64, "probes": [{
+            "id": "cli", "argv": ["python3", "probes/check.py"],
+            "timeout_sec": 20, "needs_port": False,
+            "checks": [{"id": "behavior", "expectation": "works",
+                        "acceptance_ids": ["A1"]}],
+        }], "sources": {"probes/check.py": t.DEFAULT_PROBE},
+    })
+
+    class RetryBackend:
+        def __init__(self):
+            self.prompts = []
+            self.calls = 0
+            self.session = SimpleNamespace(id="same-session")
+
+        def create_session(self, *args, **kwargs):
+            return self.session
+
+        def prompt(self, session, text):
+            assert session is self.session
+            self.prompts.append(text)
+            (scratch / "reply.json").write_text(
+                invalid if len(self.prompts) == 1 else valid, encoding="utf-8")
+
+        def wait_idle(self, session, timeout, **kwargs):
+            self.calls += 1
+            return _Idle("idle")
+
+    scratch = tmp_path / "private" / "retry"
+    backend = RetryBackend()
+    observer._auto_context_cache = ""
+    route = bo.ModelRoute("p", "https://p.invalid/v1", "m", None, "p/m")
+    reply, meta = observer._run_session(
+        route, "Author the complete pack.", scratch, backend=backend, role="author",
+        validate_reply=lambda value: ic.validate_draft_reply(
+            value, pack_id="auto", require_complete=True))
+    assert reply == valid
+    assert meta["retry_count"] == 1
+    assert len(backend.prompts) == backend.calls == 2
+    assert "Author the complete pack." in backend.prompts[1]
+    assert "Validation error:" in backend.prompts[1]
+    assert invalid in backend.prompts[1]
+
+
+def test_kilo_session_retries_invalid_probe_python_syntax_in_same_session(tmp_path):
+    observer, *_ = _auto_inputs(tmp_path)
+    invalid = json.dumps({
+        "version": 1, "pack_id": "auto", "required": True,
+        "ticket_sha": "0" * 40, "base_sha": "0" * 40,
+        "target_profile_sha256": "0" * 64, "probes": [{
+            "id": "cli", "argv": ["python3", "probes/check.py"],
+            "timeout_sec": 20, "needs_port": False,
+            "checks": [{"id": "behavior", "expectation": "works",
+                        "acceptance_ids": ["A1"]}],
+        }], "sources": {"probes/check.py": "if True print('broken')\n"},
+    })
+    valid = json.dumps({
+        "version": 1, "pack_id": "auto", "required": True,
+        "ticket_sha": "0" * 40, "base_sha": "0" * 40,
+        "target_profile_sha256": "0" * 64, "probes": [{
+            "id": "cli", "argv": ["python3", "probes/check.py"],
+            "timeout_sec": 20, "needs_port": False,
+            "checks": [{"id": "behavior", "expectation": "works",
+                        "acceptance_ids": ["A1"]}],
+        }], "sources": {"probes/check.py": t.DEFAULT_PROBE},
+    })
+
+    class SyntaxRetryBackend:
+        def __init__(self):
+            self.prompts = []
+
+        def create_session(self, *args, **kwargs):
+            return SimpleNamespace(id="same-session")
+
+        def prompt(self, session, text):
+            self.prompts.append(text)
+            (scratch / "reply.json").write_text(
+                invalid if len(self.prompts) == 1 else valid, encoding="utf-8")
+
+        def wait_idle(self, session, timeout, **kwargs):
+            return _Idle("idle")
+
+    scratch = tmp_path / "private" / "syntax-retry"
+    backend = SyntaxRetryBackend()
+    observer._auto_context_cache = ""
+    reply, meta = observer._run_session(
+        bo.ModelRoute("p", "https://p.invalid/v1", "m", None, "p/m"),
+        "Author the complete pack.", scratch, backend=backend, role="author",
+        validate_reply=lambda value: ic.validate_draft_reply(
+            value, pack_id="auto", require_complete=True))
+    assert reply == valid
+    assert meta["retry_count"] == 1
+    assert "invalid Python syntax" in backend.prompts[1]
+    assert invalid in backend.prompts[1]
+
+
+def test_kilo_session_stops_after_one_invalid_json_retry(tmp_path):
+    observer, *_ = _auto_inputs(tmp_path)
+
+    class AlwaysInvalidBackend:
+        def __init__(self):
+            self.prompts = []
+
+        def create_session(self, *args, **kwargs):
+            return SimpleNamespace(id="same-session")
+
+        def prompt(self, session, text):
+            self.prompts.append(text)
+            (scratch / "reply.json").write_text("{bad json", encoding="utf-8")
+
+        def wait_idle(self, session, timeout, **kwargs):
+            return _Idle("idle")
+
+    scratch = tmp_path / "private" / "always-invalid"
+    backend = AlwaysInvalidBackend()
+    with pytest.raises(ic.PackError, match="remained invalid after one retry"):
+        observer._run_session(
+            bo.ModelRoute("p", "https://p.invalid/v1", "m", None, "p/m"),
+            "Return JSON.", scratch, backend=backend, role="reviewer")
+    assert len(backend.prompts) == 2
+    assert "{bad json" in backend.prompts[1]
+
+
+def test_resume_reopens_not_run_without_dropping_existing_pack_evidence(tmp_path):
+    observer, *_ = _auto_inputs(tmp_path)
+    observer.state.stage = bo.STAGE_NOT_RUN
+    observer.state.packs = {"author-route": {"status": "reviewed", "digest": "d"}}
+    before = dict(observer.state.packs)
+    bo._reopen_not_run_for_resume(observer)
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    assert observer.state.packs == before
+    assert "corrected preflight input" in observer.state.reason
+
+
+def test_author_revision_gets_fresh_bounded_window_after_human_wait(tmp_path):
+    observer, *_ = _auto_inputs(tmp_path)
+    observer.step()
+    key, entry = next(iter(observer.state.packs.items()))
+    entry["author_deadline_at"] = time.time() - 10
+    observer.inputs.backend_factory = None
+    observer.inputs.author_call = _author_reply
+    revised = observer._revise_pack(
+        key, entry, SimpleNamespace(findings=("fix the syntax",)),
+        observer._auto_context())
+    assert revised["author_attempts"] == 2
+    assert revised["author_deadline_at"] > time.time()
+    assert revised["author_deadline_at"] - time.time() <= (
+        observer.inputs.blackbox_author_deadline_sec + 1)
+
+
+def test_author_session_extends_deadline_on_scratch_changes_with_warning(tmp_path, caplog):
+    observer, *_ = _auto_inputs(tmp_path)
+    observer.inputs.roster = SimpleNamespace(turn_extend_sec=60, turn_max_sec=1200)
+    scratch = tmp_path / "private" / "working-author"
+
+    class ProgressBackend:
+        def create_session(self, *args, **kwargs):
+            return SimpleNamespace(id="progress-session")
+
+        def prompt(self, session, text):
+            (scratch / "work.py").write_text("# progress\n", encoding="utf-8")
+            (scratch / "reply.json").write_text('{"ok":true}', encoding="utf-8")
+
+        def wait_idle(self, session, timeout, *, on_deadline, **kwargs):
+            self.grant = on_deadline(timeout)
+            return _Idle("idle")
+
+    backend = ProgressBackend()
+    _reply, meta = observer._run_session(
+        bo.ModelRoute("p", "https://p.invalid/v1", "m", None, "p/m"),
+        "Write JSON.", scratch, backend=backend, role="author", timeout=300,
+        extension_deadline_at=time.time() + 300)
+    assert backend.grant == 60
+    assert meta["deadline_extension_sec"] == 60
+    assert "scratch files changed; extending deadline by 60s" in caplog.text
 
 
 def test_pinned_project_context_reads_ticket_files_from_base_and_excludes_tests(tmp_path):
@@ -831,6 +1122,8 @@ def test_author_prompt_explains_pack_manifest_and_source_format():
     prompt = ic.build_draft_prompt("Ticket", ["A1"], "public API", "profile")
     assert "not a tar or zip archive" in prompt
     assert "complete source map" in prompt
+    assert "they are not instructions for this authoring session" in prompt
+    assert "When run later, the generated probe must read" in prompt
 
 
 def test_changed_pack_invalidates_approval_and_blocks_run(tmp_path, monkeypatch):
