@@ -1,0 +1,698 @@
+"""tests/test_contest_blackbox_observer_330.py — WORKFLOW-2C.
+
+The automatic blinded flow: one fresh author session per distinct effective
+entrant route, the three-family peer-review ring, one-family NOT RUN before
+any model/probe call, sanitized pinned Collect context, digest-bound approval,
+and resume without duplicate authors/reviews. Everything is offline: a fake
+ContestBackend answers sessions from the prompt and a fake Collect directory
+stands in for the host artifact.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.contest import blackbox_observer as bo  # noqa: E402
+from tools.contest import interface_check as ic  # noqa: E402
+import tests.test_contest_interface_check as t  # noqa: E402
+
+
+def _author_reply(prompt):
+    return json.dumps({
+        "pack_id": "obs",
+        "probes": [{
+            "id": "cli",
+            "argv": ["python3", "probes/check.py"],
+            "timeout_sec": 20,
+            "needs_port": False,
+            "checks": [{"id": "behavior", "expectation": "add(2, 3) == 5",
+                        "acceptance_ids": ["A1"]}],
+        }],
+        "sources": {"probes/check.py": t.DEFAULT_PROBE},
+    })
+
+
+def _reviewer_reply(prompt):
+    return json.dumps({"verdict": "approve", "findings": [],
+                       "covered_acceptance_ids": ["A1"]})
+
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+class _Idle:
+    def __init__(self, status="idle"):
+        self.status = status
+
+
+class FakeBackend:
+    """A ContestBackend whose sessions answer from the prompt text."""
+
+    def __init__(self, scratch, log):
+        self.scratch = Path(scratch)
+        self.log = log
+        self.sessions = []
+        self.prompts = []
+
+    def create_session(self, provider_id, model_id, *, rules, title, variant=None):
+        self.sessions.append({"provider_id": provider_id, "model_id": model_id,
+                              "variant": variant, "title": title})
+        self.log.append(("create", provider_id, model_id, variant))
+        return SimpleNamespace(id=f"s{len(self.sessions)}", provider_id=provider_id,
+                              model_id=model_id, variant=variant,
+                              directory=str(self.scratch))
+
+    def prompt(self, session, text):
+        self.prompt_text = text
+        self.prompts.append(text)
+        if "Author one version-1 black-box pack" in text:
+            reply = json.dumps({
+                "pack_id": "auto",
+                "probes": [{
+                    "id": "cli",
+                    "argv": ["python3", "probes/check.py"],
+                    "timeout_sec": 20,
+                    "needs_port": False,
+                    "checks": [{"id": "behavior", "expectation": "add(2, 3) == 5",
+                                "acceptance_ids": ["A1"]}],
+                }],
+                "sources": {"probes/check.py": t.DEFAULT_PROBE},
+            })
+        elif "Review this black-box pack" in text:
+            reply = json.dumps({"verdict": "approve", "findings": [],
+                                "covered_acceptance_ids": ["A1"]})
+        else:
+            reply = "{}"
+        (self.scratch / "reply.json").write_text(reply, encoding="utf-8")
+        self.log.append(("prompt", self.scratch.name, len(text)))
+
+    def wait_idle(self, session, timeout, **kwargs):
+        return _Idle("idle")
+
+    def close(self):
+        pass
+
+
+def _backend_factory(log, sink=None):
+    def factory(scratch):
+        backend = FakeBackend(scratch, log)
+        if sink is not None:
+            sink.append(backend)
+        return backend
+    return factory
+
+
+def _collect_dir(tmp_path, base, *, canary=True, stale=False, malformed=False):
+    collect = tmp_path / "collect"
+    collect.mkdir()
+    git_sha = "0" * 40 if stale else base
+    (collect / "manifest.json").write_text(json.dumps({
+        "collector_version": "2", "generated_at": "2026-01-01T00:00:00Z",
+        "git_sha": git_sha, "dirty": False, "file_hashes": {},
+    }))
+    modules = [{
+        "path": "calc.py",
+        "public_symbols": [{"name": "add"}],
+        "imports": [],
+        "language": "python",
+        # Free-form prose never reaches a prompt: the sanitizer drops summaries.
+        "summary": "SECRET_SUMMARY_CANARY",
+    }]
+    if canary:
+        modules.append({
+            "path": "canary_unrelated.py",
+            "public_symbols": [{"name": "canary"}],
+            "imports": [],
+            "language": "python",
+            "summary": "SECRET_CANARY_SUMMARY",
+        })
+    artifact = {
+        "modules": modules,
+        "test_map": {"calc.py": ["test_calc.py"]},
+        "risk_index": [{"path": "calc.py", "score": 10, "loc": 2, "blast_radius": 1,
+                        "unguarded_count": 0, "undocumented_fail_open_count": 0,
+                        "zero_coverage": False},
+                       {"path": "/home/operator/private-risk.py", "score": 999}],
+        "top_level_secret_field": "SECRET_TOP_LEVEL_CANARY",
+    }
+    if malformed:
+        (collect / "artifact.json").write_text("{not json")
+    else:
+        (collect / "artifact.json").write_text(json.dumps(artifact))
+    return collect
+
+
+def _routes():
+    return (
+        bo.ModelRoute("p", "http://p.invalid/v1", "m", None, "c1"),
+        bo.ModelRoute("q", "http://q.invalid/v1", "m2", None, "c2"),
+    )
+
+
+def _auto_inputs(tmp_path, *, routes=None, collect=None, author=None, reviewer=None,
+                 backend=None, candidates=None, log=None, sink=None, roster=None):
+    target, base = t.init_target(tmp_path)
+    t.tmp_target = (target, base)
+    if candidates is None:
+        c1, sha1 = t.clone_candidate(tmp_path, target, "c1", t.FIXED)
+        c2, sha2 = t.clone_candidate(tmp_path, target, "c2", t.FIXED)
+        candidates = [("c1", c1, sha1), ("c2", c2, sha2)]
+    effective = routes if routes is not None else _routes()
+    agents = [t.agent_entry(name, path, sha, "clone", base,
+                           provider=effective[i % len(effective)].provider_id,
+                           model=effective[i % len(effective)].model_id)
+              for i, (name, path, sha) in enumerate(candidates)]
+    state_path = t.make_state(target, target, base, agents)
+    acceptance = t.make_acceptance(tmp_path)
+    private = tmp_path / "host-private"
+    if log is None:
+        log = []
+    if backend is None:
+        backend = _backend_factory(log, sink=sink)
+    inputs = bo.ObserverInputs(
+        target=target, state_path=state_path, private_dir=private,
+        acceptance_map=acceptance, ticket_path=f"epic-tasks/{t.TICKET_NAME}",
+        contract="fixture contract", profile=t.PROFILE,
+        author_call=author or (lambda prompt: "{}"),
+        reviewer_call=reviewer or (lambda prompt: "{}"),
+        isolation=bo.RuntimeIsolation(lambda p, c: (True, "")),
+        roster=roster, rework_budget=1, enabled=True,
+        routes=routes if routes is not None else _routes(),
+        backend_factory=backend,
+        collect_dir=collect if collect is not None else _collect_dir(tmp_path, base),
+    )
+    return bo.BlackBoxObserver(inputs, event_source=[]), target, base, state_path, acceptance, private, log
+
+
+def _collect_blocks(prompts):
+    blocks = []
+    for prompt in prompts:
+        marker = "## Verified Collect context"
+        if marker in prompt:
+            tail = prompt.split(marker, 1)[1]
+            cut = re.search(r"^## ", tail, re.MULTILINE)
+            blocks.append((tail[:cut.start()] if cut else tail).strip())
+    return blocks
+
+
+def _approve(observer, target, base, acceptance):
+    """Approve every pack in the observer set with entrant identities."""
+    from tools.contest.roster import ContestConfig  # noqa: F401  (identity shape only)
+    state = observer.state
+    routes = [bo.ModelRoute(**e["route"]) for e in state.packs.values()]
+    entrants = tuple(ic.Identity(r.provider_id, r.base_url, r.model_id) for r in routes)
+    for key, entry in state.packs.items():
+        bundle = Path(entry["path"])
+        review = ic.read_review(bundle / ic.REVIEW_FILE)
+        pins = {
+            "round_no": 1, "target": str(target.resolve()),
+            "git_common_dir": t.git(target, "rev-parse", "--path-format=absolute",
+                                    "--git-common-dir"),
+            "ticket_path": f"epic-tasks/{t.TICKET_NAME}",
+            "ticket_blob_sha256": t.ticket_blob(target, base),
+            "acceptance_map_sha256": ic.load_acceptance_map(acceptance)[1],
+            "base_sha": base,
+            "target_profile_sha256": t.profile_sha(target, base),
+        }
+        author = ic.Identity(entry["route"]["provider_id"], entry["route"]["base_url"], entry["route"]["model_id"])
+        approver = ic.Identity("human", "http://human", "h")
+        ic.approve_pack(bundle, approver, author=author, reviewer=review.reviewer,
+                        entrants=entrants, pins=pins, require_complete=True)
+
+
+# ---------------------------------------------------------------------------
+# Config opt-in
+# ---------------------------------------------------------------------------
+
+def _roster(tmp_path, *, enabled=None, agents=(("c1", "p/m"), ("c2", "q/m2"))):
+    path = tmp_path / "contest.ini"
+    lines = ["[contest]", "backend = kilo", "gate_llm_profile = g",
+             "draft_llm_profile = g", "blackbox_review_llm_profile = r"]
+    if enabled is not None:
+        lines.append(f"blackbox_observer_enabled = {enabled}")
+    lines += ["[g]", "model = g", "base_url = http://g/v1", "api_key = k",
+              "provider_id = g",
+              "[r]", "model = r", "base_url = http://r/v1", "api_key = k",
+              "provider_id = r"]
+    for name, model in agents:
+        lines += [f"[contest.agent.{name}]", f"model = {model}", ""]
+    path.write_text("\n".join(lines))
+    return path
+
+
+def test_observer_enabled_defaults_off_and_parses_fail_open(tmp_path):
+    from tools.contest.roster import load_roster
+    def write(name, enabled):
+        directory = tmp_path / name
+        directory.mkdir()
+        return _roster(directory, enabled=enabled)
+    off = load_roster(write("off", None))
+    assert off.blackbox_observer_enabled is False
+    on = load_roster(write("on", "true"))
+    assert on.blackbox_observer_enabled is True
+    malformed = load_roster(write("bad", "sometimes"))
+    assert malformed.blackbox_observer_enabled is False
+
+
+# ---------------------------------------------------------------------------
+# Routes and the peer ring
+# ---------------------------------------------------------------------------
+
+def test_routes_dedupe_identical_slots_keep_variants(monkeypatch):
+    from tools.contest.roster import load_roster
+    monkeypatch.setenv("KILO_CONFIG_CONTENT", json.dumps({"provider": {
+        "p": {"options": {"baseURL": "http://p/v1"}},
+        "q": {"options": {"baseURL": "http://q/v1"}},
+    }}))
+    roster = load_roster(_roster(_tmp(), agents=(
+        ("c1", "p/m"), ("c2", "p/m"), ("c3", "p/m@high"), ("c4", "q/m2"))))
+    routes = bo.routes_from_config(roster)
+    keys = [route.key for route in routes]
+    assert len(keys) == len(set(keys))
+    # p/m twice collapsed; p/m and p/m@high are distinct routes, one family.
+    assert sum(1 for r in routes if r.family == ("p", "http://p/v1", "m")) == 2
+    assert any(r.variant == "high" for r in routes)
+
+
+def _tmp():
+    import tempfile
+    return Path(tempfile.mkdtemp())
+
+
+def test_review_ring_three_families_and_variants():
+    routes = (
+        bo.ModelRoute("p", "http://p/v1", "m1", None, "a"),
+        bo.ModelRoute("q", "http://q/v1", "m2", None, "b"),
+        bo.ModelRoute("r", "http://r/v1", "m3", None, "c"),
+        bo.ModelRoute("p", "http://p/v1", "m1", "high", "a2"),
+        bo.ModelRoute("p", "http://p/v1", "m1", "low", "a3"),
+    )
+    assignments = bo.review_assignments(routes)
+    by_author = {a.author.key: a for a in assignments}
+    assert len(assignments) == 5  # one per distinct author route
+    assert by_author[("p", "http://p/v1", "m1", None)].reviewer.family == ("r", "http://r/v1", "m3")
+    assert by_author[("q", "http://q/v1", "m2", None)].reviewer.family == ("p", "http://p/v1", "m1")
+    assert by_author[("r", "http://r/v1", "m3", None)].reviewer.family == ("q", "http://q/v1", "m2")
+    # Every model1 variant is reviewed by model3's family, not its own.
+    for key, assignment in by_author.items():
+        if assignment.author.family == ("p", "http://p/v1", "m1"):
+            assert assignment.reviewer.family == ("r", "http://r/v1", "m3")
+        assert assignment.author.family != assignment.reviewer.family
+
+
+def test_one_family_reports_not_run_before_any_model_or_probe():
+    log = []
+    calls = {"author": 0, "review": 0, "run": 0}
+    root = _tmp()
+    target, base = t.init_target(root)
+    t.tmp_target = (target, base)
+    c1, sha1 = t.clone_candidate(root, target, "c1", t.FIXED)
+    state_path = t.make_state(root, target, base,
+                              [t.agent_entry("c1", c1, sha1, "clone", base)])
+    acceptance = t.make_acceptance(root)
+    inputs = bo.ObserverInputs(
+        target=target, state_path=state_path, private_dir=_tmp() / "private",
+        acceptance_map=acceptance, ticket_path=f"epic-tasks/{t.TICKET_NAME}",
+        contract="contract", profile=t.PROFILE,
+        author_call=lambda prompt: calls.__setitem__("author", calls["author"] + 1) or "{}",
+        reviewer_call=lambda prompt: calls.__setitem__("review", calls["review"] + 1) or "{}",
+        isolation=bo.RuntimeIsolation(lambda p, c: (True, "")), roster=None,
+        enabled=True,
+        routes=(bo.ModelRoute("p", "http://p/v1", "m", "high", "a"),
+                bo.ModelRoute("p", "http://p/v1", "m", "low", "b")),
+        backend_factory=lambda scratch: log.append(("session", scratch)) or FakeBackend(scratch, log),
+        collect_dir=_collect_dir(root, base),
+    )
+    observer = bo.BlackBoxObserver(inputs, event_source=[])
+    observer.step()
+    assert observer.state.stage == bo.STAGE_NOT_RUN
+    assert "two distinct model families" in observer.state.reason
+    assert calls == {"author": 0, "review": 0, "run": 0}
+    assert not log
+
+
+# ---------------------------------------------------------------------------
+# Collect gating and sanitization
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mutate", ["missing", "stale", "malformed", "mismatch"])
+def test_bad_collect_is_not_run_before_any_model_or_probe(tmp_path, mutate):
+    log = []
+    calls = {"author": 0, "review": 0, "run": 0}
+    target, base = t.init_target(tmp_path)
+    t.tmp_target = (target, base)
+    c1, sha1 = t.clone_candidate(tmp_path, target, "c1", t.FIXED)
+    c2, sha2 = t.clone_candidate(tmp_path, target, "c2", t.FIXED)
+    state_path = t.make_state(target, target, base, [
+        t.agent_entry("c1", c1, sha1, "clone", base),
+        t.agent_entry("c2", c2, sha2, "clone", base)])
+    acceptance = t.make_acceptance(tmp_path)
+    if mutate == "missing":
+        collect = tmp_path / "no-such-collect"
+    elif mutate == "stale":
+        collect = _collect_dir(tmp_path, "f" * 40, canary=False)
+    elif mutate == "malformed":
+        collect = _collect_dir(tmp_path, base, malformed=True)
+    else:
+        collect = _collect_dir(tmp_path, base)
+        (collect / "manifest.json").write_text(json.dumps({"git_sha": "e" * 40}))
+    inputs = bo.ObserverInputs(
+        target=target, state_path=state_path, private_dir=tmp_path / "private",
+        acceptance_map=acceptance, ticket_path=f"epic-tasks/{t.TICKET_NAME}",
+        contract="contract", profile=t.PROFILE,
+        author_call=lambda prompt: calls.__setitem__("author", calls["author"] + 1) or "{}",
+        reviewer_call=lambda prompt: calls.__setitem__("review", calls["review"] + 1) or "{}",
+        isolation=bo.RuntimeIsolation(lambda p, c: (True, "")), roster=None,
+        enabled=True, routes=_routes(), backend_factory=lambda scratch: log.append(("session", scratch)) or FakeBackend(scratch, log),
+        collect_dir=collect,
+    )
+    observer = bo.BlackBoxObserver(inputs, event_source=[])
+    observer.step()
+    assert observer.state.stage == bo.STAGE_NOT_RUN
+    assert calls == {"author": 0, "review": 0, "run": 0}
+    assert not log
+
+
+def test_collect_context_is_sanitized_and_pinned(tmp_path):
+    target, base = t.init_target(tmp_path)
+    collect = _collect_dir(tmp_path, base)
+    text = bo.collect_context(collect, base, target=target,
+                             mentions=["ticket add(2, 3) calc.py"])
+    assert "calc.py" in text
+    assert "add" in text
+    assert "SECRET_SUMMARY_CANARY" not in text
+    assert "SECRET_TOP_LEVEL_CANARY" not in text
+    assert "canary_unrelated.py" not in text
+    assert "/home/operator" not in text
+    # Same artifact, same bytes, same digest.
+    assert bo.collect_context(collect, base, target=target,
+                             mentions=["ticket add(2, 3) calc.py"]) == text
+    digest = bo.collect_context_digest(collect, base, target=target,
+                                      mentions=["ticket add(2, 3) calc.py"])
+    assert len(digest) == 64
+
+
+# ---------------------------------------------------------------------------
+# Automatic flow: authors/reviewers per route, then approval and runs
+# ---------------------------------------------------------------------------
+
+def test_auto_flow_authors_per_route_reviews_ring_and_runs_both_packs(tmp_path, monkeypatch):
+    log = []
+    sink = []
+    observer, target, base, state_path, acceptance, private, log = _auto_inputs(
+        tmp_path, log=log, sink=sink)
+    ran = []
+
+    def fake_run(state, pack, *, target=None, output=None, roster=None, **kwargs):
+        ran.append((Path(pack).name, output))
+        eligible, _ = ic.eligible_candidates(state, target)
+        comparison = {"candidates": [
+            {"name": e["name"], "commit": e["commit"], "status": "PASS", "probes": []}
+            for e in eligible]}
+        Path(output).mkdir(parents=True, exist_ok=True)
+        (Path(output) / ic.COMPARISON_JSON).write_text(
+            ic.canonical_json(comparison), encoding="utf-8")
+        return {"status": "RUN", "comparison": comparison, "reason": ""}
+
+    monkeypatch.setattr(ic, "run_blackbox", fake_run)
+    observer.step()  # preflight -> author 2 -> review 2 -> awaiting approval
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    authors = [entry for entry in observer.state.packs.values()]
+    assert len(authors) == 2
+    # One fresh author session per distinct route: p/m and q/m2.
+    author_sessions = [s for s in log if s[0] == "create"]
+    assert len(author_sessions) == 4  # 2 authors + 2 peer reviewers
+    assert {(s[1], s[2]) for s in author_sessions} == {
+        ("p", "m"), ("q", "m2")}
+    # The reviewer of p/m is q/m2 and vice versa (same-family refused by the ring).
+    reviews = [e for e in observer.state.packs.values() if e.get("status") == "reviewed"]
+    assert len(reviews) == 2
+    assert all(e["reviewer"] for e in reviews)
+    # Collect context reached both prompts, identically and without canaries.
+    prompts = [text for backend in sink for text in backend.prompts]
+    blocks = _collect_blocks(prompts)
+    assert len(blocks) == 4  # 2 authors + 2 reviewers
+    ids = set()
+    for block in blocks:
+        found = re.search(r"source_sha256: ([0-9a-f]{40})\ndigest: ([0-9a-f]{64})", block)
+        assert found, block[:200]
+        ids.add(found.groups())
+    assert len(ids) == 1  # every author/reviewer got the same pinned bytes
+    assert "calc.py" in prompts[0]
+    assert "SECRET_SUMMARY_CANARY" not in "".join(prompts)
+    assert "SECRET_TOP_LEVEL_CANARY" not in "".join(prompts)
+    assert "canary_unrelated.py" not in "".join(prompts)
+    # The session instruction is identical for every author (relative reply
+    # path), so author prompts stay byte-identical across routes.
+    author_prompts = [p for p in prompts if "Author one version-1 black-box pack" in p]
+    assert len(author_prompts) == 2
+    assert author_prompts[0] == author_prompts[1]
+    assert all("reply.json" in prompt for prompt in author_prompts)
+    # Each reviewer prompt carries its assigned pack, not the other one.
+    review_prompts = [p for p in prompts if "Review this black-box pack" in p]
+    assert len(review_prompts) == 2
+    pack_ids = {entry["pack_id"] for entry in observer.state.packs.values()}
+    for prompt in review_prompts:
+        present = [pack_id for pack_id in pack_ids if f'"{pack_id}"' in prompt]
+        assert len(present) == 1
+    _approve(observer, target, base, acceptance)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_COMPLETE
+    assert len(ran) == 2  # one run per approved pack
+    for _pack, output in ran:
+        assert (Path(output) / ic.COMPARISON_JSON).is_file()
+
+
+def test_auto_flow_real_runs_both_packs_against_base_and_candidates(tmp_path):
+    """End to end without a fake runner: each approved pack runs on the base
+    and both exact candidate SHAs; candidates PASS, base shows the old bug."""
+    log = []
+    sink = []
+    observer, target, base, state_path, acceptance, private, log = _auto_inputs(
+        tmp_path, log=log, sink=sink)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    _approve(observer, target, base, acceptance)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_COMPLETE
+    assert len(observer.state.packs) == 2
+    for entry in observer.state.packs.values():
+        comparison = json.loads((Path(entry["path"]).parent.parent
+                                / "results" / entry["digest"] / ic.COMPARISON_JSON)
+                               .read_text()) if False else None
+    # Results live beside the pack digest under the private results dir.
+    results = private / "results"
+    assert len(list(results.glob(f"*/{ic.COMPARISON_JSON}"))) == 2
+    for path in results.glob(f"*/{ic.COMPARISON_JSON}"):
+        comparison = json.loads(path.read_text())
+        by_name = {c["name"]: c for c in comparison["candidates"]}
+        assert set(by_name) == {"c1", "c2"}
+        assert by_name["c1"]["status"] == "PASS"
+        assert by_name["c2"]["status"] == "PASS"
+        # The base is the `base` column of every row: the old buggy base FAILs,
+        # both fixed candidates PASS, so every row is an improvement.
+        assert comparison["rows"]
+        assert all(row["base"] == "FAIL" and row["candidate"] == "PASS"
+                   for row in comparison["rows"])
+
+
+def test_auto_resume_does_not_reauthor_or_review(tmp_path, monkeypatch):
+    log = []
+    observer, target, base, state_path, acceptance, private, log = _auto_inputs(tmp_path, log=log)
+    monkeypatch.setattr(ic, "run_blackbox", lambda *a, **k: {"status": "RUN",
+        "comparison": {"candidates": [{"name": "c1", "commit": "x" * 40,
+                                      "status": "PASS", "probes": []}]}})
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    author_sessions = sum(1 for entry in log if entry[0] == "create")
+    digest = {k: v["digest"] for k, v in observer.state.packs.items()}
+    # Restart from the journal: no new author or reviewer sessions.
+    resumed = bo.BlackBoxObserver(observer.inputs, event_source=[])
+    resumed.step()
+    assert resumed.state.stage == bo.STAGE_AWAITING_APPROVAL
+    assert sum(1 for entry in log if entry[0] == "create") == author_sessions
+    assert {k: v["digest"] for k, v in resumed.state.packs.items()} == digest
+
+def test_malformed_author_result_is_not_promoted(tmp_path, monkeypatch):
+    log = []
+    calls = {"run": 0}
+
+    class BrokenAuthorBackend(FakeBackend):
+        def prompt(self, session, text):
+            if "Author one version-1 black-box pack" in text:
+                (self.scratch / "reply.json").write_text("{}", encoding="utf-8")
+                self.log.append(("prompt", self.scratch.name, len(text)))
+                return
+            super().prompt(session, text)
+
+    observer, target, base, state_path, acceptance, private, log = _auto_inputs(
+        tmp_path, log=log, backend=lambda scratch: BrokenAuthorBackend(scratch, log))
+    monkeypatch.setattr(ic, "run_blackbox",
+                        lambda *a, **k: calls.__setitem__("run", calls["run"] + 1) or
+                        {"status": "RUN", "comparison": {"candidates": []}})
+    observer.step()
+    assert observer.state.stage == bo.STAGE_PACK_REVIEW_REQUIRED
+    assert calls["run"] == 0
+    assert all(entry.get("status") != "reviewed" for entry in observer.state.packs.values())
+
+
+def test_changed_pack_invalidates_approval_and_blocks_run(tmp_path, monkeypatch):
+    log = []
+    sink = []
+    calls = {"run": 0}
+    observer, target, base, state_path, acceptance, private, log = _auto_inputs(
+        tmp_path, log=log, sink=sink)
+    monkeypatch.setattr(ic, "run_blackbox",
+                        lambda *a, **k: calls.__setitem__("run", calls["run"] + 1) or
+                        {"status": "RUN", "comparison": {"candidates": []}})
+    observer.step()
+    _approve(observer, target, base, acceptance)
+    # Change one approved pack's bytes: its digest and cached result are void.
+    bundle = Path(next(iter(observer.state.packs.values()))["path"])
+    (bundle / "probes" / "check.py").write_text((bundle / "probes" / "check.py").read_text()
+                                               + "\n# changed\n")
+    observer.step()
+    # A changed approved pack invalidates its digest: it cannot run, and the
+    # observer refuses rather than executing stale bytes.
+    assert observer.state.stage in (bo.STAGE_PACK_REVIEW_REQUIRED, bo.STAGE_NOT_RUN)
+    assert calls["run"] == 0
+
+
+def test_disabled_observer_makes_zero_side_sessions_or_probes(tmp_path, monkeypatch):
+    """The config key defaults off: with it off there is one injected-call
+    single-pack flow and no backend session or probe."""
+    log = []
+    sink = []
+    target, base = t.init_target(tmp_path)
+    t.tmp_target = (target, base)
+    c1, sha1 = t.clone_candidate(tmp_path, target, "c1", t.FIXED)
+    c2, sha2 = t.clone_candidate(tmp_path, target, "c2", t.FIXED)
+    state_path = t.make_state(target, target, base, [
+        t.agent_entry("c1", c1, sha1, "clone", base, provider="p", model="m"),
+        t.agent_entry("c2", c2, sha2, "clone", base, provider="q", model="m2")])
+    acceptance = t.make_acceptance(tmp_path)
+    inputs = bo.ObserverInputs(
+        target=target, state_path=state_path, private_dir=tmp_path / "private",
+        acceptance_map=acceptance, ticket_path=f"epic-tasks/{t.TICKET_NAME}",
+        contract="contract", profile=t.PROFILE,
+        author_call=lambda prompt: _author_reply(prompt),
+        reviewer_call=lambda prompt: _reviewer_reply(prompt),
+        isolation=bo.RuntimeIsolation(lambda p, c: (True, "")), roster=None,
+        enabled=False, routes=_routes(),
+        backend_factory=lambda scratch: log.append(("session", scratch)) or FakeBackend(scratch, log),
+        collect_dir=_collect_dir(tmp_path, base))
+    observer = bo.BlackBoxObserver(inputs, event_source=[])
+    ran = []
+
+    def fake_run(*a, **k):
+        ran.append(1)
+        return {"status": "RUN", "comparison": {"candidates": []}}
+
+    import tools.contest.interface_check as ic_mod
+    original = ic_mod.run_blackbox
+    ic_mod.run_blackbox = fake_run
+    try:
+        observer.step()  # draft -> review -> awaiting approval with one pack
+        assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+        assert len(observer.state.packs) == 0
+        assert log == []
+        # Approval is still required before the single legacy pack runs.
+        bundle = Path(observer.state.pack_path)
+        review = ic.read_review(bundle / ic.REVIEW_FILE)
+        pins = {
+            "round_no": 1, "target": str(target.resolve()),
+            "git_common_dir": t.git(target, "rev-parse", "--path-format=absolute",
+                                    "--git-common-dir"),
+            "ticket_path": f"epic-tasks/{t.TICKET_NAME}",
+            "ticket_blob_sha256": t.ticket_blob(target, base),
+            "acceptance_map_sha256": ic.load_acceptance_map(acceptance)[1],
+            "base_sha": base, "target_profile_sha256": t.profile_sha(target, base),
+        }
+        ic.approve_pack(bundle, ic.Identity("human", "http://human", "h"),
+                        author=ic.Identity("author", "http://author", "a"),
+                        reviewer=ic.Identity("reviewer", "http://review", "r"),
+                        entrants=[ic.Identity("p", "", "m"), ic.Identity("q", "", "m2")],
+                        pins=pins, require_complete=True)
+        observer.step()
+        assert len(ran) == 1
+        assert log == []  # still no side sessions
+    finally:
+        ic_mod.run_blackbox = original
+
+
+def test_review_map_and_route_mapping_aliases():
+    routes = (
+        bo.ModelRoute("p", "http://p/v1", "m1", None, "a"),
+        bo.ModelRoute("q", "http://q/v1", "m2", None, "b"),
+    )
+    mapping = bo.review_map(routes)
+    assert mapping == {("p", "http://p/v1", "m1", None): ("q", "http://q/v1", "m2", None),
+                      ("q", "http://q/v1", "m2", None): ("p", "http://p/v1", "m1", None)}
+    author, reviewer = next(iter(bo.review_assignments(routes)))
+    assert author.model_id == "m1" and reviewer.model_id == "m2"
+    # Route mappings may use the provider/endpoint/model spellings.
+    routed = bo.routes_from_identities([
+        {"provider": "p", "endpoint": "http://p/v1", "model": "m1"},
+        {"provider_id": "q", "base_url": "http://q/v1", "model_id": "m2"},
+    ])
+    assert [route.family for route in routed] == [("p", "http://p/v1", "m1"),
+                                                 ("q", "http://q/v1", "m2")]
+
+
+def test_auto_flow_with_roster_and_peer_identities(tmp_path, monkeypatch):
+    """With a roster, the effective routes come from it and the run accepts a
+    pack whose author/reviewer are entrant routes (peer review), not the
+    configured draft/review profiles."""
+    from tools.contest.roster import load_roster
+    monkeypatch.setenv("KILO_CONFIG_CONTENT", json.dumps({"provider": {
+        "p": {"options": {"baseURL": "http://p/v1"}},
+        "q": {"options": {"baseURL": "http://q/v1"}},
+    }}))
+    roster_path = tmp_path / "contest.ini"
+    roster_path.write_text("\n".join([
+        "[contest]", "backend = kilo", "gate_llm_profile = g",
+        "draft_llm_profile = g", "blackbox_review_llm_profile = r",
+        "[g]", "model = g", "base_url = http://g/v1", "api_key = k",
+        "provider_id = g",
+        "[r]", "model = r", "base_url = http://r/v1", "api_key = k",
+        "provider_id = r",
+        "[contest.agent.c1]", "model = p/m", "",
+        "[contest.agent.c2]", "model = q/m2", "",
+    ]))
+    config = load_roster(roster_path)
+    routes = bo.routes_from_config(config)
+    assert [route.family for route in routes] == [
+        ("p", "http://p/v1", "m"), ("q", "http://q/v1", "m2")]
+    log = []
+    sink = []
+    observer, target, base, state_path, acceptance, private, log = _auto_inputs(
+        tmp_path, log=log, sink=sink, roster=config, routes=routes)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    _approve(observer, target, base, acceptance)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_COMPLETE
+    results = private / "results"
+    comparisons = list(results.glob(f"*/{ic.COMPARISON_JSON}"))
+    assert len(comparisons) == 2
+    for path in comparisons:
+        comparison = json.loads(path.read_text())
+        assert {c["name"]: c["status"] for c in comparison["candidates"]} == {
+            "c1": "PASS", "c2": "PASS"}
+    # The redacted aggregate is PASS for a candidate only across every pack.
+    aggregate = {entry["candidate"]: entry
+                for entry in bo.redacted_status(observer.state)["blackbox_status"]}
+    assert set(aggregate) == {"c1", "c2"}
+    assert all(entry["status"] == "PASS" and len(entry["packs"]) == 2
+               for entry in aggregate.values())

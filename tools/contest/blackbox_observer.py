@@ -38,8 +38,8 @@ import re
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 # The observer imports the pack engine lazily to keep module import light and to
@@ -193,6 +193,15 @@ class ObserverState:
     rework_budget: int = 0
     isolated: bool = False
     isolation_reason: str = ""
+    # WORKFLOW-2C: one entry per authored pack (keyed by the route key), plus
+    # the pinned effective-route and Collect digests. The single-pack fields
+    # above stay valid for the standalone/one-pack flow.
+    packs: dict = field(default_factory=dict)
+    routes_digest: str = ""
+    collect_sha256: str = ""
+    #: Redacted per-candidate aggregate across all approved packs, written
+    #: after each run. A candidate is PASS only when every pack passes.
+    blackbox_status: list = field(default_factory=list)
     reason: str = ""
     updated_at: float = 0.0
 
@@ -233,6 +242,9 @@ class ObserverState:
             "rework_budget": self.rework_budget,
             "isolated": self.isolated,
             "isolation_reason": self.isolation_reason,
+            "packs": self.packs,
+            "routes_digest": self.routes_digest,
+            "collect_sha256": self.collect_sha256,
             "reason": self.reason,
             "updated_at": self.updated_at,
         }
@@ -252,12 +264,17 @@ class ObserverState:
             "candidate", "candidate_sha", "acceptance_id", "rework_summary",
             "cell_input_digest", "result_digest", "rework_attempt", "rework_budget",
             "isolated", "isolation_reason", "reason", "updated_at",
+            "packs", "routes_digest", "collect_sha256",
         )}
         if known["stage"] not in STAGES or known["version"] != OBSERVER_VERSION:
             raise ValueError("unrecognized observer state")
         known["attempts"] = dict(data.get("attempts", {}))
         known["roster_digest"] = data.get("roster_digest", "")
         known["pending_model"] = data.get("pending_model", "")
+        known["packs"] = dict(data.get("packs") or {})
+        known["routes_digest"] = data.get("routes_digest", "")
+        known["collect_sha256"] = data.get("collect_sha256", "")
+        known["blackbox_status"] = list(data.get("blackbox_status") or [])
         known["round_no"] = int(known.get("round_no") or 0)
         leg = known.get("leg")
         known["leg"] = int(leg) if leg not in (None, "") else None
@@ -511,6 +528,455 @@ def _comparison_candidate(comparison, candidate_name):
 # The observer
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# WORKFLOW-2C — effective entrant routes, the peer-review ring, and Collect
+# ---------------------------------------------------------------------------
+
+COLLECT_MANIFEST = "manifest.json"
+COLLECT_ARTIFACT = "artifact.json"
+DEFAULT_COLLECT_BUDGET = 12000
+
+#: Uppercase constants and long opaque tokens are redacted from any emitted
+#: string; a structural symbol that happens to be a constant is not worth
+#: leaking a value for.
+_COLLECT_SECRET_VALUE_RE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Z][A-Z0-9_]{7,}|"
+                                     r"[A-Za-z0-9_+/\-]{40,})(?![A-Za-z0-9_])")
+
+
+class CollectError(Exception):
+    """The Collect artifact is missing, stale, malformed or not for this base.
+
+    The observer turns this into a named ``NOT RUN`` before it creates a Kilo
+    session or calls a model; it never substitutes an empty context.
+    """
+
+
+@dataclass(frozen=True)
+class ModelRoute:
+    """One effective entrant route: provider, normalized endpoint, model and
+    the selected reasoning variant. The identity is the full tuple; the model
+    family drops the variant so repeated variants are one independent author
+    and never an independent reviewer."""
+
+    provider_id: str
+    base_url: str
+    model_id: str
+    variant: str | None = None
+    name: str = ""
+
+    @property
+    def key(self) -> tuple:
+        return (self.provider_id, ic._normalize_base_url(self.base_url),
+                self.model_id, self.variant)
+
+    @property
+    def family(self) -> tuple:
+        return (self.provider_id, ic._normalize_base_url(self.base_url), self.model_id)
+
+    @property
+    def label(self) -> str:
+        variant = f"@{self.variant}" if self.variant else ""
+        return f"{self.provider_id}/{self.model_id}{variant}"
+
+    def to_dict(self) -> dict:
+        return {"provider_id": self.provider_id, "base_url": self.base_url,
+                "model_id": self.model_id, "variant": self.variant,
+                "name": self.name}
+
+
+class RouteError(Exception):
+    """A route could not be resolved from the effective launch command."""
+
+
+def _route_from_value(value) -> ModelRoute:
+    if isinstance(value, ModelRoute):
+        return value
+    if isinstance(value, Mapping):
+        provider = value.get("provider_id", value.get("provider"))
+        base_url = value.get("base_url", value.get("endpoint",
+                     value.get("base_url_normalized")))
+        model = value.get("model_id", value.get("model"))
+        if provider is None or base_url is None or model is None:
+            raise RouteError("route mapping needs provider_id/base_url/model_id")
+        variant = value.get("variant", value.get("reasoning_variant"))
+        name = str(value.get("name") or "")
+        return ModelRoute(provider, base_url, model, str(variant) if variant else None, name)
+    if isinstance(value, ic.Identity):
+        return ModelRoute(value.provider_id, value.base_url, value.model_id, None, "")
+    if isinstance(value, tuple) and len(value) in (3, 4):
+        provider, base_url, model = value[:3]
+        variant = value[3] if len(value) == 4 else None
+        return ModelRoute(str(provider), str(base_url), str(model),
+                          str(variant) if variant else None, "")
+    raise RouteError(f"route must be a ModelRoute, mapping or identity, got {type(value).__name__}")
+
+
+def routes_from_config(config, *, models=None, provider=None, variant=None) -> tuple:
+    """The effective entrant routes, in launch-command order.
+
+    *models* is the actual `contest run --models ...` list (already resolved
+    through `agents_from_models` when given); without it the roster is used.
+    Variants are applied the same way the runner applies them, so a slot's
+    selected variant is part of the author route while the model family is not.
+    Duplicate identical slots collapse to one route; variants stay separate.
+    """
+    from tools.contest.roster import ContestConfig, ModelRef, AgentSpec
+
+    if not isinstance(config, ContestConfig):
+        config = load_roster(config)
+    agents = config.agents
+    if models:
+        from tools.contest.cli import agents_from_models, DEFAULT_PROVIDER
+        agents = agents_from_models(models, provider=provider or DEFAULT_PROVIDER)
+    chosen = variant if variant is not None else config.variant
+    if chosen == "default":
+        chosen = None
+    routes: list[ModelRoute] = []
+    seen = set()
+    for agent in agents:
+        if isinstance(agent, AgentSpec):
+            refs = agent.models or (ModelRef(agent.provider_id, agent.model_id,
+                                            agent.variant),)
+            if chosen:
+                refs = tuple(replace(ref, variant=ref.variant or chosen) for ref in refs)
+            name = agent.name
+        else:  # a plain (provider, model, variant) triple
+            provider, model, ref_variant = (tuple(agent) + (None,))[:3]
+            refs = (ModelRef(str(provider), str(model), ref_variant),)
+            name = ""
+        for ref in refs:
+            try:
+                base_url = ic._effective_base_url(config, ref.provider_id)
+            except ic.IdentityError as exc:
+                raise RouteError(f"entrant {name or ref.model} has no resolved endpoint: {exc}") from exc
+            route = ModelRoute(ref.provider_id, base_url, ref.model_id,
+                               ref.variant, name)
+            if route.key not in seen:
+                seen.add(route.key)
+                routes.append(route)
+    return tuple(routes)
+
+
+def routes_from_identities(identities) -> tuple:
+    """Routes from explicit identities (provider, endpoint, model) — no roster."""
+    routes = []
+    for item in identities:
+        route = _route_from_value(item)
+        if route.key not in {r.key for r in routes}:
+            routes.append(route)
+    return tuple(routes)
+
+
+def _identity_family(identity) -> tuple:
+    """The model family of an Identity: provider, normalized endpoint, model."""
+    return (identity.provider_id, ic._normalize_base_url(identity.base_url),
+            identity.model_id)
+
+
+def _dedupe_routes(routes) -> tuple:
+    seen = set()
+    out = []
+    for route in routes:
+        route = _route_from_value(route)
+        if route.key not in seen:
+            seen.add(route.key)
+            out.append(route)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class ReviewAssignment:
+    """One author pack and the family that must review it.
+
+    Families are the first-seen distinct (provider, endpoint, model) tuples of
+    the effective launch command. The previous family in the ring reviews each
+    author's packs: A reviews B, B reviews C, and the last family reviews A. A
+    reviewer never shares a family with its author, and a variant never creates
+    a family.
+    """
+
+    author: ModelRoute
+    reviewer: ModelRoute
+    author_family: tuple
+    reviewer_family: tuple
+
+    @property
+    def key(self):
+        return (self.author.key, self.reviewer.key)
+
+    def __iter__(self):
+        # Unpack as ``author, reviewer = assignment`` for call-site convenience.
+        yield self.author
+        yield self.reviewer
+
+    def __getitem__(self, index):
+        return (self.author, self.reviewer)[index]
+
+
+def review_map(routes) -> dict:
+    """``{author_route_key: reviewer_route_key}`` for the effective routes."""
+    return {assignment.author.key: assignment.reviewer.key
+            for assignment in review_assignments(routes)}
+
+
+def review_assignments(routes, packs=None) -> tuple:
+    """Assign every distinct author route to the previous family in the ring.
+
+    *packs* is accepted for call-site symmetry; assignments are per distinct
+    author route, so duplicate slots produce one assignment and every author
+    variant in a family gets a reviewer from the same previous family.
+    """
+    routes = _dedupe_routes(routes)
+    families = []
+    for route in routes:
+        if route.family not in families:
+            families.append(route.family)
+    if len(families) < 2:
+        return ()
+    reviewer_route = {}
+    for route in routes:
+        reviewer_route.setdefault(route.family, route)
+    assignments = []
+    for route in routes:
+        index = families.index(route.family)
+        reviewer_family = families[(index - 1) % len(families)]
+        assignments.append(ReviewAssignment(route, reviewer_route[reviewer_family],
+                                           route.family, reviewer_family))
+    return tuple(assignments)
+
+
+#: Descriptive aliases: callers may name the assignment helper either way.
+assign_reviewers = review_assignments
+peer_review_assignments = review_assignments
+
+
+def _collect_path(inputs) -> Optional[Path]:
+    collect_dir = inputs.collect_dir
+    if collect_dir is None:
+        collect_dir = getattr(inputs, "collect_directory", None)
+    if collect_dir is not None:
+        return Path(collect_dir)
+    config = getattr(inputs, "collect_config", None)
+    if config is not None:
+        try:
+            from tools.collect.cli import resolve_collect_dir
+            return resolve_collect_dir(Path(inputs.target), config)
+        except Exception:  # noqa: BLE001 — a bad [collect] key is "no data"
+            return None
+    return None
+
+
+def _sanitize_collect_text(text) -> str:
+    def repl(match):
+        token = match.group(0)
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", token):
+            return token
+        return "<redacted>"
+    return _COLLECT_SECRET_VALUE_RE.sub(repl, str(text))
+
+
+def _collect_module_facts(module) -> Optional[dict]:
+    if not isinstance(module, Mapping):
+        return None
+    path = module.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return None
+    path = path.strip()
+    if (path.startswith(("/", "~/")) or PureWindowsPath(path).is_absolute()
+            or ".." in PurePosixPath(path).parts or "\x00" in path):
+        return None
+    symbols = []
+    raw_symbols = module.get("public_symbols") or ()
+    if isinstance(raw_symbols, list):
+        for symbol in raw_symbols[:200]:
+            if isinstance(symbol, Mapping):
+                name = symbol.get("name") or symbol.get("qualname")
+            elif isinstance(symbol, str):
+                name = symbol
+            else:
+                continue
+            if isinstance(name, str) and name.strip():
+                symbols.append(_sanitize_collect_text(name.strip())[:200])
+    imports = []
+    for key in ("imports", "from_imports"):
+        values = module.get(key) or ()
+        if isinstance(values, list):
+            imports.extend(_sanitize_collect_text(v)[:200] for v in values
+                           if isinstance(v, str))
+    imports = list(dict.fromkeys(imports))[:200]
+    language = module.get("language")
+    return {
+        "path": path,
+        "symbols": symbols,
+        "imports": imports,
+        "language": language if isinstance(language, str) else "python",
+    }
+
+
+def _collect_risk_facts(entry) -> Optional[dict]:
+    if not isinstance(entry, Mapping):
+        return None
+    path = entry.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return None
+    path = path.strip()
+    if (path.startswith(("/", "~/")) or PureWindowsPath(path).is_absolute()
+            or ".." in PurePosixPath(path).parts or "\x00" in path):
+        return None
+    kept = {}
+    for key in ("path", "loc", "blast_radius", "unguarded_count",
+                "undocumented_fail_open_count", "zero_coverage", "score"):
+        if key in entry:
+            kept[key] = entry[key]
+    return kept
+
+
+def collect_context(collect_dir, base_sha, *, target=None, budget=DEFAULT_COLLECT_BUDGET,
+                    require_fresh=True, mentions=None):
+    """Return a bounded, sanitized Collect context for *base_sha*.
+
+    Raises :class:`CollectError` (never returns an empty substitute) when the
+    manifest is missing, is for another commit, or carries no structural
+    module/test/risk facts. The returned text is deterministic for the same
+    artifact, so every author and reviewer receives the same bytes and the
+    caller can pin its digest.
+
+    *mentions* is an optional iterable of public text (the ticket and the
+    contract). When it is given, modules that are neither covered by a test,
+    nor risk-ranked, nor mentioned in that text are treated as unrelated and
+    left out — a canary from another part of the tree never reaches a prompt.
+    Without it every structural module is kept (callers that only want the
+    raw bounded dump).
+    """
+    collect_dir = Path(collect_dir)
+    manifest_path = collect_dir / COLLECT_MANIFEST
+    if not manifest_path.is_file():
+        raise CollectError(f"collect manifest is missing: {manifest_path}")
+    try:
+        manifest = ic.loads_strict(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — malformed is a named refusal
+        raise CollectError(f"collect manifest is malformed: {exc}") from exc
+    if not isinstance(manifest, Mapping):
+        raise CollectError("collect manifest is not a JSON object")
+    git_sha = manifest.get("git_sha")
+    if not isinstance(git_sha, str) or not git_sha:
+        raise CollectError("collect manifest has no git_sha")
+    if require_fresh and git_sha != base_sha:
+        raise CollectError(f"collect is for {git_sha[:12]}, not the pinned base {base_sha[:12]}")
+    artifact_path = collect_dir / COLLECT_ARTIFACT
+    if artifact_path.is_file():
+        try:
+            artifact = ic.loads_strict(artifact_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise CollectError(f"collect artifact is malformed: {exc}") from exc
+        if not isinstance(artifact, Mapping):
+            raise CollectError("collect artifact is not a JSON object")
+    else:
+        artifact = manifest
+    # Only the documented structural tables are read. Unknown top-level fields
+    # (secrets, free-form notes, unrelated raw fields) are never copied.
+    modules = artifact.get("modules")
+    test_map = artifact.get("test_map")
+    risk_index = artifact.get("risk_index")
+    if not isinstance(modules, list) and not isinstance(test_map, dict) \
+            and not isinstance(risk_index, list):
+        raise CollectError("collect artifact has no structural module/test/risk facts")
+
+    file_hashes = manifest.get("file_hashes")
+    if not isinstance(file_hashes, dict):
+        file_hashes = {}
+    root = Path(target).resolve() if target is not None else None
+
+    def _foreign(path: str) -> bool:
+        recorded = file_hashes.get(path)
+        if recorded is not None and root is not None:
+            candidate = root / path
+            try:
+                if candidate.is_file() and ic.sha256_file(candidate) != recorded:
+                    return True
+            except OSError:
+                return True
+        return False
+
+    module_facts = []
+    for raw in modules[:2000]:
+        facts = _collect_module_facts(raw)
+        if facts is None or _foreign(facts["path"]):
+            continue
+        module_facts.append(facts)
+    if not module_facts and not isinstance(test_map, dict) and not isinstance(risk_index, list):
+        raise CollectError("collect artifact has no usable structural modules")
+
+    tests = []
+    if isinstance(test_map, dict):
+        for module, covered in test_map.items():
+            if not isinstance(module, str) or not isinstance(covered, list):
+                continue
+            if _foreign(module):
+                continue
+            tests.append((module, [str(item)[:200] for item in covered[:200] if isinstance(item, str)]))
+    risks = []
+    if isinstance(risk_index, list):
+        for raw in risk_index[:2000]:
+            facts = _collect_risk_facts(raw)
+            if facts is not None and not _foreign(str(facts.get("path", ""))):
+                risks.append(facts)
+
+    # Bound: modules referenced by the test map first, then highest risk, so a
+    # bounded context still covers the tested surface and the risky modules.
+    covered_paths = {module for module, _ in tests}
+    risk_by_path = {str(f["path"]): f for f in risks if isinstance(f.get("path"), str)}
+    if mentions is not None:
+        public_text = "\n".join(str(item) for item in mentions)
+        anchored = set(covered_paths) | set(risk_by_path)
+        anchored.update(m["path"] for m in module_facts
+                        if m["path"] in public_text
+                        or PurePosixPath(m["path"]).name in public_text)
+        if anchored:
+            module_facts = [m for m in module_facts if m["path"] in anchored]
+    module_facts.sort(key=lambda m: (m["path"] not in covered_paths,
+                                    -int(risk_by_path.get(m["path"], {}).get("score", 0) or 0),
+                                    m["path"]))
+    risks.sort(key=lambda r: (-int(r.get("score", 0) or 0), str(r.get("path", ""))))
+
+    lines = ["## Verified Collect context (sanitized, pinned base)"]
+    lines.append(f"source_sha256: {git_sha}")
+    lines.append(f"digest: {ic.sha256_bytes(ic.canonical_bytes({'modules': module_facts, 'tests': tests, 'risk': risks}))}")
+    lines.append("")
+    lines.append("### Modules (structural facts only; no summaries or raw fields)")
+    for facts in module_facts:
+        bits = [facts["path"]]
+        if facts["symbols"]:
+            bits.append("symbols: " + ", ".join(facts["symbols"][:50])
+                        + (" …" if len(facts["symbols"]) > 50 else ""))
+        if facts["imports"]:
+            bits.append("imports: " + ", ".join(facts["imports"][:25])
+                        + (" …" if len(facts["imports"]) > 25 else ""))
+        lines.append("- " + "; ".join(bits))
+    if tests:
+        lines.append("")
+        lines.append("### Tests")
+        for module, covered in tests[:500]:
+            lines.append(f"- {module}: " + ", ".join(covered[:20])
+                         + (" …" if len(covered) > 20 else ""))
+    if risks:
+        lines.append("")
+        lines.append("### Risk index (highest first)")
+        for facts in risks[:500]:
+            lines.append("- " + "; ".join(f"{key}={facts[key]}" for key in (
+                "path", "score", "loc", "blast_radius", "unguarded_count",
+                "undocumented_fail_open_count", "zero_coverage") if key in facts))
+    text = "\n".join(lines)
+    if len(text) > budget:
+        text = text[:budget].rstrip() + "\n… (collect context truncated to the prompt budget)"
+    return text
+
+
+def collect_context_digest(collect_dir, base_sha, **kwargs) -> str:
+    """The digest of the sanitized context, or raises :class:`CollectError`."""
+    return ic.sha256_bytes(ic.canonical_bytes(collect_context(collect_dir, base_sha, **kwargs)))
+
+
 @dataclass
 class ObserverInputs:
     """Everything the observer needs, injected so tests never touch a provider."""
@@ -533,6 +999,28 @@ class ObserverInputs:
     timeout_scale: float = 1.0
     sleep: Callable[[float], None] = time.sleep
     log_path: Optional[Path] = None
+    # WORKFLOW-2C: the automatic flow. *enabled* is the
+    # `blackbox_observer_enabled` opt-in; without it the observer keeps the
+    # single-pack, injected-call behavior exactly as before.
+    enabled: bool = False
+    #: Effective entrant routes (provider, endpoint, model, variant) in launch
+    #: order. When absent and a roster is configured they are derived from it.
+    #: *entrant_routes* is an alias for callers using that name.
+    routes: Any = None
+    entrant_routes: Any = None
+    #: A ContestBackend (or factory) for isolated Kilo author/reviewer
+    #: sessions. When absent, injected text callables are used.
+    backend: Any = None
+    kilo_backend: Any = None
+    backend_factory: Any = None
+    #: The configured `[collect] dir` (or a config that resolves it).
+    #: *collect_directory* is an alias for callers using that name.
+    collect_dir: Any = None
+    collect_directory: Any = None
+    collect_config: Any = None
+    collect_budget_chars: int = DEFAULT_COLLECT_BUDGET
+    #: Per-author envelope field name in the journal (diagnostics only).
+    author_envelope_key: str = "author"
 
 
 class BlackBoxObserver:
@@ -699,29 +1187,67 @@ class BlackBoxObserver:
 
         if state.stage != STAGE_WAITING and not self._isolated(round_state):
             return state
-        if state.pack_digest:
+        if self._auto_enabled():
+            if state.stage == STAGE_WAITING:
+                if not self._auto_preflight(round_state):
+                    return self._state
+            elif getattr(self, "_auto_context_cache", None) is None:
+                if not self._auto_prepare(round_state):
+                    return self._state
+        if self._auto_enabled() and state.packs:
+            for entry in state.packs.values():
+                bundle = Path(entry.get("path") or "")
+                if not bundle.is_dir() or ic.pack_content_hash(bundle) != entry.get("digest"):
+                    raise ic.ApprovalError("a frozen pack changed")
+        elif state.pack_digest:
             bundle = Path(state.pack_path)
             if (bundle.resolve().parent != self.state_dir.resolve()
                     or ic.pack_content_hash(bundle) != state.pack_digest):
                 raise ic.ApprovalError("frozen pack changed")
         if state.stage in (STAGE_RUNNING, STAGE_REWORKING):
-            approval = self._read_approval(Path(state.pack_path))
-            if (not approval or approval.pinned_digest() != state.approval_digest
-                    or approval.approver.canonical != state.approver
-                    or approval.approved_at != state.approved_at):
-                raise ic.ApprovalError("approval changed since the previous step")
+            if self._auto_enabled() and state.packs:
+                approved_digests = set()
+                for entry in state.packs.values():
+                    try:
+                        approval = self._approval_for(Path(entry["path"]), entry["digest"])
+                    except Exception:  # noqa: BLE001
+                        approval = None
+                    if approval is not None:
+                        approved_digests.add(entry["digest"])
+                if state.pack_digest not in approved_digests:
+                    raise ic.ApprovalError("approval changed since the previous step")
+            else:
+                approval = self._read_approval(Path(state.pack_path))
+                if (not approval or approval.pinned_digest() != state.approval_digest
+                        or approval.approver.canonical != state.approver
+                        or approval.approved_at != state.approved_at):
+                    raise ic.ApprovalError("approval changed since the previous step")
         if state.stage == STAGE_WAITING:
             self._wait_for_ready(round_state)
-        elif state.stage == STAGE_DRAFTING:
-            self._draft(round_state)
-        elif state.stage == STAGE_REVIEWING:
-            self._review(round_state)
-        elif state.stage == STAGE_AWAITING_APPROVAL:
-            self._await_approval(round_state)
-        elif state.stage == STAGE_RUNNING:
-            self._run(round_state)
-        elif state.stage == STAGE_REWORKING:
-            self._rework(round_state)
+        elif self._auto_enabled() and (state.packs or state.stage == STAGE_DRAFTING):
+            if state.stage == STAGE_DRAFTING:
+                self._auto_draft(round_state)
+            elif state.stage == STAGE_REVIEWING:
+                self._auto_review(round_state)
+            elif state.stage == STAGE_AWAITING_APPROVAL:
+                self._await_approval_auto(round_state)
+            elif state.stage == STAGE_RUNNING:
+                self._run_auto(round_state)
+            elif state.stage == STAGE_REWORKING:
+                self._rework(round_state)
+        else:
+            if state.stage == STAGE_WAITING:
+                self._wait_for_ready(round_state)
+            elif state.stage == STAGE_DRAFTING:
+                self._draft(round_state)
+            elif state.stage == STAGE_REVIEWING:
+                self._review(round_state)
+            elif state.stage == STAGE_AWAITING_APPROVAL:
+                self._await_approval(round_state)
+            elif state.stage == STAGE_RUNNING:
+                self._run(round_state)
+            elif state.stage == STAGE_REWORKING:
+                self._rework(round_state)
         return self._state
 
     def _ready_candidates(self, round_state):
@@ -1003,7 +1529,524 @@ class BlackBoxObserver:
             "count": self._state.rework_attempt, "sha": self._state.candidate_sha}
         self._set_stage(STAGE_RUNNING)
 
-    # -- helpers ------------------------------------------------------------
+    # ---------------------------------------------------------------------------
+# WORKFLOW-2C — the automatic per-route author / peer-review flow
+# ---------------------------------------------------------------------------
+
+    # -- automatic flow state ------------------------------------------------
+
+    def _auto_enabled(self) -> bool:
+        """The opt-in. The config key is the host switch; *inputs.enabled* is
+        the programmatic mirror of it. Either off means today's single-pack
+        flow with the injected calls."""
+        if self.inputs.enabled:
+            return True
+        roster = self.inputs.roster
+        return isinstance(roster, ContestConfig) and bool(roster.blackbox_observer_enabled)
+
+    def _auto_routes(self) -> tuple:
+        routes = self.inputs.routes
+        if routes is None:
+            routes = getattr(self.inputs, "entrant_routes", None)
+        if routes is not None:
+            return _dedupe_routes(routes)
+        if self.inputs.roster is not None:
+            return routes_from_config(self.inputs.roster)
+        raise RouteError("no effective entrant routes: pass --models/--roster or inject routes")
+
+    def _auto_context(self) -> str:
+        if getattr(self, "_auto_context_cache", None) is not None:
+            return self._auto_context_cache
+        collect_dir = _collect_path(self.inputs)
+        if collect_dir is None:
+            raise CollectError("no configured [collect] dir for the observer")
+        try:
+            ticket_text = bytes(self._ticket_blob_bytes()).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 — the contract alone still anchors the context
+            ticket_text = ""
+        contract = self.inputs.contract
+        contract_text = contract if isinstance(contract, str) else str(contract or "")
+        context = collect_context(
+            collect_dir, self._state.base_sha,
+            target=self.inputs.target,
+            budget=getattr(self.inputs, "collect_budget_chars", DEFAULT_COLLECT_BUDGET),
+            mentions=[ticket_text, contract_text])
+        self._auto_context_cache = context
+        return context
+
+    def _auto_preflight(self, round_state, *, advance=True) -> bool:
+        """Verify every precondition before any model or probe call: routes,
+        at least two independent families, and Collect for the pinned base."""
+        try:
+            ok, reason = check_isolation(self.state_dir, self._candidate_paths(round_state),
+                                        self.inputs.isolation)
+            if not ok:
+                self._set_stage(STAGE_NOT_RUN, reason="hidden execution refused: " + reason)
+                return False
+            routes = self._auto_routes()
+            families = []
+            for route in routes:
+                if route.family not in families:
+                    families.append(route.family)
+            if len(families) < 2:
+                self._set_stage(
+                    STAGE_NOT_RUN,
+                    reason=("automatic black-box flow needs at least two distinct model "
+                            f"families; got {len(families)} "
+                            f"({', '.join(r.label for r in routes) or 'none'})"))
+                return False
+            context = self._auto_context()
+            self._auto_context_cache = context
+            self._state.routes_digest = ic.sha256_bytes(
+                ic.canonical_bytes([route.to_dict() for route in routes]))
+            self._state.collect_sha256 = ic.sha256_bytes(ic.canonical_bytes(context))
+            if advance:
+                self._set_stage(STAGE_DRAFTING)
+            return True
+        except Exception as exc:  # noqa: BLE001 — fail open to a named NOT RUN
+            self._set_stage(STAGE_NOT_RUN, reason=f"automatic flow refused: {exc}")
+            return False
+
+    def _auto_prepare(self, round_state) -> bool:
+        """Re-check the automatic preconditions without moving the stage (a
+        restart mid-flow must not rewind REVIEWING/AWAITING_APPROVAL)."""
+        if getattr(self, "_auto_context_cache", None) is not None:
+            return True
+        return self._auto_preflight(round_state, advance=False)
+
+    def _backend_for(self, scratch: Path):
+        """A backend for one private scratch workspace, or None for injected
+        text calls. A factory receives the scratch; a ready backend is reused."""
+        factory = (self.inputs.backend_factory or self.inputs.backend
+                   or getattr(self.inputs, "kilo_backend", None))
+        if factory is None:
+            return None
+        if hasattr(factory, "create_session"):
+            return factory
+        if callable(factory):
+            try:
+                return factory(scratch)
+            except TypeError:
+                return factory()
+        return None
+
+    def _run_session(self, route: ModelRoute, prompt: str, scratch: Path, *,
+                     role: str, timeout: float | None = None) -> tuple:
+        """One fresh, isolated Kilo session on *route* for *prompt*.
+
+        Returns ``(reply_text, meta)``. The session workspace is *scratch*,
+        which contains only the prompt and its own reply; the host isolation
+        proof was taken before any session started. A non-idle wait, a missing
+        reply or an interrupted turn raises, never a synthesized pack.
+        """
+        backend = self._backend_for(scratch)
+        if backend is None:
+            raise ic.PackError("no backend for an isolated Kilo session")
+        scratch.mkdir(parents=True, exist_ok=True)
+        # A Kilo agent works in its workspace, so make the reply location
+        # explicit and relative: the same instruction for every author keeps
+        # the prompt byte-identical across routes (only the workspace differs).
+        session_prompt = (prompt + "\n\nWrite the complete JSON object to the file "
+                          "reply.json in your workspace and finish; do not print it.")
+        input_path = scratch / "input.txt"
+        input_path.write_text(session_prompt, encoding="utf-8")
+        output_path = scratch / "reply.json"
+        if output_path.exists():
+            output_path.unlink()
+        timeout = timeout if timeout is not None else max(60.0, 300.0 * self.inputs.timeout_scale)
+        rules = [
+            {"permission": "*", "pattern": "*", "action": "allow"},
+            # The session's workspace is private; anything outside it is denied.
+            {"permission": "external_directory", "pattern": "*", "action": "deny"},
+        ]
+        session = backend.create_session(
+            route.provider_id, route.model_id, rules=rules,
+            title=f"blackbox-{role}-{ic.sha256_bytes(ic.canonical_bytes(prompt))[:12]}",
+            variant=route.variant)
+        meta = {"session_id": getattr(session, "id", ""), "role": role,
+                "route": route.to_dict(), "input_digest":
+                ic.sha256_bytes(ic.canonical_bytes(session_prompt))}
+        try:
+            backend.prompt(session, session_prompt)
+            result = backend.wait_idle(
+                session, timeout,
+                on_permission=lambda event: ("allow", ""),
+                on_question=lambda event: None)
+            status = getattr(result, "status", None)
+            if status != "idle":
+                raise ic.PackError(f"{role} session {meta['session_id']} ended {status!r}")
+            if not output_path.is_file():
+                # Some backends expose the reply on the idle result.
+                reply = getattr(result, "reply", None) or getattr(result, "text", None)
+                if not isinstance(reply, str) or not reply.strip():
+                    raise ic.PackError(f"{role} session produced no pack reply")
+                output_path.write_text(reply, encoding="utf-8")
+            reply = output_path.read_text(encoding="utf-8")
+        finally:
+            close = getattr(backend, "close", None)
+            if callable(close) and self.inputs.backend_factory is not None:
+                # A factory-owned backend is ours; a shared injected backend stays open.
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if not reply.strip():
+            raise ic.PackError(f"{role} session returned an empty reply")
+        meta["output_digest"] = ic.sha256_bytes(ic.canonical_bytes(reply))
+        return reply, meta
+
+    def _author_pack(self, route: ModelRoute, context: str, round_state) -> dict:
+        """Author one version-1 pack for one route, or return the existing
+        valid entry. Raises on any failure; the caller records NOT RUN."""
+        ids = self._acceptance_ids()
+        ticket_bytes = self._ticket_blob_bytes()
+        try:
+            ticket_text = bytes(ticket_bytes).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ic.PackError(f"ticket is not UTF-8: {exc}") from exc
+        contract_text = (self.inputs.contract if isinstance(self.inputs.contract, str)
+                         else str(self.inputs.contract or ""))
+        profile = self.inputs.profile
+        if isinstance(profile, ic.TargetProfile):
+            profile_text = ic.canonical_json({
+                "path": profile.path, "sha256": profile.sha256, "mode": profile.mode,
+                "target": profile.target, "test_roots": list(profile.test_roots),
+                "cross_mode": profile.cross_mode,
+                "full_test_command": list(profile.full_test_command),
+                "selected_test_command": list(profile.selected()),
+            })
+        elif isinstance(profile, Mapping):
+            profile_text = ic.canonical_json(profile)
+        else:
+            profile_text = ""
+        pack_id = "bb-" + ic.sha256_bytes(ic.canonical_bytes(route.key))[:24]
+        bundle = self.state_dir / "bundles" / pack_id
+        key = ic.canonical_json(route.key)
+        existing = self._state.packs.get(key)
+        if existing:
+            bundle = Path(existing.get("path") or bundle)
+            try:
+                valid = (ic.pack_content_hash(bundle) == existing.get("digest")
+                         and ic.require_acceptance_ids(ic.load_pack(bundle), ids) is None)
+            except Exception:  # noqa: BLE001
+                valid = False
+            if valid:
+                return existing
+            # A changed pack invalidates its digest and cached result; do not
+            # silently overwrite an approved revision.
+            if existing.get("approved_at"):
+                raise ic.ApprovalError("an approved pack changed; start a new observer revision")
+        prompt = ic.build_draft_prompt(
+            ticket_text, ids, contract_text, profile_text, pack_id=pack_id,
+            collect_context=context)
+        scratch = self.state_dir / "authors" / pack_id
+        scratch.mkdir(parents=True, exist_ok=True)
+        if self._backend_for(scratch) is not None:
+            reply, meta = self._run_session(route, prompt, scratch, role="author")
+        else:
+            if self.inputs.author_call is None:
+                raise ic.PackError("missing author callable: no pack can be drafted")
+            ask = self._model_call("author", self.inputs.author_call)
+            reply = ask(prompt)
+            meta = {"role": "author", "route": route.to_dict(),
+                    "input_digest": ic.sha256_bytes(ic.canonical_bytes(prompt)),
+                    "output_digest": ic.sha256_bytes(ic.canonical_bytes(reply)),
+                    "session_id": ""}
+        draft = ic.draft_pack(
+            ticket_bytes, acceptance_ids=ids, contract=contract_text, profile=profile,
+            llm_call=lambda _prompt: reply, out=bundle, pack_id=pack_id,
+            base_sha=self._state.base_sha,
+            ticket_sha=self._state.ticket_blob_sha256,
+            target_profile_sha256=self._state.profile_sha256,
+            collect_context=context)
+        ic.require_acceptance_ids(ic.load_pack(bundle), ids)
+        digest = ic.pack_content_hash(bundle)
+        entry = {
+            "route": route.to_dict(), "pack_id": pack_id, "path": str(bundle),
+            "digest": digest, "author": route.label, "author_session": meta.get("session_id", ""),
+            "input_digest": meta.get("input_digest", ""),
+            "output_digest": meta.get("output_digest", ""),
+            "status": "authored", "created_at": time.time(),
+            "approved_at": "", "approval_digest": "", "reviewer": "",
+            "review_digest": "",
+        }
+        self._state.packs[key] = entry
+        self._state.pack_digest = digest
+        self._state.pack_path = str(bundle)
+        return entry
+
+    def _review_pack(self, entry: dict, context: str) -> dict:
+        """Peer-review one pack with the assigned family's fresh read-only session.
+
+        A reviewer in the author's own family is refused even when the variant
+        differs; the ring assignment already prevents it, and this re-checks.
+        """
+        route = ModelRoute(**{k: entry["route"][k] for k in
+                             ("provider_id", "base_url", "model_id", "variant", "name")})
+        assignments = review_assignments(self._auto_routes())
+        assignment = next((item for item in assignments if item.author.key == route.key), None)
+        if assignment is None:
+            raise ic.PackError("no reviewer assignment for this author route")
+        if assignment.author.family == assignment.reviewer.family:
+            raise ic.PackError("refusing a same-family reviewer")
+        bundle = Path(entry["path"])
+        pack = ic.load_pack(bundle)
+        ids = self._acceptance_ids()
+        ticket_bytes = self._ticket_blob_bytes()
+        ticket_text = bytes(ticket_bytes).decode("utf-8")
+        sources = ic.probe_sources(bundle)
+        prompt = ic.build_review_prompt(ticket_text, ids, pack, sources,
+                                       collect_context=context)
+        scratch = self.state_dir / "reviews" / ic.sha256_bytes(ic.canonical_bytes(assignment.key))[:24]
+        scratch.mkdir(parents=True, exist_ok=True)
+        if self._backend_for(scratch) is not None:
+            reply, meta = self._run_session(assignment.reviewer, prompt, scratch, role="reviewer")
+        else:
+            if self.inputs.reviewer_call is None:
+                raise ic.PackError("missing reviewer callable: pack review required")
+            ask = self._model_call("reviewer", self.inputs.reviewer_call)
+            reply = ask(prompt)
+            meta = {"role": "reviewer", "route": assignment.reviewer.to_dict(),
+                    "input_digest": ic.sha256_bytes(ic.canonical_bytes(prompt)),
+                    "output_digest": ic.sha256_bytes(ic.canonical_bytes(reply)),
+                    "session_id": ""}
+        # The reviewer identity is the entrant route itself, so the approval
+        # pins a real entrant (peer review), not a placeholder provider.
+        reviewer_identity = ic.Identity(assignment.reviewer.provider_id,
+                                       assignment.reviewer.base_url,
+                                       assignment.reviewer.model_id)
+        review = ic.review_pack(
+            bundle, lambda _prompt: reply, ticket=ticket_bytes, acceptance_ids=ids,
+            reviewer=reviewer_identity, out=bundle / ic.REVIEW_FILE,
+            collect_context=context)
+        if (review.pack_content_hash != entry["digest"] or review.verdict != "approve"
+                or review.findings
+                or review.acceptance_map_sha256 != self._state.acceptance_map_sha256):
+            raise ic.PackError(f"pack review required: verdict={review.verdict}")
+        if review.reviewer and _identity_family(review.reviewer) == route.family:
+            raise ic.PackError("refusing a same-family reviewer")
+        entry.update({
+            "status": "reviewed", "reviewer": assignment.reviewer.label,
+            "review_session": meta.get("session_id", ""),
+            "review_input_digest": meta.get("input_digest", ""),
+            "review_output_digest": meta.get("output_digest", ""),
+            "review_digest": review.review_digest,
+            "reviewed_at": time.time(),
+        })
+        return entry
+
+    def _auto_review(self, round_state) -> None:
+        if not self._state.packs:
+            self._set_stage(STAGE_NOT_RUN, reason="automatic flow has no author packs")
+            return
+        context = self._auto_context()
+        for key, entry in list(self._state.packs.items()):
+            if entry.get("status") == "reviewed":
+                bundle = Path(entry["path"])
+                try:
+                    review = ic.read_review(bundle / ic.REVIEW_FILE)
+                    valid = (review.pack_content_hash == entry["digest"]
+                             and review.verdict == "approve" and not review.findings
+                             and review.acceptance_map_sha256 == self._state.acceptance_map_sha256)
+                    route = _route_from_value(entry.get("route"))
+                    valid = valid and (review.reviewer is None
+                                       or review.reviewer.family != route.family)
+                except Exception:  # noqa: BLE001
+                    valid = False
+                if valid:
+                    entry["status"] = "reviewed"
+                    continue
+                # A lost or corrupted review is redone from the same inputs,
+                # never from a stale or partial record.
+            self._review_pack(entry, context)
+        reviewed = all(entry.get("status") == "reviewed" for entry in self._state.packs.values())
+        if reviewed:
+            self._set_stage(STAGE_AWAITING_APPROVAL)
+
+    def _auto_draft(self, round_state) -> None:
+        """Author one pack per distinct route, then peer-review every pack."""
+        routes = self._auto_routes()
+        for route in routes:
+            self._author_pack(route, self._auto_context(), round_state)
+        self._auto_review(round_state)
+
+    def _await_approval_auto(self, round_state) -> ObserverState:
+        approved = self._approved_packs()
+        if len(approved) != len(self._state.packs):
+            # A human approval is per pack; no probe runs before the exact
+            # digest of every pack is approved.
+            return self._state
+        _key, entry, bundle, digest = approved[0]
+        approval = self._approval_for(bundle, digest)
+        self._state.pack_digest = digest
+        self._state.pack_path = str(bundle)
+        self._state.approval_digest = approval.pinned_digest()
+        self._state.approver = approval.approver.canonical
+        self._state.approved_at = approval.approved_at
+        self._set_stage(STAGE_RUNNING)
+        return self._run_auto(round_state)
+
+    def _approval_for(self, bundle: Path, digest: str):
+        path = Path(bundle) / ic.APPROVAL_FILE
+        if self.approval_store is not None:
+            approval = self.approval_store(digest)
+            if approval is not None:
+                if approval.pack_content_hash != digest:
+                    raise ic.ApprovalError("approval store returned the wrong pack")
+                if not path.exists():
+                    ic.write_approval(path, approval)
+        if not path.is_file():
+            return None
+        approval = ic.read_approval(path)
+        if approval.pack_content_hash != digest:
+            raise ic.ApprovalError("approval digest does not match the pack")
+        return approval
+
+    def _approved_packs(self) -> list:
+        approved = []
+        for key, entry in self._state.packs.items():
+            bundle = Path(entry.get("path") or "")
+            if not bundle.is_dir() or not (bundle / ic.PACK_FILE).is_file():
+                continue
+            try:
+                digest = ic.pack_content_hash(bundle)
+                if digest != entry.get("digest"):
+                    continue  # a changed file invalidates the cached result
+                pack = ic.load_pack(bundle)
+                ic.require_acceptance_ids(pack, self._acceptance_ids())
+                review = ic.read_review(bundle / ic.REVIEW_FILE)
+                if (review.pack_content_hash != digest or review.verdict != "approve"
+                        or review.findings
+                        or review.acceptance_map_sha256 != self._state.acceptance_map_sha256):
+                    continue
+                route = _route_from_value(entry.get("route"))
+                if review.reviewer is not None and _identity_family(review.reviewer) == route.family:
+                    continue  # never let a pack be approved by its own family
+            except Exception:  # noqa: BLE001 — an incomplete pack is not approvable
+                continue
+            try:
+                approval = self._approval_for(bundle, digest)
+            except Exception:  # noqa: BLE001
+                continue
+            if approval is None or not approval.approved_at:
+                continue
+            approved.append((key, entry, bundle, digest))
+        return approved
+
+    def _run_auto(self, round_state) -> ObserverState:
+        approved = self._approved_packs()
+        if not approved:
+            self._set_stage(STAGE_AWAITING_APPROVAL,
+                            reason="no approved pack; no probe runs before approval")
+            return self._state
+        eligible, skipped = self._ready_candidates(round_state)
+        if isinstance(skipped, str) or any(e.get("state") == "READY" for e in skipped):
+            self._set_stage(STAGE_NOT_RUN, reason="READY workspace verification failed")
+            return self._state
+        if not eligible:
+            if not any(not getattr(run, "terminal", True) for run in round_state.agents):
+                self._set_stage(STAGE_NOT_RUN, reason="no READY candidate ran")
+            return self._state
+        summaries = {}
+        for _key, entry, bundle, digest in approved:
+            # Point the per-pack results at this pack before running so the
+            # cell cache and the rework comparison both key on its digest.
+            self._state.pack_digest = digest
+            self._state.pack_path = str(bundle)
+            try:
+                summary = ic.run_blackbox(
+                    round_state, bundle, target=self.inputs.target,
+                    output=self._results_dir(), roster=self.inputs.roster,
+                    timeout_scale=self.inputs.timeout_scale,
+                    acceptance_map=self.inputs.acceptance_map)
+            except Exception as exc:  # noqa: BLE001 — infrastructure, not a rework
+                self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
+                                reason=f"pack run refused: {exc}")
+                return self._state
+            summaries[digest] = summary
+            if summary.get("status") != "RUN":
+                self._set_stage(STAGE_NOT_RUN,
+                                reason=summary.get("reason", "no run produced"))
+                return self._state
+            comparison = summary.get("comparison", {})
+            if any(c.get("status") not in ("PASS", "FAIL") for c in comparison.get("candidates", [])):
+                self._set_stage(STAGE_NOT_RUN, reason="unavailable baseline or candidate evidence")
+                return self._state
+            self._state.result_digest = ic.sha256_bytes(
+                ic.canonical_bytes(comparison))
+        # Rework only from an approved, unambiguous, reproduced FAIL of one pack.
+        for digest, summary in summaries.items():
+            entry = next((item for item in self._state.packs.values()
+                          if item.get("digest") == digest), None)
+            if entry is None:
+                continue
+            saved = (self._state.pack_digest, self._state.pack_path)
+            self._state.pack_digest = digest
+            self._state.pack_path = entry["path"]
+            try:
+                found = self._find_rework(summary.get("comparison", {}), eligible, round_state)
+            finally:
+                self._state.pack_digest, self._state.pack_path = saved
+            if found is not None:
+                self._state.candidate = found["name"]
+                self._state.candidate_sha = found["sha"]
+                self._state.rework_attempt = self._state.attempts.get(self._state.candidate, {}).get("count", 0)
+                self._state.acceptance_id = found["acceptance"]
+                self._state.rework_summary = found["summary"]
+                # Point the single-pack rework path at the pack that failed and
+                # expose its comparison, so _rework validates the same digest.
+                self._state.pack_digest = digest
+                self._state.pack_path = entry["path"]
+                self._state.result_digest = ic.sha256_bytes(
+                    ic.canonical_bytes(summary.get("comparison", {})))
+                self._set_stage(STAGE_REWORKING)
+                return self._state
+        # Aggregate per candidate across every approved pack: PASS only when
+        # all packs pass; any FAIL is FAIL, any missing cell is NOT RUN. The
+        # per-check detail stays in the private results files.
+        aggregate: dict = {}
+        for digest, summary in summaries.items():
+            for candidate in summary.get("comparison", {}).get("candidates", []):
+                aggregate.setdefault(
+                    (candidate.get("name"), candidate.get("commit")), {})[digest] = \
+                    candidate.get("status", "NOT RUN")
+        self._state.blackbox_status = [
+            {"candidate": name, "sha": sha, "status":
+             "PASS" if set(per_pack.values()) == {"PASS"}
+             else ("FAIL" if "FAIL" in per_pack.values() else "NOT RUN"),
+             "packs": per_pack}
+            for (name, sha), per_pack in sorted(aggregate.items(),
+                                               key=lambda item: str(item[0]))
+        ]
+        # A FAIL with no unambiguous mapping (or one that was not reproduced)
+        # must not silently become a verified PASS/complete: hold for review.
+        for digest, summary in summaries.items():
+            for candidate in summary.get("comparison", {}).get("candidates", []):
+                if candidate.get("status") != "FAIL":
+                    continue
+                previous = self._state.attempts.get(candidate["name"], {})
+                if previous.get("count", 0) >= self._state.rework_budget:
+                    continue
+                self._set_stage(
+                    STAGE_PACK_REVIEW_REQUIRED,
+                    reason=(f"{candidate['name']}'s FAIL has no unambiguous, "
+                            "reproduced Acceptance mapping; holding for review"))
+                return self._state
+        # Every approved pack covered every eligible SHA; queue later READYs.
+        pending = False
+        for digest, summary in summaries.items():
+            comparison = summary.get("comparison", {})
+            done = {(c.get("name"), c.get("commit")) for c in comparison.get("candidates", [])}
+            if any((e["name"], e["commit"]) not in done for e in eligible):
+                pending = True
+        if pending:
+            self._set_stage(STAGE_RUNNING)
+            return self._state
+        if any(not run.terminal for run in round_state.agents):
+            self._set_stage(STAGE_RUNNING)
+            return self._state
+        self._set_stage(STAGE_COMPLETE, reason="all READY candidates checked")
+        return self._state
 
     def _candidate_paths(self, round_state):
         paths = []
@@ -1163,8 +2206,27 @@ def redacted_status(state: ObserverState) -> dict:
     Reveals only stage status and stable digests — never pack source, pack path,
     probe input or detailed output.
     """
-    return {key: getattr(state, key) for key in REDACTED_KEYS
-            if getattr(state, key, "") not in (None, "")}
+    status = {key: getattr(state, key) for key in REDACTED_KEYS
+              if getattr(state, key, "") not in (None, "")}
+    if state.packs:
+        # Per-pack redacted identity: author/reviewer labels, digests and
+        # status only — never pack paths, probe source or candidate outputs.
+        status["packs"] = [
+            {
+                "author": entry.get("author", ""),
+                "pack_digest": entry.get("digest", ""),
+                "reviewer": entry.get("reviewer", ""),
+                "approval_digest": entry.get("approval_digest", ""),
+                "status": entry.get("status", ""),
+            }
+            for entry in state.packs.values()
+        ]
+    for key in ("author", "reviewer", "candidate_sha"):
+        if getattr(state, key, ""):
+            status[key] = getattr(state, key)
+    if getattr(state, "blackbox_status", None):
+        status["blackbox_status"] = state.blackbox_status
+    return status
 
 
 # ---------------------------------------------------------------------------
@@ -1214,6 +2276,19 @@ def add_observer_command(sub):
         p.add_argument("--rework-budget", type=int, default=1)
         p.add_argument("--idle-poll", type=float, default=5.0)
         p.add_argument("--max-steps", type=int, default=None)
+        # WORKFLOW-2C: the automatic flow's launch/collect inputs.
+        p.add_argument("--models", default=None, metavar="a,b",
+                       help="the effective --models list, after roster resolution")
+        p.add_argument("--provider", default=None, metavar="ID",
+                       help="provider behind bare --models ids")
+        p.add_argument("--variant", default=None, metavar="NAME",
+                       help="default reasoning variant for agents without one")
+        p.add_argument("--collect-dir", default=None, metavar="DIR",
+                       help="the configured [collect] dir (or its path)")
+        p.add_argument("--collect-config", default=None, metavar="AGENTS_INI",
+                       help="host config carrying [collect] dir")
+        p.add_argument("--enabled", action="store_true",
+                       help="force the automatic flow (mirrors the config key)")
         p.add_argument("--json", action="store_true")
 
     start = obs_cmds.add_parser("start", help="start or resume observation")
@@ -1233,8 +2308,13 @@ def add_observer_command(sub):
                          help="observer.state.json path or its private host directory")
     approve.add_argument("--actor", "--approver", dest="approver", required=True,
                          metavar="IDENTITY", help="human actor approving the exact digest")
-    approve.add_argument("--digest", required=True, metavar="SHA256",
-                         help="the reviewed pack digest to approve")
+    approve.add_argument("--digest", required=False, metavar="SHA256",
+                         help="the reviewed pack digest to approve (required for a "
+                              "single-pack observer; use --all/--pack-id for a set)")
+    approve.add_argument("--pack-id", default=None, metavar="ID",
+                         help="approve this exact pack ID from the observer set")
+    approve.add_argument("--all", action="store_true",
+                         help="approve every pack in the observer set")
     approve.add_argument("--round", type=int, default=None)
     approve.add_argument("--roster", default=None, metavar="contest.ini")
     approve.add_argument("--entrants", default=None, metavar="idents.json")
@@ -1301,6 +2381,27 @@ def _observer_from_args(args, *, require_author=True):
         roster=load_roster(args.roster) if args.roster else None,
         rework_budget=args.rework_budget,
     )
+    if getattr(args, "collect_dir", None):
+        inputs.collect_dir = Path(args.collect_dir)
+    elif getattr(args, "collect_config", None):
+        import configparser
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(args.collect_config, encoding="utf-8-sig")
+        inputs.collect_config = parser
+    if inputs.roster is not None and getattr(args, "models", None):
+        try:
+            inputs.routes = routes_from_config(
+                inputs.roster, models=args.models, provider=args.provider,
+                variant=args.variant)
+        except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
+            inputs.routes = ()
+            inputs.route_error = str(exc)
+    elif inputs.roster is not None and getattr(args, "variant", None):
+        try:
+            inputs.routes = routes_from_config(inputs.roster, variant=args.variant)
+        except Exception as exc:  # noqa: BLE001
+            inputs.routes = ()
+            inputs.route_error = str(exc)
     return BlackBoxObserver(inputs, approval_store=None), target, state_path
 
 
@@ -1316,7 +2417,20 @@ def _roster_digest(config: ContestConfig) -> str:
 
 
 def _wire_models(inputs: ObserverInputs, config: ContestConfig) -> None:
-    """Resolve the actual profile names, including the host's local overrides."""
+    """Resolve the actual profile names, including the host's local overrides.
+
+    WORKFLOW-2C: when the roster enables the automatic flow, also pin the
+    effective routes and the opt-in. With an injected backend the observer
+    uses isolated Kilo sessions; without one it falls back to the text
+    callables (tests and operators that deliberately bypass sessions).
+    """
+    if getattr(config, "blackbox_observer_enabled", False):
+        inputs.enabled = True
+        if inputs.routes is None:
+            try:
+                inputs.routes = routes_from_config(config)
+            except Exception:  # noqa: BLE001 — preflight records NOT RUN
+                inputs.routes = ()
     from tools.contest.draft import llm_call_for
     author = config.draft_llm_profile or config.gate_llm_profile
     reviewer = config.blackbox_review_llm_profile
@@ -1328,16 +2442,72 @@ def _wire_models(inputs: ObserverInputs, config: ContestConfig) -> None:
                                         system="Independently review this pack. Return strict JSON only.")
 
 
+def _observer_backend_factory(config, out_dir):
+    """A factory that starts one shared Kilo server and gives every private
+    author/reviewer scratch its own KiloBackend. Used only by the automatic
+    flow with the Kilo backend; an injected backend wins."""
+    from tools.contest import cli
+    from tools.contest.backend import KiloBackend
+
+    holder = {"server": None}
+
+    def factory(scratch):
+        if holder["server"] is None:
+            holder["server"] = cli._start_server(config, out_dir)
+        return KiloBackend(holder["server"], str(scratch),
+                          events_log=str(out_dir / "observer-events.jsonl"))
+
+    def close():
+        server = holder["server"]
+        if server is not None:
+            try:
+                server.close()
+            except Exception:  # noqa: BLE001
+                pass
+        holder["server"] = None
+
+    return factory, close
+
+
 def cmd_observer_start(args):
     observer, _target, _state = _observer_from_args(args)
     config = observer.inputs.roster
-    if config is not None:
-        _wire_models(observer.inputs, config)
+    enabled = bool(getattr(config, "blackbox_observer_enabled", False)) \
+        or bool(getattr(args, "enabled", False))
+    observer.inputs.enabled = enabled
+    if enabled:
+        if config is not None and observer.inputs.routes is None:
+            try:
+                observer.inputs.routes = routes_from_config(
+                    config, models=getattr(args, "models", None),
+                    provider=getattr(args, "provider", None),
+                    variant=getattr(args, "variant", None))
+            except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
+                observer.inputs.routes = ()
+                observer._route_error = str(exc)
+        if config is not None and config.backend == "kilo" \
+                and observer.inputs.backend is None \
+                and observer.inputs.backend_factory is None:
+            observer.inputs.backend_factory, _close_server = _observer_backend_factory(
+                config, observer.state_dir)
+            observer._close_server = _close_server
+    else:
+        observer.inputs.enabled = False
+        if config is not None:
+            _wire_models(observer.inputs, config)
     from tools.contest.runner import RunnerReworkQueue
     observer.inputs.runner_queue = RunnerReworkQueue(
         observer.state_dir / "rework.json", budget=observer.inputs.rework_budget)
-    state = observer.run(max_steps=args.max_steps,
-                         idle_poll=args.idle_poll)
+    try:
+        state = observer.run(max_steps=args.max_steps,
+                             idle_poll=args.idle_poll)
+    finally:
+        close = getattr(observer, "_close_server", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
     if args.json:
         print(ic.canonical_json(redacted_status(state)))
     else:
@@ -1361,89 +2531,160 @@ def cmd_observer_status(args):
     return 0
 
 
+def _under(path, parent) -> bool:
+    try:
+        Path(path).resolve().relative_to(Path(parent).resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def cmd_observer_approve(args):
-    """Submit a digest-bound human approval with an actor for the exact pack."""
+    """Submit digest-bound human approvals, one per pack when the automatic
+    flow authored a set. Each approval pins the exact pack content and review
+    digest; a changed bundle or a digest that matches no pack is refused."""
     observer_dir = _observer_dir_from_arg(args.observer_dir)
     state = _read_state(observer_dir)
     if state is None:
         print("observer: no state under " + str(observer_dir), file=os.sys.stderr)
         return 1
-    bundle = Path(state.pack_path) if state.pack_path else None
-    if bundle is None or not (bundle / ic.PACK_FILE).is_file():
-        raise ic.ApprovalError("no pack to approve")
-    if state.stage != STAGE_AWAITING_APPROVAL or not state.pack_digest:
+    if state.stage != STAGE_AWAITING_APPROVAL or not (state.packs or state.pack_digest):
         raise ic.ApprovalError("observer is not awaiting approval")
     if args.round is not None and args.round != state.round_no:
         raise ic.ApprovalError("approval round differs from the observed round")
-    if bundle.resolve().parent != observer_dir.resolve() or ic.pack_content_hash(bundle) != state.pack_digest:
-        raise ic.ApprovalError("bundle changed since review")
-    if args.digest != state.pack_digest:
-        raise ic.ApprovalError("--digest does not match the observed pack digest")
-    review_file = bundle / ic.REVIEW_FILE
-    if not review_file.is_file():
-        raise ic.ApprovalError("the pinned review is missing")
+    if state.packs:
+        if args.all:
+            targets = list(state.packs.items())
+        elif args.pack_id:
+            matches = [(k, v) for k, v in state.packs.items()
+                       if v.get("pack_id") == args.pack_id]
+            if not matches:
+                raise ic.ApprovalError(f"no pack with ID {args.pack_id!r}")
+            targets = matches
+        elif args.digest:
+            matches = [(k, v) for k, v in state.packs.items()
+                       if v.get("digest") == args.digest]
+            if not matches:
+                raise ic.ApprovalError("--digest does not match any observed pack")
+            targets = matches
+        else:
+            matches = [(k, v) for k, v in state.packs.items()
+                       if v.get("digest") == state.pack_digest]
+            targets = matches or list(state.packs.items())[:1]
+    else:
+        if args.pack_id is not None or args.all:
+            raise ic.ApprovalError("this observer has a single pack; use --digest")
+        bundle = Path(state.pack_path) if state.pack_path else None
+        if bundle is None or not (bundle / ic.PACK_FILE).is_file():
+            raise ic.ApprovalError("no pack to approve")
+        if args.digest != state.pack_digest:
+            raise ic.ApprovalError("--digest does not match the observed pack digest")
+        targets = [(None, {"path": str(bundle), "digest": state.pack_digest})]
     config = None
     if getattr(args, "roster", None):
         try:
             config = load_roster(args.roster)
         except Exception as exc:  # noqa: BLE001 — fail open to a named refusal
             raise ic.IdentityError(f"cannot load roster: {exc}") from exc
-    author = None
-    reviewer = None
-    if config is not None:
-        with contextlib.suppress(ic.IdentityError):
-            author = ic.author_identity(config)
-        with contextlib.suppress(ic.IdentityError):
-            reviewer = ic.reviewer_identity(config)
-    entrants = None
-    if args.entrants:
-        entrants = ic._identity_list(args.entrants)
-    elif config is not None:
-        entrants = ic._entrants_from_roster(config)
-    if author is None:
-        raise ic.IdentityError("approval requires the author identity (--roster)")
-    if reviewer is None:
-        raise ic.IdentityError("approval requires the reviewer identity (--roster)")
-    if state.roster_digest != _roster_digest(config):
-        raise ic.IdentityError("approval roster changed since review")
-    review = ic.read_review(review_file)
-    if (reviewer.canonical != state.reviewer or not review.reviewer
-            or reviewer.key != review.reviewer.key or review.pack_content_hash != state.pack_digest
-            or review.acceptance_map_sha256 != state.acceptance_map_sha256):
-        raise ic.ApprovalError("review changed since observation")
-    if not entrants or {e.key for e in entrants} != {e.key for e in ic.entrants_from_config(config)}:
-        raise ic.ApprovalError("approval entrants differ from roster")
-    pins = {
-        "round_no": state.round_no,
-        "target": state.target,
-        "git_common_dir": state.git_common_dir,
-        "ticket_path": state.ticket_path,
-        "acceptance_map_sha256": state.acceptance_map_sha256,
-        "ticket_blob_sha256": state.ticket_blob_sha256,
-        "base_sha": state.base_sha,
-        "target_profile_sha256": state.profile_sha256,
-    }
     approver = ic.parse_identity(args.approver, name="approver")
-    approval = ic.approve_pack(bundle, approver, author=author, reviewer=reviewer,
-                               entrants=entrants, pins=pins, require_complete=True, write=False)
-    # The observer owns its journal. Approval only publishes an atomic record.
-    if approval.pack_content_hash != args.digest:
-        raise ic.ApprovalError("pack changed before approval")
-    with _state_lock(observer_dir):
-        current = _read_state(observer_dir)
-        if not current or current.stage != STAGE_AWAITING_APPROVAL or current.pack_digest != args.digest:
-            raise ic.ApprovalError("observer changed before approval")
-        path = bundle / ic.APPROVAL_FILE
-        if path.exists():
-            previous = ic.read_approval(path)
-            if previous.pinned_digest() != approval.pinned_digest() or previous.approver.key != approver.key:
-                raise ic.ApprovalError("a different approval already exists")
-            approval = previous
+    approved = []
+    for _key, entry in targets:
+        bundle = Path(entry["path"])
+        digest = entry["digest"]
+        if not _under(bundle, observer_dir):
+            raise ic.ApprovalError("pack is outside the observer's private directory")
+        if ic.pack_content_hash(bundle) != digest:
+            raise ic.ApprovalError("bundle changed since review")
+        review_file = bundle / ic.REVIEW_FILE
+        if not review_file.is_file():
+            raise ic.ApprovalError("the pinned review is missing")
+        review = ic.read_review(review_file)
+        if review.pack_content_hash != digest or review.verdict != "approve" or review.findings:
+            raise ic.ApprovalError("review does not approve this exact pack")
+        if state.packs:
+            route = _route_from_value(entry.get("route"))
+            author = ic.Identity(route.provider_id, route.base_url, route.model_id)
+            reviewer = review.reviewer or ic.Identity(
+                route.provider_id, route.base_url, route.model_id)
+            routes = []
+            seen = set()
+            for other in state.packs.values():
+                candidate = _route_from_value(other.get("route"))
+                if candidate.key not in seen:
+                    seen.add(candidate.key)
+                    routes.append(candidate)
+            entrants = tuple(ic.Identity("entrant", r.base_url, r.model_id) for r in routes)
+            if not entrants or any(not all(i.key) for i in (*entrants, author, reviewer, approver)):
+                raise ic.IdentityError("approval requires resolved author, reviewer and entrant endpoints")
         else:
-            ic.write_approval(path, approval)
+            if config is None:
+                raise ic.IdentityError("approval requires the author identity (--roster)")
+            try:
+                author = ic.author_identity(config)
+            except ic.IdentityError as exc:
+                raise ic.IdentityError("approval requires the author identity (--roster)") from exc
+            try:
+                reviewer = ic.reviewer_identity(config)
+            except ic.IdentityError as exc:
+                raise ic.IdentityError("approval requires the reviewer identity (--roster)") from exc
+            if state.roster_digest != _roster_digest(config):
+                raise ic.IdentityError("approval roster changed since review")
+            entrants = (ic._identity_list(args.entrants) if getattr(args, "entrants", None)
+                    else ic._entrants_from_roster(config))
+            if (reviewer.canonical != state.reviewer or not review.reviewer
+                    or reviewer.key != review.reviewer.key
+                    or review.acceptance_map_sha256 != state.acceptance_map_sha256):
+                raise ic.ApprovalError("review changed since observation")
+            if not entrants or {e.key for e in entrants} != {e.key for e in ic.entrants_from_config(config)}:
+                raise ic.ApprovalError("approval entrants differ from roster")
+        pins = {
+            "round_no": state.round_no,
+            "target": state.target,
+            "git_common_dir": state.git_common_dir,
+            "ticket_path": state.ticket_path,
+            "acceptance_map_sha256": state.acceptance_map_sha256,
+            "ticket_blob_sha256": state.ticket_blob_sha256,
+            "base_sha": state.base_sha,
+            "target_profile_sha256": state.profile_sha256,
+        }
+        approval = ic.approve_pack(bundle, approver, author=author, reviewer=reviewer,
+                                   entrants=entrants, pins=pins, require_complete=True,
+                                   write=False)
+        if approval.pack_content_hash != digest:
+            raise ic.ApprovalError("pack changed before approval")
+        with _state_lock(observer_dir):
+            current = _read_state(observer_dir)
+            if not current or current.stage != STAGE_AWAITING_APPROVAL:
+                raise ic.ApprovalError("observer changed before approval")
+            if current.packs:
+                match = [v for v in current.packs.values() if v.get("digest") == digest]
+                if not match or ic.pack_content_hash(bundle) != digest:
+                    raise ic.ApprovalError("observer changed before approval")
+            elif current.pack_digest != digest:
+                raise ic.ApprovalError("observer changed before approval")
+            path = bundle / ic.APPROVAL_FILE
+            if path.exists():
+                previous = ic.read_approval(path)
+                if (previous.pinned_digest() != approval.pinned_digest()
+                        or previous.approver.key != approver.key):
+                    raise ic.ApprovalError("a different approval already exists")
+                approval = previous
+            else:
+                ic.write_approval(path, approval)
+        approved.append(digest)
+    if state.packs:
+        first = next(iter(state.packs.values()))
+        approval = ic.read_approval(Path(first["path"]) / ic.APPROVAL_FILE)
+        state.pack_digest = first["digest"]
+        state.pack_path = first["path"]
+        state.approval_digest = approval.pinned_digest()
+        state.approver = approval.approver.canonical
+        state.approved_at = approval.approved_at
+        state.reviewer = ic.read_review(Path(first["path"]) / ic.REVIEW_FILE).reviewer.canonical
+        _save()
     if args.json:
-        print(ic.canonical_json({"ok": True, "approval_digest": approval.pinned_digest(),
+        print(ic.canonical_json({"ok": True, "approval_digests": approved,
                                  "pack_digest": state.pack_digest}))
     else:
-        print(f"approved pack={state.pack_digest[:12]} by {approver.canonical}")
+        print(f"approved {len(approved)} pack(s) by {approver.canonical}")
     return 0

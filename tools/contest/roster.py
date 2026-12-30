@@ -159,6 +159,7 @@ CONTEST_KEYS = (
     "draft_llm_profile",
     "draft_review_llm_profile",
     "blackbox_review_llm_profile",
+    "blackbox_observer_enabled",
     "draft_map_budget",
     "draft_review_rounds",
 )
@@ -502,6 +503,9 @@ class ContestConfig:
     draft_review_settings: LlmSettings | None = None
     #: WORKFLOW-2: profile of the independent reviewer of a black-box pack.
     blackbox_review_llm_profile: str = ""
+    #: WORKFLOW-2C: opt-in automatic blinded black-box observer flow. Absent
+    #: or malformed means off, preserving today's single-pack observer.
+    blackbox_observer_enabled: bool = False
     #: Character budget for each collect map in the draft prompt; an operator setting (KC-79).
     draft_map_budget: int = 8000
     #: Rework rounds the review may send a draft back for; 0 means one review only (KC-80).
@@ -938,6 +942,9 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
     # Read fail-open: only `blackbox review` needs it, and a typo there must not
     # stop the rest of the contest (KC-79's lazy profile rule).
     blackbox_review_profile = scalar("blackbox_review_llm_profile", "")
+    #: Fail-open on purpose: a typo keeps the automatic flow off rather than
+    #: raising into contest intake.
+    blackbox_observer_enabled = flag("blackbox_observer_enabled", False)
 
     return ContestConfig(
         kilo_bin=scalar("kilo_bin", "auto"),
@@ -1023,6 +1030,7 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
         draft_map_budget=draft_map_budget,
         draft_review_rounds=draft_review_rounds,
         blackbox_review_llm_profile=blackbox_review_profile,
+        blackbox_observer_enabled=blackbox_observer_enabled,
     )
 
 

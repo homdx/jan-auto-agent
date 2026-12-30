@@ -491,3 +491,70 @@ observer refuses to start if the isolation runtime cannot prove candidate tools
 are denied it.  A missing observer configuration is `NOT RUN` and is visible to
 the workflow that calls it.  All observer/privacy/rework tests use injected fake
 models, contest events and probe runners; no real provider call is required.
+
+### WORKFLOW-2C: automatic per-route authors and the peer-review ring (opt-in)
+
+The 2A observer can author one contract-only pack per distinct effective
+entrant route and have them peer-reviewed by the next model family in the
+launch-command ring. It is opt-in and off by default:
+
+```ini
+[contest]
+blackbox_observer_enabled = true
+```
+
+Missing or malformed means off, which preserves the 2A single-pack flow and
+the injected `author_call`/`reviewer_call` path exactly. When on, the observer
+uses the resolved entrant routes from the actual `contest run --models ...`
+(invoke `observe start` with the same `--models/--provider/--variant`, or the
+roster when `--models` was omitted), not a separate credential source.
+
+* **Authors.** One fresh, isolated Kilo session per distinct route
+  (`provider`, normalized endpoint, model ID, selected variant); duplicate
+  identical slots collapse, variants stay separate routes but one model family.
+  Each author gets the same contract-only input — accepted ticket, ordered
+  Acceptance IDs, pinned target profile, public interface and the sanitized,
+  digest-pinned Collect context — in a private scratch with its own output. No
+  candidate names, source/diffs, prompts, turns, test output, outcomes or
+  worktree paths are included.
+* **Review.** Families are first-seen `(provider, endpoint, model)`; variants
+  and duplicate slots do not create a family. Family A reviews packs from B,
+  B reviews C, and the last family reviews A, in fresh read-only sessions.
+  A same-family reviewer is refused. Fewer than two families means the whole
+  automatic flow is `NOT RUN` before any Kilo/model/probe call — there is no
+  author-self-review or fixed-reviewer fallback.
+* **Collect.** The observer reads the configured `[collect] dir` for the pinned
+  base SHA. Missing, stale, malformed or mismatched Collect is `NOT RUN` before
+  any session or probe. Only structural module/test/risk facts are copied:
+  summaries, config reads, raw paths and unknown artifact fields are dropped,
+  absolute paths are made relative, and secret-looking values are redacted.
+  Modules that are neither test-covered, risk-ranked, nor mentioned in the
+  ticket/contract are left out, so an unrelated canary cannot reach a prompt.
+  Every author/reviewer receives the same bytes; the context digest is pinned.
+* **Isolation.** The host `--isolation-check` must prove candidate tools cannot
+  read the private pack directory before any author/reviewer session and again
+  before probes/resume. A missing/failing verifier is `NOT RUN`; file modes or
+  an in-process check are never treated as proof.
+* **Approval and execution.** Each pack has its own review and human approval
+  bound to its content digest. `observe approve --all` (or `--pack-id ID` or an
+  exact `--digest`) approves the set; no probe runs before every required pack
+  is approved. A changed pack invalidates its digest and cached result. Each
+  approved pack runs unchanged against the pinned base and every eligible READY
+  candidate SHA; a later READY SHA is checked with the same packs, and cells
+  are reused only by complete input digest. Rework requires an approved,
+  Acceptance-mapped, independently reproduced FAIL for the exact candidate SHA;
+  uncertain attribution is held. Candidate-facing text carries only the
+  Acceptance ID and a public-contract summary, never probe details.
+* **Status.** `observe status --json` is read-only and redacted; states are
+  `PASS`, `FAIL`, `NOT RUN`, `REVIEW REQUIRED` and `NEEDS REVIEW`. A candidate
+  is black-box PASS only when every required approved pack passes.
+
+New flags on `observe start`/`resume`: `--models`, `--provider`, `--variant`,
+`--collect-dir`, `--collect-config` (the host `agents.ini` with `[collect] dir`)
+and `--enabled` (force the opt-in for a test/operator). The standalone
+`blackbox approve` also accepts `--pack-id` and pins the exact pack digest.
+
+All added tests are offline (fake ContestBackend/fake Collect, no real VM or
+provider); a fixture that binds an HTTP port carries
+`@pytest.mark.xdist_group("port_bound_http_servers")`. Tier with
+`python3 scripts/sync_test_tiers.py`.

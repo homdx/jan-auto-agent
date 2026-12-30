@@ -1000,6 +1000,23 @@ def _require_distinct(*identities, what="identities"):
         seen[identity.key] = identity.canonical
 
 
+def _require_reviewer_independent(reviewer, author, entrants,
+                                  what="reviewer and entrants"):
+    """WORKFLOW-2C: a peer-review pack is reviewed by an entrant route.
+
+    Self-review is still refused (reviewer == author); a reviewer that is one
+    of the contestants reviewing a different entrant's pack is the required
+    peer review, not a conflict. A reviewer outside the entrant set must still
+    differ from every entrant.
+    """
+    if reviewer.key == author.key:
+        raise IdentityError("a reviewer cannot be the pack author")
+    entrant_keys = {entrant.key for entrant in entrants if entrant is not None}
+    if reviewer.key in entrant_keys:
+        return
+    _require_distinct(reviewer, *entrants, what=what)
+
+
 def _pinned_review_payload(verdict, findings, covered, pack, reviewer, content_hash,
                            extra=None):
     payload = {
@@ -1053,7 +1070,7 @@ def _review_from_payload(payload, pack, content_hash, reviewer):
 
 
 def review_pack(source, reviewer_call, *, ticket=None, acceptance_ids=None,
-                reviewer=None, out=None, roster=None):
+                reviewer=None, out=None, roster=None, collect_context=None):
     """Review a bundle with an injected model callable; never execute it.
 
     *source* is a bundle directory, a pack.json path, a pack mapping or a
@@ -1101,7 +1118,8 @@ def review_pack(source, reviewer_call, *, ticket=None, acceptance_ids=None,
         {aid for probe in pack.probes for check in probe.checks
          for aid in check.acceptance_ids})
     sources = probe_sources(bundle) if bundle is not None else None
-    prompt = build_review_prompt(ticket_text, ids, pack, sources)
+    prompt = build_review_prompt(ticket_text, ids, pack, sources,
+                                collect_context=collect_context)
     if isinstance(acceptance_ids, Mapping):
         prompt += "\nAcceptance map\n" + canonical_json(acceptance_ids)
     reply = _call_model(reviewer_call, prompt)
@@ -1160,11 +1178,14 @@ def _review_verdict_parts(payload, pack):
     return verdict, findings, covered
 
 
-def build_review_prompt(ticket_text, acceptance_ids, pack, probe_sources=None):
+def build_review_prompt(ticket_text, acceptance_ids, pack, probe_sources=None,
+                       collect_context=None):
     """The reviewer's prompt: ticket, Acceptance IDs, pack and probe sources.
 
     No candidate data and no execution: the reviewer only reads what the ticket
     and the bundle say, so a review cannot accidentally score a candidate.
+    *collect_context* is the same sanitized, digest-pinned Collect block every
+    author received, when one was supplied.
     """
     lines = [
         "Review this black-box pack before any candidate runs.",
@@ -1193,6 +1214,11 @@ def build_review_prompt(ticket_text, acceptance_ids, pack, probe_sources=None):
             lines.append(probe_sources[rel].rstrip("\n"))
             lines.append("```")
             lines.append("")
+    if collect_context:
+        lines.extend([
+            _collect_section(collect_context),
+            "",
+        ])
     lines.extend([
         "Verify that all probe sources are under probes/, read CANDIDATE_ROOT, "
         "and write version 1 JSON to RESULT_FILE with matching probe_id and checks "
@@ -1242,10 +1268,10 @@ class PackDraft(dict):
     """A drafted bundle: attribute and mapping access to the same object."""
 
     def __init__(self, pack, bundle, meta, ticket_text, acceptance_ids, contract_text,
-                 profile_text):
+                 profile_text, collect_context=None):
         super().__init__(pack=pack, bundle=str(bundle), meta=meta, ticket=ticket_text,
                          acceptance_ids=acceptance_ids, contract=contract_text,
-                         profile=profile_text)
+                         profile=profile_text, collect_context=collect_context)
         self.pack = pack
         self.bundle = Path(bundle)
         self.meta = meta
@@ -1253,6 +1279,7 @@ class PackDraft(dict):
         self.acceptance_ids = acceptance_ids
         self.contract_text = contract_text
         self.profile_text = profile_text
+        self.collect_context = collect_context
 
 
 _SOURCE_EXTENSIONS = {".py", ".pyi", ".sh", ".bash", ".js", ".mjs", ".ts", ".json",
@@ -1319,9 +1346,26 @@ def _write_pack_and_probes(pack, bundle, sources=None):
             encoding="utf-8")
 
 
-def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text, pack_id=None):
-    """The drafting prompt: only approved inputs, never candidate data."""
-    return "\n".join([
+def _collect_section(collect_context) -> str:
+    """One Collect header for the prompt, whether or not the context text
+    already carries it (avoids a duplicated header in the author/reviewer
+    prompt and keeps the block byte-identical across callers)."""
+    text = str(collect_context).strip()
+    header = "## Verified Collect context (sanitized, pinned base)"
+    if text.startswith(header):
+        return text
+    return header + "\n\n" + text
+
+
+def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text, pack_id=None,
+                       collect_context=None):
+    """The drafting prompt: only approved inputs, never candidate data.
+
+    *collect_context* is the sanitized, digest-pinned Collect block for the
+    pinned base; it is appended verbatim when supplied and omitted entirely
+    when it is None, so callers without it get today's byte-identical prompt.
+    """
+    lines = [
         "Author one version-1 black-box pack for this ticket.",
         "",
         "## Ticket",
@@ -1340,6 +1384,13 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
         "",
         profile_text.strip() or "(none)",
         "",
+    ]
+    if collect_context:
+        lines.extend([
+            _collect_section(collect_context),
+            "",
+        ])
+    lines.extend([
         "## Reply",
         "",
         'Reply with one JSON object: {"pack_id": "...", "probes": [{"id": "...", '
@@ -1357,11 +1408,12 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
         "state observable public behavior and the Acceptance IDs it covers. "
         "Put any probe source the argv names under \"sources\" with its bundle-relative path.",
     ])
+    return "\n".join(lines)
 
 
 def draft_pack(ticket, acceptance_ids=None, contract=None, profile=None, llm_call=None,
                out=None, *, pack_id=None, base_sha="", ticket_sha="",
-               target_profile_sha256="", required=True, **kwargs):
+               target_profile_sha256="", required=True, collect_context=None, **kwargs):
     """Author a proposed bundle from the ticket and pinned inputs; never execute.
 
     The model callable receives the ticket, the Acceptance IDs, the base public
@@ -1407,7 +1459,8 @@ def draft_pack(ticket, acceptance_ids=None, contract=None, profile=None, llm_cal
         profile_text = ""
     ids = list(dict.fromkeys(str(item) for item in acceptance_ids or ()))
 
-    prompt = build_draft_prompt(ticket_text, ids, contract_text, profile_text, pack_id)
+    prompt = build_draft_prompt(ticket_text, ids, contract_text, profile_text, pack_id,
+                               collect_context=collect_context)
     if isinstance(acceptance_ids, Mapping):
         prompt += "\nAcceptance map\n" + canonical_json(acceptance_ids)
     reply = _call_model(llm_call, prompt)
@@ -1439,14 +1492,17 @@ def draft_pack(ticket, acceptance_ids=None, contract=None, profile=None, llm_cal
         "version": PROTOCOL_VERSION,
         "inputs": {"ticket_sha": ticket_sha, "base_sha": base_sha,
                    "target_profile_sha256": target_profile_sha256,
-                   "acceptance_ids": ids},
+                   "acceptance_ids": ids,
+                   "collect_context_sha256": (sha256_bytes(canonical_bytes(collect_context))
+                                             if collect_context else "")},
         "reply": reply,
     }
     # The draft metadata stays beside the bundle, never inside it: the bundle
     # is the executed snapshot and must contain only pack.json and probes/.
     meta_path = bundle.parent / "draft.meta.json"
     _write_json_atomic(meta_path, meta)
-    return PackDraft(pack, bundle, meta, ticket_text, ids, contract_text, profile_text)
+    return PackDraft(pack, bundle, meta, ticket_text, ids, contract_text, profile_text,
+                     collect_context=collect_context)
 # ---------------------------------------------------------------------------
 # Probe execution and result validation
 # ---------------------------------------------------------------------------
@@ -2485,7 +2541,21 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
         raise ApprovalError("approval has no reviewer identity")
     _require_distinct(approval.author, approval.reviewer, approval.approver,
                      what="approval identities")
-    _require_distinct(approval.reviewer, *approval.entrants, what="reviewer and entrants")
+    # WORKFLOW-2C: a peer-review pack is authored and reviewed by entrant
+    # routes, so the reviewer may legitimately be one of the entrants. The
+    # rule that still matters — no self-review — is author != reviewer above;
+    # a reviewer that is an entrant is only refused when it is also the author.
+    entrant_key_set = {_norm_key(entrant.key) for entrant in approval.entrants}
+    entrant_pairs = {(entrant.base_url, entrant.model_id) for entrant in approval.entrants}
+    reviewer_key = _norm_key(approval.reviewer.key)
+    author_key = _norm_key(approval.author.key)
+    reviewer_pair = (approval.reviewer.base_url, approval.reviewer.model_id)
+    author_pair = (approval.author.base_url, approval.author.model_id)
+    if reviewer_key not in entrant_key_set and reviewer_pair not in entrant_pairs:
+        _require_distinct(approval.reviewer, *approval.entrants,
+                          what="reviewer and entrants")
+    elif author_key == reviewer_key or author_pair == reviewer_pair:
+        raise IdentityError("a reviewer cannot be the pack author")
     # Require the exact review behind the approval on every launch and resume.
     review_file = (Path(review_path) if review_path is not None
                   else (bundle / REVIEW_FILE if bundle is not None else None))
@@ -2511,23 +2581,74 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
     expected = {_norm_key(identity.key) for identity in approval.entrants}
     config = roster if isinstance(roster, ContestConfig) else (
         load_roster(roster) if roster is not None else None)
+    # WORKFLOW-2C: a peer-review pack is authored and reviewed by entrant
+    # routes, so the configured draft/review profiles need not be the pack's
+    # author/reviewer. The entrant set itself is still pinned and still must
+    # equal the round's agents (including failovers); only the two "configured
+    # profile" equalities are waived when both identities are entrant routes.
+    entrant_keys = {_norm_key(e.key) for e in _entrants_from_roster(config)} if config is not None else set()
+    peer = False
     if config is not None:
+        try:
+            configured_reviewer = reviewer_identity(config).key
+            configured_author = author_identity(config).key
+        except IdentityError:
+            configured_reviewer = configured_author = None
+        entrant_pairs = {(entrant.base_url, entrant.model_id)
+                         for entrant in _entrants_from_roster(config)}
+        reviewer_pair = (approval.reviewer.base_url, approval.reviewer.model_id)
+        author_pair = (approval.author.base_url, approval.author.model_id)
+        if (reviewer_pair in entrant_pairs and author_pair in entrant_pairs
+                and reviewer_pair != author_pair
+                and configured_reviewer != reviewer_key
+                and configured_author != author_key):
+            peer = True
+    if peer:
+        # The observer pinned these routes and built the approval from them;
+        # match the round's agents by provider/model (endpoints are in the
+        # approval and were resolved through the roster).
+        expected_models = {(provider, model) for provider, _url, model in expected}
+        actual_models = set()
+        for run in state_obj.agents:
+            for ref in _agent_refs(run.agent):
+                actual_models.add((_norm_id(ref.provider_id), _norm_id(ref.model_id)))
+        if expected_models != actual_models:
+            raise ApprovalError(f"entrant set changed — missing {sorted(expected_models - actual_models)}, "
+                                f"unexpected {sorted(actual_models - expected_models)}")
+    elif config is not None:
         if reviewer_identity(config).key != approval.reviewer.key:
             raise ApprovalError("configured reviewer differs from the approved reviewer")
         if author_identity(config).key != approval.author.key:
             raise ApprovalError("configured author differs from the approved author")
         if {identity.key for identity in _entrants_from_roster(config)} != expected:
             raise ApprovalError("configured entrants differ from the approved roster")
+        actual = set()
+        for run in state_obj.agents:
+            for ref in _agent_refs(run.agent):
+                url = _effective_base_url(config, ref.provider_id)
+                actual.add((_norm_id(ref.provider_id), url, _norm_id(ref.model_id)))
+        if expected != actual:
+            raise ApprovalError(f"entrant set changed — missing {sorted(expected - actual)}, "
+                                f"unexpected {sorted(actual - expected)}")
     elif any(url for _, url, _ in expected):
-        raise ApprovalError("a roster is required to revalidate approved endpoints")
-    actual = set()
-    for run in state_obj.agents:
-        for ref in _agent_refs(run.agent):
-            url = _effective_base_url(config, ref.provider_id) if config is not None else ""
-            actual.add((_norm_id(ref.provider_id), url, _norm_id(ref.model_id)))
-    if expected != actual:
-        raise ApprovalError(f"entrant set changed — missing {sorted(expected - actual)}, "
-                            f"unexpected {sorted(actual - expected)}")
+        # No roster: the observer's pinned routes carry the endpoints. Match
+        # the round by provider/model; the exact URLs were pinned at approval.
+        expected_models = {(provider, model) for provider, _url, model in expected}
+        actual_models = set()
+        for run in state_obj.agents:
+            for ref in _agent_refs(run.agent):
+                actual_models.add((_norm_id(ref.provider_id), _norm_id(ref.model_id)))
+        if expected_models != actual_models:
+            raise ApprovalError(f"entrant set changed — missing {sorted(expected_models - actual_models)}, "
+                                f"unexpected {sorted(actual_models - expected_models)}")
+    else:
+        actual = set()
+        for run in state_obj.agents:
+            for ref in _agent_refs(run.agent):
+                actual.add((_norm_id(ref.provider_id), "", _norm_id(ref.model_id)))
+        if expected != actual:
+            raise ApprovalError(f"entrant set changed — missing {sorted(expected - actual)}, "
+                                f"unexpected {sorted(actual - expected)}")
 
     # 3. candidates
     eligible, skipped = eligible_candidates(state_obj, target_path)
@@ -2835,6 +2956,8 @@ def _blackbox_parser(sub):
     approve.add_argument("--round", type=int, default=None, help="round number (default: ticket number)")
     approve.add_argument("--entrants", default=None, metavar="idents.json",
                         help="entrant identities when no --roster is given")
+    approve.add_argument("--pack-id", default=None, metavar="ID",
+                        help="approve this exact pack ID (the bundle's pack_id)")
     approve.set_defaults(func=_guarded(cmd_blackbox_approve))
 
     review = commands.add_parser("review", help="review a bundle with the configured reviewer")
@@ -3015,7 +3138,8 @@ def cmd_blackbox_approve(args):
     if not entrants or any(not all(identity.key) for identity in (*entrants, author, reviewer)):
         raise IdentityError("approval requires resolved author, reviewer and entrant endpoints")
     _require_distinct(author, reviewer, approver, what="approval identities")
-    _require_distinct(reviewer, *entrants, what="reviewer and entrants")
+    _require_reviewer_independent(reviewer, author, entrants,
+                                 what="reviewer and entrants")
     approval = Approval(
         version=PROTOCOL_VERSION,
         pack_id=pack.pack_id,
@@ -3046,6 +3170,8 @@ def cmd_blackbox_approve(args):
     if not args.digest or args.digest not in {
             pack_content_hash(bundle), review.review_digest, approval.pinned_digest()}:
         raise ApprovalError("--digest matches no pinned digest")
+    if args.pack_id is not None and args.pack_id != pack.pack_id:
+        raise ApprovalError(f"--pack-id {args.pack_id!r} is not the pack {pack.pack_id!r}")
     out = Path(args.approval) if args.approval else bundle / APPROVAL_FILE
     write_approval(out, approval)
     result = approval.to_dict()
@@ -3326,7 +3452,8 @@ def approve_pack(bundle, approver, *, review=None, pins=None, author=None,
         entrants = _identity_list(entrants)
     entrants = tuple(Identity.from_dict(item) if isinstance(item, Mapping) else
                     parse_identity(item, name="entrant") for item in entrants)
-    _require_distinct(reviewer, *entrants, what="reviewer and entrants")
+    _require_reviewer_independent(reviewer, author_identity, entrants,
+                                 what="reviewer and entrants")
     missing = [pin for pin in _PINS if pin not in pins or pins[pin] in (None, "")]
     complete = not missing
     if require_complete and missing:
