@@ -594,7 +594,9 @@ def test_rejects_duplicate_committed_ticket_number(tmp_path):
         WorkflowDriver(target=repo).start(ticket="epic-tasks/01-first.md")
 
 
-def test_workflow_private_approval_round_trip_without_provider_environment(tmp_path, monkeypatch):
+@pytest.mark.parametrize("role_override", [False, True])
+def test_workflow_private_approval_round_trip_without_provider_environment(
+        tmp_path, monkeypatch, role_override):
     """Use actual observer approvals and real probes, with only Kilo and isolation faked."""
     from tools.contest import workflow as wf, blackbox_observer as bo
     from tests import test_contest_blackbox_observer_330 as fixtures
@@ -619,11 +621,22 @@ def test_workflow_private_approval_round_trip_without_provider_environment(tmp_p
     content = json.dumps({"provider": {name: {"options": {
         "baseURL": f"http://{name}.invalid/v1", "apiKey": "SECRET_CANARY"}}
         for name in ("p", "q")}})
+    if role_override:
+        roster.write_text(roster.read_text().replace(
+            "[contest]", "[contest]\nblackbox_author_models = writer/a\n"
+            "blackbox_reviewer_models = judge/b"))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        host = tmp_path / "config" / "kilo"
+        host.mkdir(parents=True)
+        (host / "kilo.jsonc").write_text(json.dumps({"provider": {
+            name: {"options": {"baseURL": f"https://{name}.invalid/v1", "apiKey": "SECRET_CANARY"}}
+            for name in ("p", "q", "writer", "judge")}}))
+        content = None
     wf._record_launch(driver, state, load_roster(roster), content)
     assert "SECRET_CANARY" not in json.dumps(state.to_dict())
     status = wf._observe_once(driver, state, path.parent, current)
     assert status["stage"] == bo.STAGE_AWAITING_APPROVAL
-    assert len(status["packs"]) == 2
+    assert len(status["packs"]) == (1 if role_override else 2)
     state.observer = status
     state.phase = wf.PHASE_PACK_READY
     monkeypatch.setattr(driver, "_after_dispatch", lambda s: wf.EXIT_HOLD)
@@ -633,12 +646,22 @@ def test_workflow_private_approval_round_trip_without_provider_environment(tmp_p
     assert state.observer["stage"] == bo.STAGE_COMPLETE
     identities = {a.agent.name: a.commit for a in current.agents}
     assert wf._blackbox_stage(state, identities)["status"] == "PASS"
-    assert len([item for item in log if item[0] == "create"]) == 4
+    assert len([item for item in log if item[0] == "create"]) == 2 * len(status["packs"])
 
     from tools.contest import interface_check as ic
     directory = wf._private_dir(driver, state)
     entry = next(iter(bo._read_state(directory).packs.values()))
     results = directory / "results" / entry["digest"]
+    if role_override:
+        approval = ic.read_approval(Path(entry["path"]) / ic.APPROVAL_FILE)
+        assert {item.provider_id for item in approval.entrants} == {"p", "q"}
+        assert approval.author.provider_id == "writer"
+        assert approval.reviewer.provider_id == "judge"
+        from dataclasses import replace
+        config = replace(load_roster(roster), blackbox_reviewer_models=("judge/wrong",))
+        with pytest.raises(ic.ApprovalError, match="approved pair"):
+            ic.verify_blackbox_evidence(current, entry["path"], target=repo, output=results,
+                                        acceptance_map=directory / "acceptance.json", roster=config)
     cell = next((results / ic.RESULTS_DIR).glob("*.json"))
     cell.unlink()
     with pytest.raises(ic.ApprovalError, match="evidence"):

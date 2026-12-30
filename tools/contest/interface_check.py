@@ -2987,7 +2987,23 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
     # For peer packs both identities must be actual, distinct entrants.
     # Pin complete endpoints even if a fixed profile happens to be an entrant.
     peer = reviewer_key in expected and author_key in expected
-    if config is not None and peer:
+    explicit_roles = config is not None and config.blackbox_observer_enabled and (
+        config.blackbox_author_models or config.blackbox_reviewer_models)
+    if explicit_roles:
+        # Validate the configured pair, including the ring assignment. A
+        # private role is not necessarily a contestant or the fixed gate.
+        from tools.contest.blackbox_observer import RouteError, routes_from_config, review_assignments
+        try:
+            authors = routes_from_config(config, models=",".join(config.blackbox_author_models) or None)
+            reviewers = (routes_from_config(config, models=",".join(config.blackbox_reviewer_models))
+                         if config.blackbox_reviewer_models else None)
+            pairs = review_assignments(authors, reviewer_routes=reviewers)
+        except (RouteError, ValueError) as exc:
+            raise ApprovalError("cannot resolve configured black-box roles") from exc
+        if not any(_norm_key(pair.author.family) == author_key and
+                   _norm_key(pair.reviewer.family) == reviewer_key for pair in pairs):
+            raise ApprovalError("configured black-box roles differ from the approved pair")
+    if config is not None and (peer or explicit_roles):
         if {identity.key for identity in _entrants_from_roster(config)} != expected:
             raise ApprovalError("configured entrants differ from the approved roster")
         actual = {(_norm_id(ref.provider_id), _effective_base_url(config, ref.provider_id),

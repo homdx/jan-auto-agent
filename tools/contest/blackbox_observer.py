@@ -206,6 +206,8 @@ class ObserverState:
     packs: dict = field(default_factory=dict)
     routes_digest: str = ""
     collect_sha256: str = ""
+    contract_sha256: str = ""
+    entrant_identities: list = field(default_factory=list)
     #: Redacted per-candidate aggregate across all approved packs, written
     #: after each run. A candidate is PASS only when every pack passes.
     blackbox_status: list = field(default_factory=list)
@@ -252,6 +254,8 @@ class ObserverState:
             "packs": self.packs,
             "routes_digest": self.routes_digest,
             "collect_sha256": self.collect_sha256,
+            "contract_sha256": self.contract_sha256,
+            "entrant_identities": self.entrant_identities,
             "blackbox_status": self.blackbox_status,
             "reason": self.reason,
             "updated_at": self.updated_at,
@@ -282,6 +286,8 @@ class ObserverState:
         known["packs"] = dict(data.get("packs") or {})
         known["routes_digest"] = data.get("routes_digest", "")
         known["collect_sha256"] = data.get("collect_sha256", "")
+        known["contract_sha256"] = data.get("contract_sha256", "")
+        known["entrant_identities"] = list(data.get("entrant_identities") or [])
         known["blackbox_status"] = list(data.get("blackbox_status") or [])
         known["round_no"] = int(known.get("round_no") or 0)
         leg = known.get("leg")
@@ -1251,6 +1257,8 @@ class BlackBoxObserver:
                                             f"{str(exc)[:240]}"))
         except Exception as exc:
             self._state.stage = STAGE_NOT_RUN
+            self._state.blackbox_status = []
+            self._state.isolated = False
             self._state.reason = f"observer preflight refused ({type(exc).__name__})"
         return self._state
 
@@ -1265,7 +1273,7 @@ class BlackBoxObserver:
         state = self._state
         if state.terminal and state.stage != STAGE_COMPLETE:
             return state
-        if state.packs and state.stage in (STAGE_COMPLETE, STAGE_RUNNING):
+        if state.stage in (STAGE_COMPLETE, STAGE_RUNNING, STAGE_REWORKING):
             # Never publish a previous PASS while current evidence is absent.
             state.blackbox_status = []
         if state.stage == STAGE_COMPLETE:
@@ -1692,13 +1700,16 @@ class BlackBoxObserver:
             return routes_from_config(config, models=",".join(models) if models else None)
         raise RouteError("no effective entrant routes: pass --models/--roster or inject routes")
 
-    def _auto_review_assignments(self) -> tuple:
+    def _reviewer_routes(self):
         reviewers = self.inputs.reviewer_routes
         if reviewers is None and self.inputs.roster is not None:
             models = getattr(self.inputs.roster, "blackbox_reviewer_models", ())
             if models:
                 reviewers = routes_from_config(self.inputs.roster, models=",".join(models))
-        return review_assignments(self._auto_routes(), reviewer_routes=reviewers)
+        return reviewers
+
+    def _auto_review_assignments(self) -> tuple:
+        return review_assignments(self._auto_routes(), reviewer_routes=self._reviewer_routes())
 
     def _auto_context(self) -> str:
         if getattr(self, "_auto_context_cache", None) is not None:
@@ -1817,7 +1828,21 @@ class BlackBoxObserver:
                 return False
             context = self._auto_context()
             self._auto_context_cache = context
-            reviewer_routes = _dedupe_routes(self.inputs.reviewer_routes or ())
+            # A journal can be complete for the entries still present while
+            # missing a required author. Only drafting may resume a subset.
+            expected = {ic.canonical_json(route.key) for route in routes}
+            packs = self._state.packs
+            if (not packs.keys() <= expected or
+                    (not advance and self._state.stage != STAGE_DRAFTING and packs.keys() != expected)):
+                raise RouteError("incomplete or unexpected author set")
+            for key, entry in packs.items():
+                route = _route_from_value(entry["route"])
+                if key != ic.canonical_json(route.key):
+                    raise RouteError("pack does not match its author route")
+                bundle = Path(entry["path"]).resolve()
+                if not bundle.is_relative_to(self.state_dir.resolve()):
+                    raise RouteError("pack outside private observer directory")
+            reviewer_routes = _dedupe_routes(self._reviewer_routes() or ())
             routes_digest = ic.sha256_bytes(ic.canonical_bytes({
                 "authors": [route.to_dict() for route in routes],
                 "reviewers": [route.to_dict() for route in reviewer_routes],
@@ -1827,6 +1852,23 @@ class BlackBoxObserver:
                 raise RouteError("entrant routes changed since observation")
             if self._state.collect_sha256 and self._state.collect_sha256 != collect_digest:
                 raise CollectError("Collect context changed since observation")
+            # Changing prose need not change Collect's module selection.
+            contract_digest = ic.sha256_bytes(str(self.inputs.contract or "").encode("utf-8"))
+            if self._state.contract_sha256 and self._state.contract_sha256 != contract_digest:
+                raise CollectError("public contract changed since observation")
+            # A role-specific pack can come from a model that never entered
+            # this round. Approval must bind the contestants, not the authors.
+            if self.inputs.roster is not None:
+                try:
+                    entrants = [item.to_dict() for item in ic._entrants_from_roster(self.inputs.roster)]
+                except ic.IdentityError:
+                    # Post-round authoring can use independent endpoints.
+                    # Approval still needs a fully resolved contestant set.
+                    entrants = []
+                if self._state.entrant_identities and self._state.entrant_identities != entrants:
+                    raise RouteError("contestant endpoints changed since observation")
+                self._state.entrant_identities = entrants
+            self._state.contract_sha256 = contract_digest
             self._state.routes_digest = routes_digest
             self._state.collect_sha256 = collect_digest
             if advance:
@@ -2196,6 +2238,7 @@ class BlackBoxObserver:
         self._state.packs[key] = entry
         self._state.pack_digest = digest
         self._state.pack_path = str(bundle)
+        self._save()
         return entry
 
     def _remaining_pack_seconds(self, deadline_at) -> float:
@@ -2289,6 +2332,7 @@ class BlackBoxObserver:
             "reviewed_at": 0, "approval_digest": "", "approved_at": "",
         })
         self._state.packs[key] = entry
+        entry.pop("approval_record_digest", None)
         self._state.pack_digest = entry["digest"]
         self._state.pack_path = str(draft.bundle)
         self._save()
@@ -2720,7 +2764,7 @@ class BlackBoxObserver:
         return self.inputs.private_dir / "results" / self._state.pack_digest
 
     def _write_review_handoff(self):
-        """Write and log a concrete manual-review handoff after final checks."""
+        """Keep manual review paths and instructions inside the private store."""
         for key, entry in self._state.packs.items():
             digest = str(entry.get("digest") or "")
             if not digest:
@@ -2771,12 +2815,10 @@ class BlackBoxObserver:
                 result_dir.mkdir(parents=True, exist_ok=True)
                 handoff.write_text("\n".join(lines), encoding="utf-8")
             except OSError as exc:
-                _LOG.warning("could not write black-box review handoff: %s", exc)
+                _LOG.warning("could not write black-box review handoff (%s)", type(exc).__name__)
                 continue
-            _LOG.info(
-                "round %s blackbox COMPLETE: manual review folder %s; "
-                "handoff %s\nReviewer prompt: %s",
-                self._state.round_no or "-", result_dir, handoff, prompt)
+            _LOG.info("round %s blackbox COMPLETE: private review handoff ready, pack=%s",
+                      self._state.round_no or "-", digest[:12])
 
     def _write_pending_blackbox_reports(self, round_state, reason):
         """Publish an operator report with explicit NOT RUN cells before execution."""
@@ -2817,7 +2859,7 @@ class BlackBoxObserver:
                     manifest, pack, review, status="NOT RUN", reason=reason)
                 ic.write_blackbox_report(self.state_dir / "results" / digest, report)
             except Exception as exc:  # noqa: BLE001 — keep the observer stage authoritative
-                _LOG.warning("could not write pending black-box report: %s", exc)
+                _LOG.warning("could not write pending black-box report (%s)", type(exc).__name__)
 
     def _load_comparison(self):
         path = self._results_dir() / ic.COMPARISON_JSON
@@ -2894,10 +2936,9 @@ class BlackBoxObserver:
                     if self._state.stage != last_stage or now >= next_heartbeat:
                         pack = self._state.pack_digest[:12] if self._state.pack_digest else "-"
                         _LOG.info(
-                            "round %s blackbox: %s pack=%s elapsed %s reason=%s",
+                            "round %s blackbox: %s pack=%s elapsed %s",
                             self._state.round_no or "-", self._state.stage, pack,
-                            _format_elapsed(int(now - started)),
-                            (self._state.reason or "-")[:180])
+                            _format_elapsed(int(now - started)))
                         last_stage = self._state.stage
                         next_heartbeat = now + heartbeat_interval
                     wait_for = min(float(idle_poll), max(0.05, next_heartbeat - now))
@@ -3298,7 +3339,10 @@ def cmd_observer_start(args):
 
 def _reopen_not_run_for_resume(observer):
     """Re-enter validation after an operator fixes a prior NOT RUN cause."""
-    resume_stage = STAGE_AWAITING_APPROVAL if observer.state.packs else STAGE_WAITING
+    packs = observer.state.packs
+    resume_stage = STAGE_AWAITING_APPROVAL if packs else STAGE_WAITING
+    if packs and all(entry.get("status") == "authored" for entry in packs.values()):
+        resume_stage = STAGE_DRAFTING
     observer._set_stage(resume_stage, reason="resuming after a corrected preflight input")
 
 
@@ -3399,7 +3443,14 @@ def cmd_observer_approve(args):
                 if candidate.key not in seen:
                     seen.add(candidate.key)
                     routes.append(candidate)
-            entrants = tuple(ic.Identity(r.provider_id, r.base_url, r.model_id) for r in routes)
+            if state.entrant_identities:
+                entrants = tuple(ic.Identity.from_dict(item) for item in state.entrant_identities)
+            else:
+                entrants = tuple(ic.Identity(r.provider_id, r.base_url, r.model_id) for r in routes)
+            if state.roster_digest:
+                keys = tuple(sorted({(i.provider_id, i.model_id) for i in entrants}))
+                if ic.sha256_bytes(ic.canonical_bytes(keys)) != state.roster_digest:
+                    raise ic.IdentityError("missing pinned contestant identities, resume observation")
             if not entrants or any(not all(i.key) for i in (*entrants, author, reviewer, approver)):
                 raise ic.IdentityError("approval requires resolved author, reviewer and entrant endpoints")
         else:

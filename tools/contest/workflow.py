@@ -1982,15 +1982,23 @@ def _record_launch(driver, state, config, content):
         return
     from dataclasses import asdict
     try:
-        providers = ic.loads_strict(content or "{}")["provider"]
+        from tools.contest.cli import agents_from_models
+        providers = ic.loads_strict(content or "{}").get("provider", {})
         endpoints = {}
-        for agent in config.agents:
+        # Resolve role-only providers too, without adding them to the round.
+        agents = list(config.agents)
+        for models in (config.blackbox_author_models, config.blackbox_reviewer_models):
+            if models:
+                agents.extend(agents_from_models(",".join(models)))
+        for agent in agents:
             for ref in ic._agent_refs(agent):
-                raw = providers[ref.provider_id]["options"]["baseURL"]
+                options = providers.get(ref.provider_id, {}).get("options", {})
+                raw = (options["baseURL"] if "baseURL" in options else
+                       ic._effective_base_url(config, ref.provider_id))
                 if not isinstance(raw, str) or not raw.startswith(("https://", "http://")):
                     raise ValueError("unresolved endpoint")
                 endpoints[ref.provider_id] = ic._normalize_base_url(raw)
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         endpoints = {}
     snapshot = {"agents": [asdict(agent) for agent in config.agents], "endpoints": endpoints}
     snapshot = json.loads(ic.canonical_json(snapshot))
@@ -2117,8 +2125,12 @@ def _observe_once(driver, state, out, current):
         args._workflow_launch = state.extra["launch"]
         if not args._workflow_launch["endpoints"]:
             raise WorkflowError("unresolved launch endpoints")
-    bo.cmd_observer_start(args)
+    code = bo.cmd_observer_start(args)
     observed = bo._read_state(private)
+    # A failed preflight may not safely write into the private directory.
+    # Never promote a previous successful journal after that refusal.
+    if observed and observed.stage == bo.STAGE_COMPLETE and code != 0:
+        raise WorkflowError("observer failed to revalidate completed evidence")
     if (not observed or observed.round_no != current.round_no
             or observed.base_sha != current.base_sha):
         raise WorkflowError("no valid observer state for this round")

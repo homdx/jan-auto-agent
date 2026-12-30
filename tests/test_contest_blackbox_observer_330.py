@@ -1423,3 +1423,75 @@ def test_real_collect_output_is_read_without_renaming(tmp_path):
     result = action_collect(target, llm_call=None)
     context = bo.collect_context(result.collect_dir, base, target=target)
     assert "calc.py" in context
+
+
+def test_observer_checkpoints_each_author_before_next_session(tmp_path, monkeypatch):
+    observer, *_, log = _auto_inputs(tmp_path)
+    original = observer._author_pack
+
+    def interrupt(route, context, current):
+        if route.key == _routes()[1].key:
+            raise KeyboardInterrupt
+        return original(route, context, current)
+
+    monkeypatch.setattr(observer, "_author_pack", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        observer.step()
+    saved = bo._read_state(observer.state_dir)
+    assert len(saved.packs) == 1
+    resumed = bo.BlackBoxObserver(observer.inputs, event_source=[])
+    assert resumed.step().stage == bo.STAGE_AWAITING_APPROVAL
+    assert len(resumed.state.packs) == 2
+    assert sum(item[0] == "create" for item in log) == 4
+
+
+def test_observer_resume_never_runs_partial_author_set(tmp_path, monkeypatch):
+    observer, target, base, _, acceptance, _, log = _auto_inputs(tmp_path)
+    observer.step()
+    _approve(observer, target, base, acceptance)
+    observer.state.packs.popitem()
+    observer._save()
+    before = len(log)
+    calls = []
+    monkeypatch.setattr(ic, "run_blackbox", lambda *a, **kw: calls.append(a))
+    resumed = bo.BlackBoxObserver(observer.inputs, event_source=[])
+    resumed.step()
+    assert not calls
+    assert resumed.state.stage == bo.STAGE_NOT_RUN
+    assert len(log) == before
+
+
+def test_observer_resume_pins_contract_even_if_collect_selection_is_unchanged(tmp_path):
+    observer, *_, log = _auto_inputs(tmp_path)
+    assert observer.step().stage == bo.STAGE_AWAITING_APPROVAL
+    before = len(log)
+    observer.inputs.contract = "different return value"
+    resumed = bo.BlackBoxObserver(observer.inputs, event_source=[])
+    assert resumed.step().stage == bo.STAGE_NOT_RUN
+    assert len(log) == before
+
+
+def test_observer_preflight_error_drops_previous_verdict(tmp_path):
+    observer, *_ = _auto_inputs(tmp_path)
+    observer.state.stage = bo.STAGE_COMPLETE
+    observer.state.blackbox_status = [{"candidate": "c1", "status": "PASS"}]
+    observer.state_reader = lambda: (_ for _ in ()).throw(ValueError("unreadable"))
+    status = bo.redacted_status(observer.step())
+    assert status["stage"] == bo.STAGE_NOT_RUN
+    assert not status.get("blackbox_status")
+
+
+def test_completed_handoff_never_logs_private_paths(tmp_path, caplog):
+    import logging
+
+    observer, *_, private, _ = _auto_inputs(tmp_path)
+    digest = "d" * 64
+    observer.state.packs = {"entry": {"path": str(private / "bundle"), "digest": digest}}
+    results = private / "results" / digest
+    results.mkdir(parents=True)
+    (results / ic.REVIEW_REPORT_MD).write_text("Private results")
+    with caplog.at_level(logging.INFO, logger=bo.__name__):
+        observer._write_review_handoff()
+    assert str(private) in (results / "review-handoff.md").read_text()
+    assert str(private) not in caplog.text
+    assert "Reviewer prompt:" not in caplog.text
