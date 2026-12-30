@@ -2138,6 +2138,7 @@ class BlackBoxObserver:
             if entry.get("status") == "reviewed":
                 bundle = Path(entry["path"])
                 try:
+                    ic._reject_private_test_imports(ic.probe_sources(bundle))
                     review = ic.read_review(bundle / ic.REVIEW_FILE)
                     valid = (review.pack_content_hash == entry["digest"]
                              and review.verdict == "approve" and not review.findings
@@ -2154,7 +2155,9 @@ class BlackBoxObserver:
                 # A lost or corrupted review is redone from the same inputs,
                 # never from a stale or partial record.
             if not entry.get("author_deadline_at"):
-                started = float(entry.get("created_at") or time.time())
+                # Entries created before the bounded-revision protocol had no
+                # deadline. Start their one migration review window now.
+                started = time.time()
                 entry["author_started_at"] = started
                 entry["author_deadline_at"] = started + max(
                     1.0, float(self.inputs.blackbox_author_deadline_sec))
@@ -2186,6 +2189,13 @@ class BlackBoxObserver:
         self._auto_review(round_state)
 
     def _await_approval_auto(self, round_state) -> ObserverState:
+        # Revalidate the exact source boundary on resume, including packs that
+        # were reviewed by an older observer version. A model approval cannot
+        # grandfather a probe that imports the target's private test suite.
+        if self._state.packs:
+            self._auto_review(round_state)
+            if self._state.stage != STAGE_AWAITING_APPROVAL:
+                return self._state
         approved = self._approved_packs()
         if len(approved) != len(self._state.packs):
             # A human approval is per pack; no probe runs before the exact
@@ -2584,7 +2594,7 @@ def add_observer_command(sub):
         help="start or resume the blinded black-box observer",
         description="The host-side observer tails the contest log for wakeups, "
                     "reconciles the validated state.json, drafts and reviews a "
-                    "contract-only pack, waits for a matching human approval, "
+                    "pack using pinned-base project/Collect context, waits for a matching human approval, "
                     "then runs the frozen pack against every verified READY "
                     "candidate.",
     )

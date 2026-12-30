@@ -711,6 +711,31 @@ def test_blackbox_revision_limit_stops_after_configured_total_attempts(tmp_path)
                for entry in observer.state.packs.values())
 
 
+def test_resume_rechecks_old_reviewed_pack_and_returns_source_finding_to_author(tmp_path):
+    log = []
+    observer, *_ = _auto_inputs(tmp_path, log=log)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    key, entry = next(iter(observer.state.packs.items()))
+    bundle = Path(entry["path"])
+    source = bundle / "probes" / "check.py"
+    source.write_text("from tests.test_private import helper\n", encoding="utf-8")
+    entry["digest"] = ic.pack_content_hash(bundle)
+    entry["author_attempts"] = 1
+    entry["status"] = "reviewed"
+    observer.state.pack_digest = entry["digest"]
+    observer.state.pack_path = str(bundle)
+    observer.state.packs[key] = entry
+    observer._save()
+
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    updated = observer.state.packs[key]
+    assert updated["author_attempts"] == 2
+    assert "tests.test_private" not in (
+        Path(updated["path"]) / "probes" / "check.py").read_text(encoding="utf-8")
+
+
 def test_probe_review_rejects_direct_import_of_target_test_module(tmp_path):
     """A model reviewer cannot approve a probe that imports private tests."""
     with pytest.raises(ic.PackError, match="imports private test module"):
