@@ -675,6 +675,18 @@ def _identity_family(identity) -> tuple:
             identity.model_id)
 
 
+def _configured_model_keys(config) -> tuple:
+    """Stable roster identity projection; contest state does not pin endpoints."""
+    refs = (ref for agent in config.agents for ref in ic._agent_refs(agent))
+    return tuple(sorted({(ref.provider_id, ref.model_id) for ref in refs}))
+
+
+def _state_model_keys(state) -> tuple:
+    """Stable state identity projection matching ``_configured_model_keys``."""
+    refs = (ref for run in state.agents for ref in ic._agent_refs(run.agent))
+    return tuple(sorted({(ref.provider_id, ref.model_id) for ref in refs}))
+
+
 def _dedupe_routes(routes) -> tuple:
     seen = set()
     out = []
@@ -1115,14 +1127,12 @@ class BlackBoxObserver:
             # fixed profiles are required only by the single-pack workflow.
             if self._auto_enabled():
                 digest = ic.sha256_bytes(ic.canonical_bytes(
-                    sorted(e.key for e in ic.entrants_from_config(config))))
+                    _configured_model_keys(config)))
             else:
                 digest = _roster_digest(config)
             if self._state.roster_digest and digest != self._state.roster_digest:
                 raise ic.IdentityError("review or entrant identity changed")
-            actual = {identity.key for identity in ic.entrants_from_state(state)}
-            expected = {(e.key[0], "", e.key[2]) for e in ic.entrants_from_config(config)}
-            if actual != expected:
+            if _state_model_keys(state) != _configured_model_keys(config):
                 raise ic.IdentityError("state entrants differ from roster")
             self._state.roster_digest = digest
         elif self._state.roster_digest:

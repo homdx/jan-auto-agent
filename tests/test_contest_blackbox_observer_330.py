@@ -265,6 +265,27 @@ def test_observer_enabled_defaults_off_and_parses_fail_open(tmp_path):
     assert malformed.blackbox_observer_enabled is False
 
 
+def test_auto_pin_does_not_require_unused_contest_endpoints(tmp_path, monkeypatch):
+    """The saved state pins provider/model, not a route the observer will call."""
+    from tools.contest.roster import load_roster
+
+    monkeypatch.delenv("KILO_CONFIG_CONTENT", raising=False)
+    observer, target, _base, state_path, acceptance, private, _log = _auto_inputs(tmp_path)
+    roster_dir = tmp_path / "roster"
+    roster_dir.mkdir()
+    roster = _roster(roster_dir, enabled="true",
+                     agents=(("c1", "p/m"), ("c2", "q/m2")))
+    observer.inputs.roster = load_roster(roster)
+    # Private author routes are independent of contestant routes.
+    observer.inputs.routes = (
+        bo.ModelRoute("sensenova123", "https://sense.invalid/v1", "sensenova-6.9-flash"),
+        bo.ModelRoute("nvidia2", "https://nvidia.invalid/v1",
+                      "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    )
+    observer._pin_round(observer._read_round_state())
+    assert observer.state.round_no == 1
+
+
 # ---------------------------------------------------------------------------
 # Routes and the peer ring
 # ---------------------------------------------------------------------------
