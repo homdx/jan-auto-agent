@@ -2401,7 +2401,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "_draft_profile_sha256", target_profile.sha256) != target_profile.sha256:
         print("intake: requested base differs from reviewed draft profile", file=sys.stderr)
         return EXIT_FAILED
-    round_profile = None if target_profile.mode == BUILTIN_MODE else target_profile
+    workflow_run = getattr(args, "_workflow_run", False)
+    round_profile = target_profile if workflow_run or target_profile.mode != BUILTIN_MODE else None
     if round_profile is not None:
         # Keep report bookkeeping on the original namespace used by cmd_run.
         args.base = pinned_base
@@ -2470,6 +2471,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     out_dir = Path(args.out).resolve() if args.out else result.out_dir
     # KC-69: after `--out`, so the memory read is the one the runner writes to
     config, config_content = _with_remembered_limits(config, out_dir, result.config_content)
+
+    capture = getattr(args, "_workflow_launch", None)
+    if capture and not getattr(args, "dry_run", False):
+        capture(config, config_content or os.environ.get("KILO_CONFIG_CONTENT"))
 
     # Worker count the first prompts read, from the round's agents, capped at max_parallel (KC-65).
     live = min(int(config.max_parallel), round_live_agents(config, resume))
@@ -2575,6 +2580,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 # explicitly so simultaneous rounds never share mutable policy.
                 run_one = run_round if round_profile is None else run_leg
                 state = run_one(config, args.ticket, result.ticket_path, workspaces,
+                                  **({"workflow_run": True,
+                                      "workflow_rework": getattr(args, "_workflow_rework", None)}
+                                     if workflow_run else {}),
                                   **({"target_profile": round_profile} if round_profile else {}),
                                   make_backend=make_backend, out_dir=leg_out, resume=resume,
                                   run_tests=run_tests,
@@ -3089,7 +3097,7 @@ def cmd_workflow_start(args: argparse.Namespace) -> int:
         if state.phase == PHASE_TICKET_READY:
             print(f"  ticket: {state.ticket_path} sha256={state.ticket_sha256}",
                   file=sys.stderr)
-            print(f"  approve: workflow resume --target {state.target} "
+            print(f"  approve: python3 -m tools.contest workflow resume --target {shlex.quote(state.target)} "
                   f"--id {state.workflow_id} --approve-ticket {state.ticket_sha256} "
                   f"--actor NAME", file=sys.stderr)
         elif state.phase == PHASE_TARGET_SETUP and state.extra.get("target_setup_error"):

@@ -6668,6 +6668,28 @@ def _plan_leg(config: ContestConfig, workspaces: list, ticket_path: Path,
     return runs
 
 
+def _targeted_rework(state, request, digest, target):
+    """Reopen only a verified READY worker. Normal resume never calls this."""
+    from tools.contest.interface_check import eligible_candidates
+
+    valid, reason = validate_blackbox_rework(request, state, expected_digest=digest)
+    if not valid or not digest:
+        raise ValueError(reason or "missing approval digest")
+    if any(not a.terminal or a.resumable for a in state.agents):
+        raise ValueError("the live runner still owns this round")
+    eligible, _ = eligible_candidates(state, target)
+    if request["agent"] not in {row["name"] for row in eligible}:
+        raise ValueError("rework workspace no longer matches READY")
+    runs = []
+    for run in state.agents:
+        if run.agent.name == request["agent"]:
+            run = AgentRun(agent=run.agent, workspace=run.workspace, leg_note=(
+                "Revisit your existing commit. Amend it and update your progress entry. "
+                "Keep one commit above the base. " + request["message"]))
+        runs.append(run)
+    return runs
+
+
 def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces: list, *,
               make_backend: Callable[[Workspace], ContestBackend], out_dir: Path,
               leg: int | None = None, carry: RoundState | None = None,
@@ -6678,7 +6700,8 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
               legs: int | None = None,
               legs_from: str | None = None,
               log_path: str | None = None,
-              target_profile: TargetProfile | None = None) -> RoundState:
+              target_profile: TargetProfile | None = None,
+              workflow_run: bool = False, workflow_rework=None) -> RoundState:
     """One round — or, with *leg*, one leg of it: a `run_agent` per workspace in a
     pool of `config.max_parallel`.
 
@@ -6732,7 +6755,11 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
         target_profile = None
     if carry is not None and resume is not None:
         raise ValueError("a leg starts from the leg before it or from a resumed state, not both")
-    if carry is not None:
+    if workflow_rework is not None:
+        if not workflow_run or not resume or carry:
+            raise ValueError("targeted rework requires the workflow's saved round")
+        runs = _targeted_rework(resume, *workflow_rework, resume.target_path)
+    elif carry is not None:
         runs = _plan_leg(config, workspaces, ticket_path, carry, records or {}, int(leg or 2))
     else:
         runs = _plan(config, workspaces, ticket_path, resume, run_tests=run_tests,
@@ -6741,7 +6768,7 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
     # an external run (a real profile or the marked legacy fallback) records the
     # pinned identity. BUILTIN_DEFAULTS is the host's, so it is not written.
     record_profile = (identity is not None
-                     and identity.mode != BUILTIN_MODE)
+                     and (workflow_run or identity.mode != BUILTIN_MODE))
     state = RoundState(round_no=round_no, ticket=ticket_path.name,
                        base_sha=workspaces[0].base_sha if workspaces else "",
                        started_at=resume.started_at if resume is not None else time.time(),

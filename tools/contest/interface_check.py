@@ -2379,6 +2379,11 @@ def _agent_refs(agent):
 
 def _effective_base_url(config, provider_id: str) -> str:
     """Resolve the entrant endpoint independently of the gate model."""
+    pinned = getattr(config, "workflow_endpoints", None)
+    if pinned is not None:
+        if not pinned.get(provider_id):
+            raise IdentityError("unresolved workflow provider")
+        return pinned[provider_id]
     if config.backend == "openrouter" and config.openrouter_settings is not None:
         url = config.openrouter_settings.base_url
     else:
@@ -2459,9 +2464,21 @@ def run_blackbox(state, pack, *, target, output=None, approval_path=None,
                 pass
 
 
+def verify_blackbox_evidence(state, pack, *, target, output, acceptance_map,
+                             roster=None, timeout_scale=1.0) -> dict:
+    """Read approved evidence without running probes, repairing or publishing files.
+
+    Raises ApprovalError on missing or stale cells. The caller must handle
+    unreadable private files as NOT RUN and keep exception details private.
+    """
+    return _run_blackbox_impl(state, pack, target=target, output=output,
+                              acceptance_map=acceptance_map, roster=roster,
+                              timeout_scale=timeout_scale, verify_only=True)
+
+
 def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                  review_path=None, roster=None, runner_version=RUNNER_VERSION,
-                 timeout_scale=1.0, acceptance_map=None, only_candidate=None):
+                 timeout_scale=1.0, acceptance_map=None, only_candidate=None, verify_only=False):
     state_obj, state_path = _resolve_state_file(state)
     if isinstance(pack, BlackBoxPack):
         raise ApprovalError("execution requires a bundle with verified probe sources")
@@ -2475,6 +2492,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
             except PackError:
                 raw_pack = None
             if isinstance(raw_pack, dict) and raw_pack.get("probes") == []:
+                if verify_only:
+                    raise ApprovalError("empty pack has no evidence")
                 if output is None:
                     output = (_default_output(state_path, state_obj, Path(target).resolve())
                               if state_path else None)
@@ -2503,7 +2522,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
     if output is None:
         raise ApprovalError("an explicit --out/--output is required when the state is in memory")
     output_path = Path(output)
-    output_path.mkdir(parents=True, exist_ok=True)
+    if not verify_only:
+        output_path.mkdir(parents=True, exist_ok=True)
 
     # 1. profile and state identity
     profile, profile_problems = verify_identity(target_path, state_obj.base_sha, state_obj)
@@ -2637,6 +2657,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
             "first probe: "
             + "; ".join(f"{entry['name']}: {entry['reason']}" for entry in ready_bad))
     if not eligible:
+        if verify_only:
+            raise ApprovalError("no eligible candidate evidence")
         _write_not_run(output_path, pack_obj, pack_hash, state_obj,
                        "no eligible candidate: zero READY entries with one commit above the base")
         return {"status": "NOT RUN",
@@ -2652,7 +2674,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
 
     # 4. cells
     scratch_root = output_path / SCRATCH_DIRNAME
-    scratch_root.mkdir(parents=True, exist_ok=True)
+    if not verify_only:
+        scratch_root.mkdir(parents=True, exist_ok=True)
     cells = {}
     base_results = {}
     candidate_results = {}
@@ -2700,6 +2723,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
         # Reusing a baseline must never skip newly READY or incomplete candidate cells.
         record = existing(base_id, base_digest, probe, "base", state_obj.base_sha)
         if record is None:
+            if verify_only:
+                raise ApprovalError("missing or stale baseline evidence")
             base_tree = materialize_commit(target_path, state_obj.base_sha,
                                           scratch_root / "base-tree")
             record = run_probe(probe, base_tree, pack_dir=bundle, expected_pack_hash=pack_hash,
@@ -2748,6 +2773,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                 candidate_results.setdefault(name, {}).setdefault("probes", {})[probe.id] = cached
                 cells[cand_id] = cached
                 continue
+            if verify_only:
+                raise ApprovalError("missing or stale candidate evidence")
             # The base is read from the target; a candidate commit that the
             # target does not carry is read from its own verified object store.
             if _git_ok(target_path, "cat-file", "-e", f"{entry['commit']}^{{commit}}"):
@@ -2777,6 +2804,14 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
     comparison = build_comparison(state_obj.round_no, state_obj.leg, str(target_path),
                                  state_obj.base_sha, pack_obj, pack_hash, base_results,
                                  candidate_results, eligible)
+    if verify_only:
+        # Derive the verdict from validated cells, never from a saved status.
+        # Keep probe names, values, local paths and raw output private.
+        return {"pack_digest": pack_hash, "approval_digest": approval.pinned_digest(),
+                "candidates": [{"candidate": row["name"], "sha": row["commit"],
+                                "status": row["status"]} for row in comparison["candidates"]],
+                "cells": {sha256_bytes(key.encode()): value["output_sha256"]
+                          for key, value in cells.items()}}
     _write_json_atomic(output_path / COMPARISON_JSON, comparison)
     _write_markdown(output_path / COMPARISON_MD, comparison)
     manifest = {

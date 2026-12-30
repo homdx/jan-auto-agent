@@ -28,6 +28,9 @@ Public surface::
 
 from __future__ import annotations
 
+import csv
+import shlex
+import sys
 import fcntl
 import hashlib
 import inspect
@@ -370,7 +373,7 @@ def _optional_str(value: Any) -> Optional[str]:
 
 def workflow_dir(target: Path | str, workflow_id: str) -> Path:
     """The private, host-only workflow directory."""
-    return Path(target).resolve() / OUT_DIRNAME / WORKFLOWS_DIRNAME / workflow_id
+    return Path(target).resolve() / OUT_DIRNAME / WORKFLOWS_DIRNAME / _valid_workflow_id(workflow_id)
 
 
 def state_path(target: Path | str, workflow_id: str) -> Path:
@@ -397,7 +400,10 @@ def load_workflow(target: Path | str, workflow_id: str) -> Optional[WorkflowStat
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise WorkflowError(f"{path} is unreadable: {exc}") from exc
-    return WorkflowState.from_dict(data)
+    state = WorkflowState.from_dict(data)
+    if state.workflow_id != workflow_id or Path(state.target).resolve() != Path(target).resolve():
+        raise WorkflowError("workflow identity differs from requested target or id")
+    return state
 
 
 def try_load_workflow(target: Path | str, workflow_id: str) -> Optional[WorkflowState]:
@@ -437,10 +443,12 @@ def _read_reservations(target: Path) -> dict:
     path = Path(target).resolve() / OUT_DIRNAME / ALLOCATION_FILENAME
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {"version": 1, "reservations": []}
-    if not isinstance(data, dict) or not isinstance(data.get("reservations"), list):
-        return {"version": 1, "reservations": []}
+    except (OSError, ValueError) as exc:
+        raise WorkflowError("unreadable workflow reservations") from exc
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("reservations"), list):
+        raise WorkflowError("invalid workflow reservations")
     return data
 
 
@@ -471,12 +479,17 @@ def _branch_has_ticket(repo: Path, branch: str, number: int) -> bool:
         return False
     if proc.returncode != 0:
         return False
-    return any((match := _TICKET_NAME_RE.match(name)) and int(match.group(1)) == number
+    return any((match := _TICKET_NAME_RE.match(Path(name).name)) and int(match.group(1)) == number
                for name in proc.stdout.splitlines())
 
 
+def _plan_key(record):
+    return sha256_text(draft_mod.canonical_json(
+        [record["plan_sha256"], record["task_id"]])) if record else ""
+
+
 def allocate_number(target: Path | str, *, workflow_id: str, number: Optional[int] = None,
-                    ticket_path: Optional[str] = None,
+                    ticket_path: Optional[str] = None, plan_key: str = "",
                     tasks_dir: Optional[Path | str] = None) -> tuple[int, str]:
     """Reserve a ticket number under the target-wide allocation lock.
 
@@ -492,13 +505,33 @@ def allocate_number(target: Path | str, *, workflow_id: str, number: Optional[in
     with _locked(lock):
         data = _read_reservations(target)
         reservations = data.setdefault("reservations", [])
+        own = next((r for r in reservations if r.get("workflow_id") == workflow_id), None)
+        if own is not None:
+            if plan_key and own.get("plan_key", "") != plan_key:
+                raise WorkflowError("workflow id is already reserved for another plan")
+            if ticket_path is not None:
+                requested = Path(ticket_path)
+                if requested.is_absolute():
+                    try:
+                        requested = requested.resolve().relative_to(target.resolve())
+                    except ValueError as exc:
+                        raise WorkflowError(
+                            f"ticket {ticket_path} is outside {target}") from exc
+                if requested.as_posix() != str(own.get("ticket_path", "")):
+                    raise WorkflowError("workflow id is already reserved for another ticket")
+            try:
+                return int(own["number"]), str(own["ticket_path"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise WorkflowError("invalid reservation for this workflow") from exc
+        if plan_key and any(r.get("plan_key") == plan_key for r in reservations):
+            raise WorkflowError("this plan snapshot and task already have a workflow")
         reserved_numbers = {int(item.get("number")) for item in reservations
                             if isinstance(item, Mapping) and str(item.get("number", "")).isdigit()}
         if ticket_path is not None:
             path = Path(ticket_path)
             if path.is_absolute():
                 try:
-                    path = path.resolve().relative_to(target)
+                    path = target / path.resolve().relative_to(target)
                 except ValueError as exc:
                     raise WorkflowError(f"ticket {ticket_path} is outside {target}") from exc
             else:
@@ -513,7 +546,7 @@ def allocate_number(target: Path | str, *, workflow_id: str, number: Optional[in
                 existing = _ticket_number_files(tasks, number)
                 # A --ticket reservation is the existing path; anything else with
                 # the same number is foreign and refused.
-                if path not in {item.resolve() for item in existing}:
+                if len(existing) != 1 or path not in {item.resolve() for item in existing}:
                     raise WorkflowError(
                         f"ticket number {number} is used by another file: "
                         + ", ".join(item.name for item in existing))
@@ -535,12 +568,13 @@ def allocate_number(target: Path | str, *, workflow_id: str, number: Optional[in
                     f"ticket number {number} is taken — {tasks}/{number:02d}-*.md exists")
         else:
             number = 1
-            while number in reserved_numbers or _ticket_number_files(tasks, number):
+            while (number in reserved_numbers or _ticket_number_files(tasks, number)
+                   or _branch_has_ticket(target, "contest-legs", number)):
                 number += 1
         relative = f"epic-tasks/{number:02d}-{workflow_id}.md"
         reservations.append({
             "number": number, "workflow_id": workflow_id,
-            "ticket_path": relative, "created_at": now_utc(), "kind": "new",
+            "ticket_path": relative, "created_at": now_utc(), "kind": "new", "plan_key": plan_key,
         })
         _write_reservations(target, data)
         return number, relative
@@ -610,7 +644,7 @@ def git_show(repo: Path | str, rev: str) -> Optional[str]:
 
 
 def _is_git_repo(repo: Path) -> bool:
-    return git_ok(repo, "rev-parse", "--git-dir") is not None
+    return git_ok(repo, "rev-parse", "--git-dir")
 
 
 def _target_common_dir(repo: Path) -> str:
@@ -749,7 +783,7 @@ class WorkflowDriver:
         for path in candidates:
             if not path or not Path(path).is_file():
                 continue
-            parser = configparser.ConfigParser()
+            parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";", "#"))
             try:
                 parser.read(path, encoding="utf-8")
             except OSError:
@@ -796,9 +830,12 @@ class WorkflowDriver:
         profile = state.target_profile or {}
         if profile.get("mode"):
             print(f"  profile: {profile.get('mode')} sha={profile.get('sha256', '')[:12]}")
+        if state.phase == PHASE_PACK_READY:
+            for pack in state.observer.get("packs") or [state.observer]:
+                print(f"  pack: {pack.get('pack_digest')} approval={pack.get('approval_digest') or 'pending'}")
         if state.plan:
             print(f"  plan: task={state.plan.get('task_id')} "
-                  f"digest={str(state.plan.get('digest', ''))[:12]}")
+                  f"digest={str(state.plan.get('evidence_sha256', ''))[:12]}")
 
     # ── start ────────────────────────────────────────────────────────────
 
@@ -862,6 +899,23 @@ class WorkflowDriver:
         )
         # Persist the allocation skeleton before any model work so a crash leaves
         # an owned reservation, never a duplicate number.
+        _pin_host_inputs(self, state)
+        state.extra["input_kind"] = ("ticket" if ticket is not None
+                                     else "plan" if plan is not None else "brief")
+        if plan is not None:
+            state.extra["plan_request"] = [str(plan), task]
+        elif brief is not None:
+            state.brief = brief.strip()
+            state.brief_sha256 = sha256_text(state.brief)
+        elif ticket is not None:
+            state.ticket_path = self._ticket_relative(ticket)
+        self._save(state)
+        if not plan:
+            from tools.contest import cli
+            # Read-only readiness diagnostics. No task means no Gate 1 call.
+            args = cli._parser().parse_args(["plan-check", "--target", str(self.target),
+                "--config", self.config_path or str(self.host_root / "agents.ini")])
+            cli.cmd_plan_check(args)
         if ticket is not None:
             ticket_rel = self._ticket_relative(ticket)
             parts = Path(ticket_rel).parts
@@ -884,7 +938,9 @@ class WorkflowDriver:
         else:
             plan_record = None
             if plan is not None:
+                state.extra.update(input_kind="plan", plan_request=[str(plan), task])
                 try:
+                    _profile_for(self, self.target, state.original_head)
                     plan_record = self._prepare_plan(plan, task, state)
                 except WorkflowError as exc:
                     # Hold before any model call, with the next action in the
@@ -895,7 +951,8 @@ class WorkflowDriver:
                     print(f"workflow {workflow_id}: {exc}", file=os.sys.stderr)
                     return state
             number, reserved_path = allocate_number(
-                self.target, workflow_id=workflow_id, tasks_dir=self.target / "epic-tasks")
+                self.target, workflow_id=workflow_id, plan_key=_plan_key(plan_record),
+                tasks_dir=self.target / "epic-tasks")
             state.ticket_number = number
             state.ticket_path = reserved_path
             state.ticket_workflow_id = workflow_id
@@ -920,7 +977,7 @@ class WorkflowDriver:
 
     def _new_workflow_id(self) -> str:
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        return f"wf-{stamp}-{os.getpid()}"
+        return f"wf-{stamp}-{os.getpid()}-{os.urandom(4).hex()}"
 
     def _ticket_relative(self, ticket: str | Path) -> str:
         path = Path(ticket).expanduser()
@@ -947,7 +1004,7 @@ class WorkflowDriver:
         config_path = self.auto_config_path or self.config_path or str(self.host_root / "agents.ini")
         try:
             import configparser
-            parser = configparser.ConfigParser()
+            parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";", "#"))
             if Path(config_path).is_file():
                 parser.read(config_path, encoding="utf-8")
             else:
@@ -955,7 +1012,7 @@ class WorkflowDriver:
             from tools.contest import plan_input
             result = plan_input.prepare_plan_task(
                 self.target, git_out(self.target, "rev-parse", "HEAD") or "HEAD",
-                plan_path, task, parser, config_path=config_path,
+                plan_path, task, parser, config_path=config_path, allow_unmarked=False,
             )
         except Exception as exc:  # noqa: BLE001 — fail-open to a named hold
             raise WorkflowError(
@@ -988,7 +1045,7 @@ class WorkflowDriver:
             "brief": brief,
             "brief_sha256": sha256_text(brief),
             "evidence": _jsonable(evidence),
-            "evidence_sha256": sha256_text(json.dumps(_jsonable(evidence), sort_keys=True)),
+            "evidence_sha256": evidence.digest,
             "source_sha": git_out(self.target, "rev-parse", "HEAD") or "",
             "created_at": now_utc(),
         }
@@ -1021,8 +1078,11 @@ class WorkflowDriver:
             state.brief = committed
             state.brief_sha256 = sha256_text(state.brief)
             state.ticket_sha256 = sha256_text(committed)
-            if _read_text(self.target / rel) != committed:
-                self._write_ticket_bytes(state, committed)
+            if (not git_ok(self.target, "diff", "--quiet", "HEAD", "--", rel)
+                    or not git_ok(self.target, "diff", "--cached", "--quiet", "--", rel)):
+                state.extra["target_setup_error"] = f"preserve local edits to {rel} before review"
+                self._save(state)
+                raise WorkflowError(state.extra["target_setup_error"])
         try:
             profile = _profile_for(self, self.target, base)
         except WorkflowError as exc:
@@ -1035,8 +1095,27 @@ class WorkflowDriver:
             "sha256": profile.sha256,
             "path": profile.path,
             "test_roots": list(profile.test_roots or ()),
+            "test_file_required": profile.test_file_required,
+            "cross_mode": profile.cross_mode,
             "full_test_command": list(profile.full_test_command or ()),
         }
+        state.extra.pop("target_setup_error", None)
+        if state.extra.get("plan_request") and not state.plan:
+            state.plan = self._prepare_plan(*state.extra["plan_request"], state)
+            state.brief = state.plan["brief"]
+            state.brief_sha256 = state.plan["brief_sha256"]
+        if not state.ticket_path or not state.ticket_number:
+            existing_ticket = state.extra.get("input_kind") == "ticket"
+            number, reserved_path = allocate_number(
+                self.target,
+                workflow_id=state.workflow_id,
+                ticket_path=state.ticket_path if existing_ticket else None,
+                plan_key=_plan_key(state.plan) if state.plan else "",
+                tasks_dir=self.target / "epic-tasks",
+            )
+            state.ticket_number = number
+            state.ticket_path = reserved_path
+            state.ticket_workflow_id = state.workflow_id
         # 2. Draft (or, for --ticket, review the committed ticket above).
         if state.extra.get("input_kind") != "ticket":
             # 3. Draft. Missing collect data is advisory and produces no collect
@@ -1056,9 +1135,10 @@ class WorkflowDriver:
                 workflow_id=state.workflow_id,
                 brief_sha256=state.brief_sha256,
                 workflow_mode=True,
+                plan_evidence=_plan_evidence(state),
                 exempt_path=state.ticket_path,
                 review_call=review_call,
-                **self.draft_kwargs,
+                **{"collect_fn": lambda repo: None, **self.draft_kwargs},
             )
             if result.rejected or result.path is None:
                 state.phase = PHASE_TICKET_NEEDS_REVISION
@@ -1098,6 +1178,12 @@ class WorkflowDriver:
                                 allow_queued=True)
             return
         # An open ticket gets the same final review/approval path.
+        if not draft_mod.parse_acceptance(text) or not re.search(
+                r"(?im)^\*\*status:\*\*\s*open\s*$", text):
+            state.phase = PHASE_TICKET_NEEDS_REVISION
+            state.model_review = {"ok": False, "problems": ["expected open ticket with Acceptance"]}
+            self._save(state)
+            return
         state.phase = PHASE_REVIEWING
         self._save(state)
         try:
@@ -1117,7 +1203,7 @@ class WorkflowDriver:
         """(drafter, reviewer) callables, injected or from the host roster."""
         if self.llm_call is not None and self.review_call is not None:
             return self.llm_call, self.review_call
-        llm_call, review_call = _draft_callables(self, no_review=not allow_queued and False)
+        llm_call, review_call = _draft_callables(self)
         if self.llm_call is not None:
             llm_call = self.llm_call
         if self.review_call is not None:
@@ -1126,32 +1212,22 @@ class WorkflowDriver:
 
     @staticmethod
     def _identity(call: Optional[Callable], kind: str) -> dict:
-        """The secret-free model identity an approval/audit records.
-
-        A callable has no endpoint, so only its kind and a digest of the callable
-        are recorded; a real roster config records its provider/model when it can
-        be read without leaking the key.
-        """
-        identity: dict = {"kind": kind, "type": "callable"}
-        if call is not None:
-            identity["callable"] = getattr(call, "__qualname__", repr(call))[:200]
-            try:
-                identity["digest"] = sha256_text(repr(call))
-            except Exception:  # noqa: BLE001
-                pass
-        return identity
+        return _model_binding(call, kind)
 
     def _print_ready(self, state: WorkflowState) -> None:
         path = self.target / (state.ticket_path or "")
         print(f"workflow {state.workflow_id}: ticket ready for review")
         print(f"  ticket: {state.ticket_path}")
+        print("  contest: one leg (--legs 1), harvest tests enabled")
         if path.is_file():
             print(f"  sha256: {sha256_file(path)}")
-        print("  review: independent; approve with "
-              f"`workflow resume --id {state.workflow_id} "
-              f"--approve-ticket <digest> --actor NAME`")
-        print("  status: read-only; `workflow status --target %s --id %s`"
-              % (self.target, state.workflow_id))
+            print(_read_text(path))
+        command = ["python3", "-m", "tools.contest", "workflow"]
+        target = ["--target", str(self.target), "--id", state.workflow_id]
+        approval = command + ["resume", *target, "--approve-ticket", state.ticket_sha256,
+                              "--actor", "NAME"]
+        print(f"  independent review passed. To approve, replace NAME in `{shlex.join(approval)}`")
+        print(f"  status: `{shlex.join(command + ['status', *target])}`")
 
 
 # ── ticket helpers ─────────────────────────────────────────────────────────
@@ -1170,6 +1246,27 @@ def _set_status(text: str, status: str) -> str:
                       f"**Status:** {status}", text,
                       count=1, flags=re.IGNORECASE | re.MULTILINE)
     return "**Status:** " + status + "\n\n" + text
+
+
+@dataclass(frozen=True)
+class _EvidenceShim:
+    record: dict
+
+    def to_dict(self) -> dict:
+        return self.record
+
+    @property
+    def digest(self) -> str:
+        return sha256_text(draft_mod.canonical_json(self.record))
+
+
+def _plan_evidence(state):
+    if not state.plan:
+        return None
+    evidence = _EvidenceShim(state.plan["evidence"])
+    if evidence.digest != state.plan["evidence_sha256"]:
+        raise WorkflowError("saved plan evidence changed")
+    return evidence
 
 
 def _jsonable(value: Any) -> Any:
@@ -1201,23 +1298,18 @@ def _model_binding(call: Optional[Callable], kind: str) -> dict:
     binding = {"kind": kind, "type": "callable"}
     if call is None:
         return binding
-    binding["module"] = getattr(getattr(call, "__module__", ""), "__str__", lambda: "")() \
-        if isinstance(getattr(call, "__module__", None), module_type) else getattr(call, "__module__", "")
-    binding["qualname"] = getattr(call, "__qualname__", repr(call))[:300]
-    try:
-        binding["digest"] = sha256_text(
-            f"{kind}:{binding.get('module')}:{binding.get('qualname')}")
-    except Exception:  # noqa: BLE001
-        pass
+    # repr(call) can expose credentials and varies across processes.
+    binding["module"] = getattr(call, "__module__", None) or type(call).__module__
+    binding["qualname"] = getattr(call, "__qualname__", None) or type(call).__qualname__
+    profile = getattr(call, "profile_digest", "")
+    binding["digest"] = sha256_text(
+        f"{kind}:{binding['module']}:{binding['qualname']}:{profile}")
     return binding
-
-
-module_type = type(__import__("types").module_type) if False else type(None)
 
 
 def _read_text(path: Path | str) -> str:
     try:
-        return Path(path).read_text(encoding="utf-8")
+        return Path(path).read_bytes().decode("utf-8")
     except OSError:
         return ""
 
@@ -1240,7 +1332,7 @@ def _review_ticket(self: "WorkflowDriver", state: WorkflowState, text: str,
     }
     try:
         verdict = draft_mod.review_ticket(text, review_text, review_call,
-                                        workflow=workflow_block)
+                                        evidence=_plan_evidence(state), workflow=workflow_block)
     except Exception as exc:  # noqa: BLE001 — a broken reviewer is a refusal
         verdict = draft_mod.ReviewResult(False, (f"the reviewer could not answer: {exc}",),
                                        "unknown", "")
@@ -1371,6 +1463,10 @@ def _revise_ticket(self: "WorkflowDriver", state: WorkflowState, *,
     it is opened and reviewed one final time, exactly like an initial draft.
     """
     current = _read_text(self.target / (state.ticket_path or ""))
+    if state.ticket_sha256 and current and sha256_text(current) != state.ticket_sha256:
+        raise WorkflowError("ticket edited outside workflow, preserve local changes before revision")
+    state.stages.pop("approval_intent", None)
+    state.stages.pop("publish_intent", None)
     findings = list((state.model_review or {}).get("problems") or [])
     if not findings and state.model_review and state.model_review.get("ok"):
         findings = [reason or "revision requested"]
@@ -1382,6 +1478,7 @@ def _revise_ticket(self: "WorkflowDriver", state: WorkflowState, *,
         "status": "queued" if _is_queued(current) else "open",
         "base_blob_sha": state.ticket_blob_sha,
         "base_sha256": sha256_text(current),
+        "prior_text": current,
         "findings": findings,
         "reason": reason,
         "created_at": now_utc(),
@@ -1394,7 +1491,7 @@ def _revise_ticket(self: "WorkflowDriver", state: WorkflowState, *,
     budget = self._int("contest", "draft_map_budget", 8000)
     maps = draft_mod.maps_text(self.target / ".collect", budget)
     artifact = draft_mod.load_artifact(self.target / ".collect")
-    evidence = _EvidenceShim(state.plan["evidence"]) if state.plan.get("evidence") else None
+    evidence = _plan_evidence(state)
     prompt = draft_mod.build_prompt(
         state.brief, maps, round_no=state.ticket_number,
         sources=draft_mod.brief_sources(self.target, state.brief, budget),
@@ -1466,10 +1563,22 @@ def _revise_ticket(self: "WorkflowDriver", state: WorkflowState, *,
 def _write_ticket_bytes(self: "WorkflowDriver", state: WorkflowState, text: str) -> None:
     """Write the ticket bytes atomically, without touching Git."""
     path = self.target / (state.ticket_path or "")
+    if path.is_symlink() or path.parent.resolve() != self.target / "epic-tasks":
+        raise WorkflowError("unexpected ticket destination")
+    _atomic_text(path, text)
+
+
+def _atomic_text(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(text, encoding="utf-8")
-    os.replace(temp, path)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".workflow-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 # ── publication and dispatch ───────────────────────────────────────────────
@@ -1519,19 +1628,30 @@ def _publish_ticket(self: "WorkflowDriver", state: WorkflowState, text: str,
     if dirty:
         raise WorkflowError(
             "refusing to publish with unrelated tracked edits: " + ", ".join(dirty[:8]))
+    head = git_out(self.target, "rev-parse", "HEAD")
+    if head != state.original_head:
+        # A commit may have landed just before the journal was flushed.
+        # Recover only a direct child with our message and exact approved blob.
+        changed = git_out(self.target, "diff", "--name-only", state.original_head, head or "HEAD")
+        intent = state.stages.get("publish_intent", {})
+        if (head and intent.get("digest") == sha256_text(text)
+                and git_out(self.target, "rev-parse", "contest-legs") == head
+                and git_out(self.target, "show", "-s", "--format=%P", head) == state.original_head
+                and git_out(self.target, "show", "-s", "--format=%s", head) == message
+                and changed and set(changed.splitlines()) <= set(intent.get("paths", []))
+                and git_show(self.target, f"{head}:{rel}") == text):
+            state.ticket_commit_sha = head
+            state.ticket_blob_sha = git_out(self.target, "rev-parse", f"{head}:{rel}")
+            return head, state.ticket_blob_sha
+        raise WorkflowError("source HEAD changed since ticket review")
     helpers = [name for name in draft_mod.CONTEST_SCRIPTS
                if not (self.target / name).is_file()]
-    allowed = {rel, *helpers}
-
     code, tip, _err = self._git("rev-parse", "--verify", "refs/heads/contest-legs")
     branch_exists = code == 0
     base = state.original_head
     if branch_exists:
-        code, _out, err = self._git("merge-base", "--is-ancestor", base, "contest-legs")
-        if code != 0:
-            raise WorkflowError(
-                f"contest-legs has diverged from {base}; refusing to publish. "
-                f"git says: {err.strip()}")
+        if tip.strip() != base:
+            raise WorkflowError("contest-legs differs from the reviewed source commit")
     else:
         code, _out, err = self._git("checkout", "-b", "contest-legs", base)
         if code != 0:
@@ -1545,7 +1665,14 @@ def _publish_ticket(self: "WorkflowDriver", state: WorkflowState, text: str,
     head = head.strip()
     current_blob = self._git("rev-parse", f"HEAD:{rel}")[1].strip() if code == 0 else ""
     target_blob = _git_blob(self.target, rel, text)
-    if branch_exists and head == tip.strip() and current_blob == target_blob:
+    if git_out(self.target, "branch", "--show-current") != "contest-legs":
+        code, _, err = self._git("checkout", "-q", "contest-legs")
+        if code:
+            raise WorkflowError(f"cannot check out contest-legs: {err.strip()}")
+    state.stages["publish_intent"] = {"digest": sha256_text(text), "paths": [rel, *helpers]}
+    self._save(state)
+
+    if not helpers and head == tip.strip() and current_blob == target_blob:
         state.ticket_commit_sha = head
         state.ticket_blob_sha = current_blob
         state.ticket_sha256 = sha256_text(text)
@@ -1554,9 +1681,6 @@ def _publish_ticket(self: "WorkflowDriver", state: WorkflowState, text: str,
         self._save(state)
         return head, current_blob
 
-    code, _out, err = self._git("checkout", "-q", "contest-legs")
-    if code != 0:
-        raise WorkflowError(f"cannot check out contest-legs: {err.strip()}")
     self._write_ticket_bytes(state, text)
     paths = [rel]
     copied = []
@@ -1604,8 +1728,8 @@ def _round_terminal(state: Any) -> bool:
         return False
     terminal = {agent.value for agent in (
         AgentState.READY, AgentState.GAVE_UP, AgentState.STALLED,
-        AgentState.ERROR, AgentState.DEAD)}
-    return all(getattr(agent.state, "value", agent.state) in terminal
+        AgentState.DEAD, AgentState.ERROR)}
+    return all(not agent.resumable and getattr(agent.state, "value", agent.state) in terminal
                for agent in state.agents)
 
 
@@ -1631,14 +1755,17 @@ def _run_argv(self: "WorkflowDriver", state: WorkflowState, *, resume: bool) -> 
     return argv
 
 
-def _invoke_runner(self: "WorkflowDriver", argv: list[str]) -> int:
+def _invoke_runner(self: "WorkflowDriver", argv: list[str], *, rework=None) -> int:
     """Call the injected contest runner, or production `cmd_run` from the host."""
     from tools.contest import cli
     if self.contest_runner is None:
         namespace = cli._parser().parse_args(argv)
         namespace.cmd = "run"
         namespace.func = None
-        namespace._draft_profile_sha256 = None
+        namespace._workflow_run = True
+        namespace._workflow_launch = getattr(self, "_capture_launch", None)
+        namespace._workflow_rework = rework
+        namespace._draft_profile_sha256 = _profile_for(self, self.target, namespace.base).sha256
         previous = os.getcwd()
         # The host checkout owns agents.ini and the executor config.
         try:
@@ -1646,6 +1773,8 @@ def _invoke_runner(self: "WorkflowDriver", argv: list[str]) -> int:
             return cli.cmd_run(namespace)
         finally:
             os.chdir(previous)
+    if rework is not None:
+        raise WorkflowError("targeted rework requires the real runner")
     fn = self.contest_runner
     try:
         params = inspect.signature(fn).parameters
@@ -1655,36 +1784,18 @@ def _invoke_runner(self: "WorkflowDriver", argv: list[str]) -> int:
     names = set(params)
     positional = [p for p in params.values()
                   if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-    if (len(positional) == 2 and names & {"target", "repo", "repo_path"}
-            and names & {"argv", "args"}):
-        try:
-            return int(fn(self.target, argv) or 0)
-        except TypeError:
-            pass
-    positional = [p for p in params.values()
-                  if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-    try:
-        if accepts_kwargs:
-            return int(fn(argv=argv, args=None) or 0)
-        if "argv" in names:
-            if "args" in names:
-                return int(fn(argv=argv, args=None) or 0)
-            if len(positional) == 1:
-                return int(fn(argv=argv) or 0)
-            return int(fn(argv) or 0)
+    # Choose the adapter before invocation. A TypeError inside a runner
+    # must never cause a second dispatch.
+    if len(positional) == 2 and names & {"target", "repo", "repo_path"}:
+        return int(fn(self.target, argv) or 0)
+    if accepts_kwargs or "argv" in names:
+        kwargs = {"argv": argv}
         if "args" in names:
-            return int(fn(argv) or 0)
-        if len(positional) == 1:
-            return int(fn(argv) or 0)
-        if len(positional) == 2:
-            return int(fn(argv, None) or 0)
-        return int(fn(argv) or 0)
-    except TypeError:
-        # A runner that takes only the parsed arguments object.
-        namespace = cli._parser().parse_args(argv)
-        namespace.cmd = "run"
-        namespace.func = None
-        return int(fn(namespace) or 0)
+            kwargs["args"] = cli._parser().parse_args(argv)
+        return int(fn(**kwargs) or 0)
+    if "args" in names:
+        return int(fn(cli._parser().parse_args(argv)) or 0)
+    return int(fn(argv) or 0)
 
 
 def _recheck_plan(self: "WorkflowDriver", state: WorkflowState) -> None:
@@ -1702,7 +1813,7 @@ def _recheck_plan(self: "WorkflowDriver", state: WorkflowState) -> None:
     config_path = (self.auto_config_path or self.config_path
                    or str(self.host_root / "agents.ini"))
     import configparser
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";", "#"))
     try:
         if Path(config_path).is_file():
             parser.read(config_path, encoding="utf-8")
@@ -1711,7 +1822,7 @@ def _recheck_plan(self: "WorkflowDriver", state: WorkflowState) -> None:
         from tools.contest import plan_input
         result = plan_input.prepare_plan_task(
             self.target, plan.get("source_sha") or state.original_head,
-            Path(plan_path), task_id, parser, config_path=config_path)
+            Path(plan_path), task_id, parser, config_path=config_path, allow_unmarked=False)
     except Exception as exc:  # noqa: BLE001 — a broken recheck holds, never publishes
         state.phase = PHASE_TICKET_NEEDS_REVISION
         state.model_review = {"ok": False, "problems": [
@@ -1725,7 +1836,7 @@ def _recheck_plan(self: "WorkflowDriver", state: WorkflowState) -> None:
             f"the plan task is no longer verified: {reason}"]}
         self._save(state)
         raise WorkflowError(f"plan evidence drifted; revise the ticket: {reason}")
-    digest = sha256_text(json.dumps(_jsonable(result.evidence), sort_keys=True))
+    digest = result.evidence.digest
     if digest != expected:
         state.phase = PHASE_TICKET_NEEDS_REVISION
         state.model_review = {"ok": False, "problems": [
@@ -1792,19 +1903,39 @@ def _dispatch(self: "WorkflowDriver", state: WorkflowState, *, resume: bool = Fa
     contest.setdefault("output", str(self.target / OUT_DIRNAME / str(state.ticket_number)))
     state.contest = contest
     out = Path(contest["output"])
-    existing = _round_state(out)
+    self._verify_dispatch_ticket(state)
+    existing = _checked_round(self, state, out)
     if existing is not None and _round_terminal(existing):
         state.phase = PHASE_HARVESTING
         self._save(state)
         return EXIT_OK
-    self._verify_dispatch_ticket(state)
+    if not resume and existing is None and state.model_review.get("public_behavior") == "required":
+        config = _resolve_roster(self)
+        if config and config.blackbox_observer_enabled and not self.observer_runner:
+            from tools.contest import blackbox_observer as bo, cli
+            from tools.collect.cli import resolve_collect_dir
+            ini = str(self.config_path or self.host_root / "agents.ini")
+            directory = resolve_collect_dir(self.target, cli._host_config(ini))
+            try:
+                bo.collect_context(directory, state.ticket_commit_sha, target=self.target)
+            except bo.CollectError:
+                command = shlex.join([sys.executable, str(self.host_root / "main.py"),
+                    "--base", str(self.target), "--config", ini, "--collect", "--rebuild", "--no-llm"])
+                state.stages["collect"] = {"status": "NOT RUN", "command": command}
+                self._save(state)
+                print(f"workflow: rebuild Collect at {state.ticket_commit_sha}, then resume: {command}",
+                      file=sys.stderr)
+                return EXIT_HOLD
+            state.stages["collect"] = {"status": "PASS", "base": state.ticket_commit_sha}
+    self._capture_launch = lambda config, content: _record_launch(self, state, config, content)
     argv = self._run_argv(state, resume=resume and existing is not None)
     state.stages["dispatch"] = {"status": "INTENT", "argv": argv,
                                "at": now_utc()}
     self._save(state)
-    code = self._invoke_runner(argv)
-    round_state = _round_state(out)
-    if code == 0 or (code == EXIT_NO_READY and round_state is not None):
+    code = _dispatch_watching(self, state, out, argv)
+    round_state = _checked_round(self, state, out)
+    if code == 0 or (round_state and (code == EXIT_NO_READY or any(
+            run.resumable for run in round_state.agents))):
         if round_state is not None and _round_terminal(round_state):
             state.contest = dict(contest, round=state.ticket_number,
                                  base_sha=state.ticket_commit_sha, output=str(out),
@@ -1831,9 +1962,12 @@ def _resume_round_if_needed(self: "WorkflowDriver", state: WorkflowState) -> int
     """Resume a nonterminal saved round with `--resume`; terminal rounds are reused."""
     out = Path((state.contest or {}).get("output")
                or self.target / OUT_DIRNAME / str(state.ticket_number))
-    round_state = _round_state(out)
+    self._verify_dispatch_ticket(state)
+    round_state = _checked_round(self, state, out)
     if round_state is None:
-        return EXIT_OK
+        if state.phase == PHASE_TICKET_COMMITTED and "dispatch" not in state.stages:
+            return self._dispatch(state)
+        raise WorkflowError("missing round state after dispatch, inspect the contest output")
     if _round_terminal(round_state):
         state.phase = PHASE_HARVESTING
         self._save(state)
@@ -1841,69 +1975,434 @@ def _resume_round_if_needed(self: "WorkflowDriver", state: WorkflowState) -> int
     return self._dispatch(state, resume=True)
 
 
-def _after_dispatch(self: "WorkflowDriver", state: WorkflowState) -> int:
-    """Move a dispatched/terminal round to the report when the contest is done.
+def _record_launch(driver, state, config, content):
+    """Snapshot only the launch identities. Credentials never enter the journal."""
+    from tools.contest import interface_check as ic
+    if not config.blackbox_observer_enabled:
+        return
+    from dataclasses import asdict
+    try:
+        providers = ic.loads_strict(content or "{}")["provider"]
+        endpoints = {}
+        for agent in config.agents:
+            for ref in ic._agent_refs(agent):
+                raw = providers[ref.provider_id]["options"]["baseURL"]
+                if not isinstance(raw, str) or not raw.startswith(("https://", "http://")):
+                    raise ValueError("unresolved endpoint")
+                endpoints[ref.provider_id] = ic._normalize_base_url(raw)
+    except (ValueError, KeyError, TypeError):
+        endpoints = {}
+    snapshot = {"agents": [asdict(agent) for agent in config.agents], "endpoints": endpoints}
+    snapshot = json.loads(ic.canonical_json(snapshot))
+    if state.extra.get("launch", snapshot) != snapshot:
+        raise WorkflowError("effective launch routes changed")
+    state.extra["launch"] = snapshot
+    driver._save(state)
 
-    A public-behavior `none` exemption skips pack approval and execution and is
-    persisted as such. When an observer runner is injected it runs with the
-    workflow's exact inputs and pins its redacted status/pack digest; otherwise
-    an enabled observer is recorded NOT RUN rather than assumed PASS.
-    """
-    if state.phase in (PHASE_RUNNING, PHASE_HARVESTING, PHASE_OBSERVING,
-                      PHASE_REVIEWING_RESULTS, PHASE_MECHANICAL):
-        out = Path((state.contest or {}).get("output")
-                   or self.target / OUT_DIRNAME / str(state.ticket_number))
-        round_state = _round_state(out)
-        if round_state is not None and _round_terminal(round_state):
-            behavior = (state.model_review or {}).get("public_behavior")
-            if behavior == "none" and not state.observer:
-                state.observer = {"status": "SKIPPED",
-                                  "reason": "public behavior none; no pack "
-                                            "approval or execution",
-                                  "at": now_utc()}
-                self._save(state)
-            elif not state.observer and self.observer_runner is not None:
-                try:
-                    result = self.observer_runner({
-                        "workflow_id": state.workflow_id,
-                        "target": str(self.target),
-                        "out": str(out),
-                        "round": round_state,
-                        "acceptance_map": (state.model_review or {}).get(
-                            "acceptance_map", []),
-                        "public_behavior": behavior,
-                        "ticket_path": state.ticket_path,
-                        "base_sha": state.ticket_commit_sha,
-                        "roster": self.roster,
-                        "budget_sec": self.observer_budget,
-                    })
-                    if isinstance(result, Mapping):
-                        state.observer = dict(result)
-                        state.observer.setdefault("status", "COMPLETE")
-                        self._save(state)
-                except Exception as exc:  # noqa: BLE001 — fail-open to NOT RUN
-                    state.observer = {"status": "NOT RUN",
-                                      "reason": f"observer runner failed: {exc}",
-                                      "at": now_utc()}
-                    self._save(state)
-            elif not state.observer:
-                state.observer = {"status": "NOT RUN",
-                                  "reason": "no observer runner was injected; "
-                                            "the observer is not part of this "
-                                            "driver invocation",
-                                  "at": now_utc()}
-                self._save(state)
-            state.phase = PHASE_REVIEWING_RESULTS
+
+def _pin_host_inputs(driver, state):
+    """Persist private paths only on the host. Resume must use the same inputs."""
+    if driver.roster:
+        state.host_roster = driver.roster = str(Path(driver.roster).resolve())
+    roster = Path(driver.roster or driver.host_root / "contest.ini")
+    if roster.is_file():
+        state.extra["roster_sha256"] = sha256_file(roster)
+    if not any((driver.observer_dir, driver.isolation_check, driver.contract, driver.config_path)):
+        return
+    record = {}
+    for key in ("observer_dir", "isolation_check", "contract", "config_path"):
+        value = getattr(driver, key)
+        if value:
+            path = Path(value).expanduser().resolve()
+            record[key] = str(path)
+            if key != "observer_dir" and path.is_file():
+                record[key + "_sha256"] = sha256_file(path)
+    path = _host_record(state)
+    if path.is_relative_to(driver.target):
+        raise WorkflowError("host settings directory overlaps target")
+    _atomic_write_json(path, record)
+    state.extra["host_inputs_sha256"] = sha256_file(path)
+
+
+def _host_record(state):
+    key = sha256_text(json.dumps([state.target, state.workflow_id, state.created_at]))
+    return Path.home() / ".kilo-contest" / "workflows" / (key + ".json")
+
+
+def _restore_host_inputs(driver, state):
+    if state.target_common_dir and state.target_common_dir != _target_common_dir(driver.target):
+        raise WorkflowError("target Git common directory changed")
+    if state.host_roster:
+        if driver.roster and Path(driver.roster).resolve() != Path(state.host_roster):
+            raise WorkflowError("host roster path changed")
+        driver.roster = state.host_roster
+    expected = state.extra.get("roster_sha256")
+    roster = Path(driver.roster or driver.host_root / "contest.ini")
+    if expected and (not roster.is_file() or sha256_file(roster) != expected):
+        raise WorkflowError("host roster changed")
+    expected = state.extra.get("host_inputs_sha256")
+    if not expected:
+        return
+    path = _host_record(state)
+    if not path.is_file() or sha256_file(path) != expected:
+        raise WorkflowError("missing or changed host settings")
+    record = json.loads(path.read_text())
+    for key in ("observer_dir", "isolation_check", "contract", "config_path"):
+        if key not in record:
+            continue
+        value = Path(record[key])
+        supplied = getattr(driver, key)
+        if supplied and Path(supplied).resolve() != value:
+            raise WorkflowError(f"changed host setting {key}")
+        digest = record.get(key + "_sha256")
+        if digest and (not value.is_file() or sha256_file(value) != digest):
+            raise WorkflowError(f"changed host file {key}")
+        setattr(driver, key, value if key == "observer_dir" else str(value))
+
+
+def _checked_round(driver, state, out):
+    if out.resolve() != (driver.target / OUT_DIRNAME / str(state.ticket_number)).resolve():
+        raise WorkflowError("unexpected round output directory")
+    current = _round_state(out)
+    if current is None:
+        if (out / "state.json").exists():
+            raise WorkflowError("invalid round state, refusing to redispatch")
+        return None
+    if (current.round_no != state.ticket_number or current.base_sha != state.ticket_commit_sha
+            or Path(current.ticket).name != Path(state.ticket_path).name
+            or not current.target_path or Path(current.target_path).resolve() != driver.target
+            or current.profile_sha256 != state.target_profile.get("sha256")
+            or current.profile_mode != state.target_profile.get("mode")):
+        raise WorkflowError("contest state does not match approved ticket, target or base")
+    return current
+
+
+def _private_dir(driver, state):
+    if not driver.observer_dir:
+        raise WorkflowError("missing --observer-dir")
+    revision = sum(item.get("kind") == "pack" for item in state.revisions)
+    private = (driver.observer_dir / state.workflow_id / str(revision)).resolve()
+    if not private.is_relative_to(driver.observer_dir) or private.is_relative_to(driver.target):
+        raise WorkflowError("observer needs a private host directory outside the target")
+    return private
+
+
+def _observe_once(driver, state, out, current):
+    """Use the standalone observer's model wiring, verification and journal."""
+    from tools.contest import blackbox_observer as bo, cli
+
+    private = _private_dir(driver, state)
+    if not driver.isolation_check or not driver.contract:
+        raise WorkflowError("missing --isolation-check or --contract")
+    for run in current.agents:
+        if run.workspace and private.is_relative_to(Path(run.workspace.path).resolve()):
+            raise WorkflowError("observer overlaps candidate")
+    acceptance = private / "acceptance.json"
+    criteria = state.model_review["acceptance_map"]
+    if not criteria:
+        raise WorkflowError("missing Acceptance map")
+    if not acceptance.exists():
+        _atomic_write_json(acceptance, criteria)
+    elif json.loads(acceptance.read_text()) != criteria:
+        raise WorkflowError("Acceptance map changed")
+    args = cli._parser().parse_args([
+        "observe", "resume", "--target", str(driver.target),
+        "--state", str(out / "state.json"), "--observer-dir", str(private),
+        "--acceptance-map", str(acceptance), "--ticket-path", state.ticket_path,
+        "--contract", driver.contract, "--isolation-check", driver.isolation_check,
+        "--roster", driver.roster or str(driver.host_root / "contest.ini"),
+        "--collect-config", driver.config_path or str(driver.host_root / "agents.ini"),
+        "--max-steps", "1"])
+    if "launch" in state.extra:
+        args._workflow_launch = state.extra["launch"]
+        if not args._workflow_launch["endpoints"]:
+            raise WorkflowError("unresolved launch endpoints")
+    bo.cmd_observer_start(args)
+    observed = bo._read_state(private)
+    if (not observed or observed.round_no != current.round_no
+            or observed.base_sha != current.base_sha):
+        raise WorkflowError("no valid observer state for this round")
+    status = bo.redacted_status(observed)
+    if observed.stage == bo.STAGE_COMPLETE:
+        from tools.contest import interface_check as ic
+
+        entries = list(observed.packs.values()) or [
+            {"path": observed.pack_path, "digest": observed.pack_digest}]
+        results = {}
+        for entry in entries:
+            digest = entry["digest"]
+            bundle = Path(entry["path"]).resolve()
+            if not bundle.is_relative_to(private) or not _SHA256_RE.fullmatch(digest):
+                raise WorkflowError("foreign private pack")
+            evidence = ic.verify_blackbox_evidence(
+                current, bundle, target=driver.target, output=private / "results" / digest,
+                acceptance_map=acceptance)
+            if (evidence["pack_digest"] != digest or not evidence["cells"]
+                    or (entry.get("approval_digest") and
+                        evidence["approval_digest"] != entry["approval_digest"])):
+                raise WorkflowError("stale private evidence")
+            for row in evidence["candidates"]:
+                results.setdefault((row["candidate"], row["sha"]), {})[digest] = row["status"]
+        status["blackbox_status"] = [
+            {"candidate": name, "sha": sha, "packs": values,
+             "status": "FAIL" if "FAIL" in values.values() else
+             "PASS" if len(values) == len(entries) and set(values.values()) == {"PASS"}
+             else "NOT RUN"}
+            for (name, sha), values in sorted(results.items())]
+    return status
+
+
+def _rework_pending(driver, state, current, private):
+    """Claim only a request independently bound to an approved private pack."""
+    from tools.contest import blackbox_observer as bo, interface_check as ic, runner
+
+    queue = runner.RunnerReworkQueue(private / "rework.json")
+    journal = state.stages.setdefault("rework", {})
+    for request in queue.drain(current):
+        key = sha256_text(ic.canonical_json(runner._rework_key(request)))
+        if key in journal:
+            # An unchanged SHA cannot trigger another dispatch. A crash after
+            # claim is ambiguous and requires reconciliation by the operator.
+            if journal[key]["status"] == "CLAIMED":
+                raise WorkflowError("interrupted targeted rework")
+            continue
+        observed = bo._read_state(private)
+        if not observed or observed.stage != bo.STAGE_RUNNING:
+            raise WorkflowError("observer has not validated rework")
+        entries = list(observed.packs.values()) or [
+            {"digest": observed.pack_digest, "path": observed.pack_path,
+             "approval_digest": observed.approval_digest}]
+        pinned = None
+        for entry in entries:
+            bundle = Path(entry["path"]).resolve()
+            if not bundle.is_relative_to(private):
+                raise WorkflowError("pack outside revision")
+            approval = ic.read_approval(bundle / ic.APPROVAL_FILE)
+            review = ic.read_review(bundle / ic.REVIEW_FILE)
+            if (ic.pack_content_hash(bundle) != entry["digest"]
+                    or approval.pinned_digest() != entry["approval_digest"]
+                    or review.review_digest != approval.review_digest
+                    or approval.pack_content_hash != entry["digest"]
+                    or approval.base_sha != current.base_sha):
+                raise WorkflowError("withdrawn or changed approval")
+            if entry["digest"] == request["pack_digest"]:
+                pinned = approval.pack_content_hash
+        criteria = {item["id"]: item["text"] for item in state.model_review["acceptance_map"]}
+        aid = request["acceptance_id"]
+        if not pinned or aid not in criteria:
+            raise WorkflowError("unapproved rework input")
+        if any(e["agent"] == request["agent"] for e in journal.values()):
+            raise WorkflowError("agent rework budget exhausted")
+        request = dict(request, message=bo.rework_message(aid, criteria[aid]))
+        journal[key] = {"status": "CLAIMED", "agent": request["agent"],
+                        "old_sha": request["old_sha"], "at": now_utc()}
+        driver._save(state)
+        code = driver._invoke_runner(driver._run_argv(state, resume=True),
+                                     rework=(request, pinned))
+        updated = _checked_round(driver, state, Path(state.contest["output"]))
+        if code or not updated:
+            raise WorkflowError("targeted rework could not be reconciled")
+        changed = next(a for a in updated.agents if a.agent.name == request["agent"])
+        journal[key].update(status="DONE", sha=changed.commit, verdict=changed.state.value)
+        driver._save(state)
+        return True
+    return False
+
+
+def _dispatch_watching(driver, state, out, argv):
+    """Start private authorship on first READY while the contest still runs."""
+    import threading
+
+    if (driver.observer_runner or not driver.observer_dir or not driver.isolation_check
+            or not driver.contract or state.model_review.get("public_behavior") != "required"):
+        return driver._invoke_runner(argv)
+    done = threading.Event()
+
+    def watch():
+        while not done.wait(0.25):
+            try:
+                current = _checked_round(driver, state, out)
+                if current and any(a.state.value == "READY" for a in current.agents):
+                    _observe_once(driver, state, out, current)
+                    return
+            except Exception:
+                # The foreground pass reconciles the private journal after
+                # dispatch. A failed side session cannot interrupt harvesting.
+                return
+
+    thread = threading.Thread(target=watch, name="workflow-observer", daemon=True)
+    thread.start()
+    try:
+        return driver._invoke_runner(argv)
+    finally:
+        done.set()
+        thread.join(timeout=driver.observer_budget)
+        if thread.is_alive():
+            raise WorkflowError("observer still busy, resume after the private worker exits")
+
+
+def _after_dispatch(self, state):
+    out = Path(state.contest["output"])
+    current = _checked_round(self, state, out)
+    if current is None:
+        return EXIT_OK if self.contest_runner else EXIT_HOLD
+    if not _round_terminal(current):
+        return EXIT_HOLD
+    behavior = state.model_review.get("public_behavior")
+    if behavior == "none" and state.model_review.get("ok"):
+        state.observer = {"stage": "NOT APPLICABLE", "reason": state.model_review["reason"]}
+    elif not any(run.state.value == "READY" for run in current.agents):
+        state.observer = {"stage": "NOT RUN", "reason": "no READY candidates"}
+    else:
+        try:
+            if self.observer_runner:
+                result = self.observer_runner({
+                    "workflow_id": state.workflow_id, "target": str(self.target), "out": str(out),
+                    "round": current, "acceptance_map": state.model_review["acceptance_map"],
+                    "public_behavior": behavior, "ticket_path": state.ticket_path,
+                    "base_sha": current.base_sha, "roster": self.roster, "budget_sec": self.observer_budget})
+                # Never copy raw runner output into shared workflow state.
+                state.observer = {k: result[k] for k in ("stage", "status", "pack_digest",
+                                                         "packs", "blackbox_status") if k in result}
+            else:
+                state.observer = _observe_once(self, state, out, current)
+                if state.observer.get("stage") == "RUNNING":
+                    _rework_pending(self, state, current, _private_dir(self, state))
+        except Exception as exc:
+            state.observer = {"stage": "NOT RUN", "reason": type(exc).__name__}
+            print("workflow: observer unavailable, check host configuration and private state",
+                  file=sys.stderr)
+        stage = state.observer.get("stage", state.observer.get("status"))
+        if stage == "AWAITING_APPROVAL":
+            state.phase = PHASE_PACK_READY
             self._save(state)
-            return self._mechanical(state)
-        if state.phase == PHASE_RUNNING and (state.contest or {}).get("terminal"):
-            state.phase = PHASE_REVIEWING_RESULTS
+            print("workflow: review private packs and approve each digest with --approve-pack")
+            return EXIT_HOLD
+        if stage in ("DRAFTING", "REVIEWING", "REWORKING", "RUNNING", "WAITING_FOR_READY"):
+            state.phase = PHASE_OBSERVING
             self._save(state)
-            return self._mechanical(state)
-    return EXIT_OK
+            return EXIT_HOLD
+    state.phase = PHASE_REVIEWING_RESULTS
+    self._save(state)
+    return self._mechanical(state)
 
 
-# ── mechanical report ───────────────────────────────────────────────────────
+def _judge(driver, state, current, directory, candidates):
+    """Run the pinned judge on eligible SHAs only, reusing an intact result."""
+    missing = {"status": "NOT RUN", "reason": "missing judge evidence"}
+    snapshot = current.to_dict()
+    snapshot["agents"] = [run for run in snapshot["agents"]
+                          if run["agent"]["name"] in candidates]
+    snapshot_path = directory / "eligible.json"
+    card, matrix = directory / "scorecard.csv", directory / "cross.json"
+    script = driver.host_root / "scripts" / "judge_epic_round.py"
+    argv = [sys.executable, str(script), "--round", str(current.round_no),
+            "--state", str(snapshot_path), "--target", str(driver.target),
+            "--tests", "--cross", "--workflow-cells", "--csv", str(card), "--cross-out", str(directory)]
+    inputs = sha256_text(draft_mod.canonical_json([snapshot, sha256_file(script)]))
+    # Rebuild aggregates from verified cells, including retries of NOT RUN.
+    _atomic_write_json(snapshot_path, snapshot)
+    card.unlink(missing_ok=True)
+    matrix.unlink(missing_ok=True)
+    with (directory / "judge.log").open("w") as log:
+        result = subprocess.run(argv, cwd=driver.host_root, stdout=log,
+                                stderr=subprocess.STDOUT, timeout=driver._int(
+                                    "contest", "workflow_judge_timeout_sec", 3600))
+    if result.returncode not in (0, 2) or not card.is_file() or not matrix.is_file():
+        return missing, missing
+    state.stages["judge"] = {"inputs": inputs, "suite": sha256_file(card),
+                             "cross": sha256_file(matrix), "command": shlex.join(argv)}
+    driver._save(state)
+    with card.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    if len(rows) != len(candidates) or {r["agent"] for r in rows} != set(candidates):
+        return missing, missing
+    suite = {}
+    providers = set()
+    for row in rows:
+        name, sha = row["agent"], row["sha"]
+        if len(sha) < 4 or not candidates[name].startswith(sha):
+            return missing, missing
+        if int(row["test_files"]):
+            providers.add(name)
+        verdict = row["tests_run"]
+        suite[name] = {"status": verdict if verdict in ("PASS", "FAIL") else "NOT RUN",
+                       "gate": row["gate"], "commit": candidates[name]}
+        if row["gate"] != "ok":
+            suite[name]["status"] = "FAIL"
+    statuses = {c["status"] for c in suite.values()}
+    suites = {"cells": suite, "status": "FAIL" if "FAIL" in statuses else
+              "PASS" if statuses == {"PASS"} else "NOT RUN"}
+    data = json.loads(matrix.read_text(encoding="utf-8"))
+    cross = _cross_stage(state, data, providers, candidates)
+    return suites, cross
+
+
+def _cross_stage(state, data, providers, candidates):
+    missing = {"status": "NOT RUN", "reason": "incomplete or stale cross matrix"}
+    if (data.get("base") != state.ticket_commit_sha or data.get("round") != state.ticket_number
+            or data.get("ticket") != Path(state.ticket_path).name):
+        return missing
+    if not providers:
+        if data.get("nothing_crossed") and state.target_profile.get("test_file_required") is False:
+            return {"status": "NOT APPLICABLE", "reason": "profile permits no changed tests"}
+        return missing
+    cells = data.get("cells")
+    columns = set(candidates) | {"base"}
+    expected = {(a, b) for a in providers for b in columns}
+    if (not isinstance(cells, list) or len(cells) != len(expected)
+            or set(data.get("tests", [])) != providers or set(data.get("impls", [])) != columns
+            or {(c["tests"], c["code"]) for c in cells} != expected):
+        return missing
+    leads = {}
+    verdict = "PASS"
+    for cell in cells:
+        status = cell.get("status")
+        if status not in ("PASS", "FAIL") or not cell.get("total"):
+            return missing
+        if status == "PASS" or cell["code"] == "base":
+            continue
+        if cell["tests"] == cell["code"]:
+            verdict = "FAIL"
+            continue
+        if (state.target_profile.get("cross_mode") == "pytest"
+                and set(cell.get("kinds", [])) and set(cell["kinds"]) <= {"api", "base"}):
+            continue
+        key = f'{cell["tests"]}-on-{cell["code"]}'
+        digest = sha256_text(draft_mod.canonical_json([state.ticket_commit_sha, candidates, cell]))
+        leads[key] = digest
+        decision = state.stages.get("dispositions", {}).get(key, {})
+        if decision.get("digest") != digest:
+            if verdict != "FAIL":
+                verdict = "NEEDS REVIEW"
+        elif decision.get("decision") == "confirm":
+            verdict = "FAIL"
+    state.extra["lead_digest"] = leads
+    return {"status": verdict, "leads": leads, "cells": len(cells), "path": "cross.json"}
+
+
+def _blackbox_stage(state, candidates):
+    if state.model_review.get("public_behavior") == "none" and state.model_review.get("ok"):
+        return {"status": "NOT APPLICABLE", "reason": state.model_review["reason"]}
+    result = state.observer
+    missing = {"status": "NOT RUN", "reason": "missing or incomplete private observer evidence"}
+    if result.get("stage", result.get("status")) != "COMPLETE" or not candidates:
+        return missing
+    statuses = {}
+    packs = {entry["pack_digest"] for entry in result.get("packs", [])}
+    for row in result.get("blackbox_status", []):
+        name = row.get("candidate")
+        if name in statuses or name not in candidates or candidates[name] != row.get("sha"):
+            return missing
+        if packs and (set(row.get("packs", {})) != packs or
+                      (row.get("status") == "PASS" and set(row["packs"].values()) != {"PASS"})):
+            return missing
+        statuses[name] = row.get("status")
+    if set(statuses) != set(candidates):
+        return missing
+    verdicts = set(statuses.values())
+    return {"status": "FAIL" if "FAIL" in verdicts else "PASS" if verdicts == {"PASS"}
+            else "NOT RUN", "cells": statuses}
 
 
 def _candidate_eligible(self: "WorkflowDriver", run: Any, base_sha: str) -> bool:
@@ -1934,11 +2433,13 @@ def _mechanical(self: "WorkflowDriver", state: WorkflowState) -> int:
     """
     out = Path((state.contest or {}).get("output")
                or self.target / OUT_DIRNAME / str(state.ticket_number))
-    round_state = _round_state(out)
+    round_state = _checked_round(self, state, out)
     workflow_dir = out / "workflow"
     workflow_dir.mkdir(parents=True, exist_ok=True)
     base = state.ticket_commit_sha or (state.contest or {}).get("base_sha") or ""
     agents = list(getattr(round_state, "agents", None) or [])
+    from tools.contest.interface_check import eligible_candidates
+    verified = {row["name"] for row in eligible_candidates(round_state, self.target)[0]} if round_state else set()
     entrants = []
     eligible = []
     for run in agents:
@@ -1946,7 +2447,7 @@ def _mechanical(self: "WorkflowDriver", state: WorkflowState) -> int:
         name = getattr(agent, "name", "") if agent is not None else ""
         commit = getattr(run, "commit", None)
         is_ready = getattr(getattr(run, "state", None), "value", None) == "READY"
-        ok = is_ready and bool(commit) and bool(getattr(run, "workspace", None)) \
+        ok = name in verified and is_ready and bool(commit) and bool(getattr(run, "workspace", None)) \
             and self._candidate_eligible(run, base)
         entrants.append({
             "name": name, "state": getattr(getattr(run, "state", None), "value", None),
@@ -1966,91 +2467,39 @@ def _mechanical(self: "WorkflowDriver", state: WorkflowState) -> int:
                             "entrants": len(entrants),
                             "eligible_candidates": eligible}
 
-    suite_cells = {}
-    suite_failures = []
-    for entry in entrants:
-        if not entry["eligible"]:
-            continue
-        run = next((r for r in agents
-                    if getattr(r, "commit", None) == entry["commit"]), None)
-        harvest = getattr(run, "harvest", None) or {}
-        verdict = harvest.get("verdict") if isinstance(harvest, dict) else None
-        suite_cells[entry["name"]] = {"status": verdict or "NOT RUN",
-                                     "reasons": harvest.get("reasons", [])
-                                     if isinstance(harvest, dict) else []}
-        if verdict != "PASS":
-            suite_failures.append(entry["name"])
-    if eligible and not suite_failures:
-        stages["suite"] = {"status": "PASS", "cells": suite_cells}
-    elif eligible and suite_failures:
-        stages["suite"] = {"status": "FAIL", "cells": suite_cells,
-                          "reason": "harvest failure: " + ", ".join(suite_failures)}
+    candidates = {entry["name"]: entry["commit"] for entry in entrants if entry["eligible"]}
+    if not any(e["state"] == "READY" for e in entrants):
+        stages["contest"] = {"status": "FAIL", "reason": "round ended without a READY candidate"}
+        stages["suite"] = stages["cross"] = {"status": "NOT RUN", "reason": "no candidates"}
+    elif any(e["state"] == "READY" and not e["eligible"] for e in entrants):
+        stages["contest"] = {"status": "NOT RUN", "reason": "missing or unverified READY commits"}
+        stages["suite"] = stages["cross"] = stages["contest"]
     else:
-        stages["suite"] = {"status": "NOT RUN",
-                          "reason": "no eligible candidates with a verified commit"}
-
-    cross_path = out / "cross.json"
-    cross = None
-    if cross_path.is_file():
         try:
-            cross = json.loads(cross_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cross = None
-    if cross is None:
-        stages["cross"] = {"status": "NOT RUN",
-                          "reason": "no published cross.json under " + str(out)}
-    else:
-        cells = cross.get("cells") if isinstance(cross, dict) else None
-        if not isinstance(cells, dict) or not cells:
-            stages["cross"] = {"status": "NOT RUN", "reason": "cross.json has no cells"}
-        else:
-            ranks = {"PASS": 0, "NEEDS REVIEW": 1, "NOT RUN": 2, "FAIL": 3}
-            verdict = "PASS"
-            reasons = []
-            for name, cell in cells.items():
-                if not isinstance(cell, dict):
-                    continue
-                cell_status = str(cell.get("status") or cell.get("verdict") or "").upper()
-                if cell_status == "FAIL":
-                    verdict = "FAIL"
-                    reasons.append(f"{name}: FAIL")
-                elif cell_status == "NOT RUN":
-                    if ranks[verdict] <= ranks["NOT RUN"]:
-                        verdict = "NOT RUN"
-                    reasons.append(f"{name}: NOT RUN")
-                elif cell_status == "NEEDS REVIEW":
-                    if verdict == "PASS":
-                        verdict = "NEEDS REVIEW"
-                    reasons.append(f"{name}: NEEDS REVIEW")
-            stages["cross"] = {"status": verdict, "cells": cells,
-                              "reasons": reasons or None}
-
-    blackbox = None
-    observer_state = out / "workflow" / "observer" / "state.json"
-    if observer_state.is_file():
-        try:
-            data = json.loads(observer_state.read_text(encoding="utf-8"))
-            blackbox = data.get("blackbox_status") or data.get("stage")
-        except (OSError, ValueError):
-            blackbox = None
-    stages["blackbox"] = ({"status": str(blackbox).upper(), "reason": None}
-                         if blackbox else
-                         {"status": "NOT RUN",
-                          "reason": "the observer published no verdict for the base/candidates"})
+            stages["suite"], stages["cross"] = _judge(self, state, round_state, workflow_dir, candidates)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+            stages["suite"] = stages["cross"] = {"status": "NOT RUN", "reason": type(exc).__name__}
+    stages["blackbox"] = _blackbox_stage(state, candidates)
 
     stages["model_review"] = {"status": "NOT RUN",
                              "reason": "ticket 332 not installed"}
 
     order = {"FAIL": 0, "NOT RUN": 1, "NEEDS REVIEW": 2, "PASS": 3}
     overall = "PASS"
-    for stage in ("suite", "cross", "blackbox"):
+    for stage in ("contest", "suite", "cross", "blackbox"):
         status = str(stages.get(stage, {}).get("status", "NOT RUN")).upper()
+        if status == "NOT APPLICABLE":
+            continue
         if order.get(status, 1) < order.get(overall, 3):
             overall = status
     stages["overall"] = {"status": overall,
                         "reason": None if overall == "PASS" else
                         "at least one required mechanical stage is not PASS"}
 
+    phase = (PHASE_REVIEWING_RESULTS if any(stages[k]["status"] in ("NOT RUN", "NEEDS REVIEW")
+             for k in ("suite", "cross", "blackbox")) else PHASE_COMPLETE)
+    if stages["contest"]["status"] == "FAIL":
+        phase = PHASE_COMPLETE
     report = {
         "version": 1,
         "workflow_id": state.workflow_id,
@@ -2060,7 +2509,7 @@ def _mechanical(self: "WorkflowDriver", state: WorkflowState) -> int:
         "ticket_path": state.ticket_path,
         "ticket_commit_sha": state.ticket_commit_sha,
         "ticket_sha256": state.ticket_sha256,
-        "phase": PHASE_COMPLETE,
+        "phase": phase,
         "entrants": entrants,
         "eligible_candidates": eligible,
         "stages": stages,
@@ -2082,7 +2531,7 @@ def _mechanical(self: "WorkflowDriver", state: WorkflowState) -> int:
         f"- ticket: `{state.ticket_path}` ({state.ticket_number})",
         f"- ticket commit: `{state.ticket_commit_sha or '—'}`",
         f"- ticket SHA-256: `{state.ticket_sha256 or '—'}`",
-        f"- phase: `{PHASE_COMPLETE}`",
+        f"- phase: `{phase}`",
         "",
         "## Entrants",
         "",
@@ -2113,20 +2562,17 @@ def _mechanical(self: "WorkflowDriver", state: WorkflowState) -> int:
         "",
         "## Commands",
         "",
-        f"- export: `python3 scripts/judge_epic_round.py --round {state.ticket_number} "
-        f"--target {state.target} --out {out}`",
-        f"- judge: `python3 scripts/judge_epic_round.py --round {state.ticket_number} "
-        f"--target {state.target}`",
+        state.stages.get("judge", {}).get("command", "No judge command completed."),
         "",
     ]
-    (workflow_dir / "REPORT.md").write_text("\n".join(lines), encoding="utf-8")
-    state.phase = PHASE_COMPLETE
-    state.stages["report"] = {"status": "PASS", "path": str(workflow_dir / "report.json"),
+    _atomic_text(workflow_dir / "REPORT.md", "\n".join(lines))
+    state.phase = phase
+    state.stages["report"] = {"status": "PASS", "overall": overall, "path": str(workflow_dir / "report.json"),
                              "digest": sha256_file(workflow_dir / "report.json")}
     self._save(state)
     print(f"workflow {state.workflow_id}: mechanical report written to "
           f"{workflow_dir / 'REPORT.md'} (overall {overall})")
-    return EXIT_OK
+    return EXIT_OK if overall == "PASS" else EXIT_HOLD if phase != PHASE_COMPLETE else EXIT_FAILED
 
 
 # ── status and resume ───────────────────────────────────────────────────────
@@ -2195,13 +2641,15 @@ def _approve_ticket(self: "WorkflowDriver", state: WorkflowState, digest: str,
         return EXIT_FAILED
     path = self.target / (state.ticket_path or "")
     current = _read_text(path)
-    current_digest = sha256_text(current)
+    current_digest = sha256_file(path)
     if current_digest != digest or digest != state.ticket_sha256:
         print(f"approve-ticket: stale approval — the displayed digest is "
               f"{state.ticket_sha256}, the ticket on disk is {current_digest}; "
               "refusing before any write", file=os.sys.stderr)
         return EXIT_FAILED
-    if not (state.model_review or {}).get("ok"):
+    if (not state.model_review.get("ok") or state.model_review.get("digest") != digest
+            or not state.model_review.get("acceptance_map")
+            or not re.search(r"(?im)^\*\*status:\*\*\s*open\s*$", current)):
         print("approve-ticket: the ticket has no passing independent review; "
               "refusing", file=os.sys.stderr)
         return EXIT_FAILED
@@ -2210,12 +2658,17 @@ def _approve_ticket(self: "WorkflowDriver", state: WorkflowState, digest: str,
         print(f"approve-ticket: stale approval — {stale}; revise and re-review",
               file=os.sys.stderr)
         return EXIT_FAILED
-    if state.plan.get("task_id"):
-        self._recheck_plan(state)
     try:
-        commit, blob = _publish_ticket(self, state, current,
-                                      f"workflow: approve ticket {state.workflow_id}")
+        if state.plan.get("task_id"):
+            self._recheck_plan(state)
+        state.stages["approval_intent"] = {"actor": actor, "digest": digest}
+        with _locked(self.target / OUT_DIRNAME / ".publication.lock"):
+            commit, blob = _publish_ticket(self, state, current,
+                                           f"workflow: approve ticket {state.workflow_id}")
     except WorkflowError as exc:
+        state.stages.pop("approval_intent", None)
+        state.stages.pop("publish_intent", None)
+        self._save(state)
         print(f"approve-ticket: {exc}", file=os.sys.stderr)
         return EXIT_FAILED
     state.user_review = {
@@ -2251,61 +2704,33 @@ def _approve_pack(self: "WorkflowDriver", state: WorkflowState, digest: str,
         print("approve-pack: --approve-pack must be a SHA-256 digest",
               file=os.sys.stderr)
         return EXIT_FAILED
-    expected = (state.observer or {}).get("pack_digest") or state.approved_pack
-    if expected and digest != expected:
-        print(f"approve-pack: stale approval — the displayed pack digest is "
-              f"{expected}, refusing before any write", file=os.sys.stderr)
+    from tools.contest import blackbox_observer as bo, cli
+    packs = state.observer.get("packs") or [state.observer]
+    if digest not in {p.get("pack_digest") for p in packs}:
         return EXIT_FAILED
-    observer_dir = self.observer_dir or (workflow_dir(self.target, state.workflow_id) / "observer")
     try:
-        from tools.contest import blackbox_observer as bo
-        obs_state = bo._read_state(observer_dir)
-    except Exception:  # noqa: BLE001 — no observer state is not fatal here
-        obs_state = None
-    if obs_state is not None and obs_state.stage == bo.STAGE_AWAITING_APPROVAL:
-        class _Args:
-            pass
-        args = _Args()
-        args.observer_dir = str(observer_dir)
-        args.digest = digest
-        args.all = False
-        args.pack_id = None
-        args.round = None
-        args.roster = self.roster or None
-        args.approver = actor
-        args.entrants = None
-        args.json = False
-        try:
-            from tools.contest.cli import _contest_main
-            code = _contest_main(["observer", "approve", "--observer-dir", str(observer_dir),
-                                 "--digest", digest, "--approver", actor]
-                                + (["--roster", self.roster] if self.roster else []))
-            if code != 0:
-                print("approve-pack: the observer refused the approval",
-                      file=os.sys.stderr)
-                return EXIT_FAILED
-        except SystemExit:
-            pass
-        except Exception as exc:  # noqa: BLE001 — fail-open to a named refusal
-            print(f"approve-pack: could not reach the observer: {exc}",
-                  file=os.sys.stderr)
+        private = _private_dir(self, state)
+        observed = bo._read_state(private)
+        if (not observed or observed.stage != bo.STAGE_AWAITING_APPROVAL
+                or observed.round_no != state.ticket_number or observed.base_sha != state.ticket_commit_sha
+                or observed.target != str(self.target)):
             return EXIT_FAILED
+        identity = actor if "|" in actor else f"human|https://operator.invalid|{actor}"
+        code = cli.main(["observe", "approve", "--state", str(private), "--digest", digest,
+                         "--actor", identity, "--roster", self.roster or str(self.host_root / "contest.ini")])
+        if code:
+            return EXIT_FAILED
+    except (WorkflowError, OSError, ValueError):
+        return EXIT_FAILED
     state.approved_pack = digest
     state.approval_hashes["pack"] = digest
     state.approval_hashes["pack_actor"] = actor
     state.approval_hashes["pack_at"] = now_utc()
     state.stages["pack_approval"] = {"status": "APPROVED", "digest": digest,
                                     "actor": actor}
-    if state.phase == PHASE_PACK_READY:
-        if (state.contest or {}).get("round") is None:
-            state.phase = PHASE_TICKET_COMMITTED
-            self._save(state)
-            return self._dispatch(state)
-        state.phase = PHASE_REVIEWING_RESULTS
-        self._save(state)
-        return self._mechanical(state)
+    state.phase = PHASE_OBSERVING
     self._save(state)
-    return EXIT_OK
+    return self._after_dispatch(state)
 
 
 def _disposition(self: "WorkflowDriver", state: WorkflowState, lead_id: str,
@@ -2323,7 +2748,7 @@ def _disposition(self: "WorkflowDriver", state: WorkflowState, lead_id: str,
         print("disposition: --disposition must be accept or confirm", file=os.sys.stderr)
         return EXIT_FAILED
     expected = (state.extra or {}).get("lead_digest", {}).get(lead_id)
-    if expected and digest != expected:
+    if not expected or not reason or digest != expected:
         print(f"disposition: stale digest for {lead_id}; refusing before any write",
               file=os.sys.stderr)
         return EXIT_FAILED
@@ -2371,13 +2796,15 @@ def cmd_workflow_resume(self: "WorkflowDriver", workflow_id: Optional[str] = Non
         print(f"resume: no workflow {workflow_id!r} under "
               f"{state_path(self.target, workflow_id)}", file=os.sys.stderr)
         return EXIT_FAILED
+    _restore_host_inputs(self, state)
     if state.phase in (PHASE_COMPLETE, PHASE_FAILED, PHASE_ABORTED):
         if actions:
             print(f"resume: {state.phase} is terminal; refusing {actions[0]} "
                   "before any write", file=os.sys.stderr)
             return EXIT_FAILED
         print(f"workflow {workflow_id} is {state.phase}")
-        return EXIT_OK
+        return (EXIT_OK if state.phase == PHASE_COMPLETE and
+                state.stages.get("report", {}).get("overall") == "PASS" else EXIT_FAILED)
 
     if state.phase == PHASE_TARGET_SETUP:
         try:
@@ -2387,7 +2814,25 @@ def cmd_workflow_resume(self: "WorkflowDriver", workflow_id: Optional[str] = Non
             return EXIT_HOLD
         return self._hold_or_advance(state)
 
+    if state.phase in (PHASE_DRAFTING, PHASE_REVIEWING) and not actions:
+        text = _read_text(self.target / state.ticket_path)
+        if (f"**Workflow-ID:** {state.workflow_id}" in text
+                and f"**Brief-SHA256:** {state.brief_sha256}" in text):
+            self._finalize_for_approval(state, text)
+            return EXIT_HOLD
+        if state.extra.get("input_kind") == "ticket":
+            self._run_start(state)
+            return EXIT_HOLD
+        state.phase = PHASE_TICKET_NEEDS_REVISION
+        state.model_review = {"ok": False, "problems": ["interrupted ticket draft"]}
+        self._save(state)
+        return EXIT_HOLD
+
     if state.phase == PHASE_TICKET_READY:
+        intent = state.stages.get("approval_intent", {})
+        if (not actions and intent.get("digest") == state.ticket_sha256
+                and state.stages.get("publish_intent", {}).get("digest") == state.ticket_sha256):
+            return self._approve_ticket(state, intent["digest"], intent["actor"])
         if approve_ticket is not None:
             return self._approve_ticket(state, approve_ticket, actor)
         if revise == "ticket":
@@ -2419,22 +2864,31 @@ def cmd_workflow_resume(self: "WorkflowDriver", workflow_id: Optional[str] = Non
               file=os.sys.stderr)
         return EXIT_HOLD
 
+    if revise == "pack":
+        if (state.phase not in (PHASE_PACK_READY, PHASE_OBSERVING, PHASE_REVIEWING_RESULTS)
+                or state.model_review.get("public_behavior") != "required" or not reason):
+            return EXIT_FAILED
+        self._verify_dispatch_ticket(state)
+        for key in ("pack_approval", "report"):
+            state.stages.pop(key, None)
+        for key in ("pack_actor", "pack_at"):
+            state.approval_hashes.pop(key, None)
+        state.approved_pack = None
+        state.approval_hashes.pop("pack", None)
+        state.stages["pack_revision"] = {"status": "SAVED",
+                                        "reason": reason or "operator revision",
+                                        "at": now_utc()}
+        state.revisions.append({"revision": len(state.revisions) + 1,
+                               "kind": "pack", "reason": reason or "",
+                               "created_at": now_utc()})
+        state.observer = {}
+        state.phase = PHASE_OBSERVING
+        self._save(state)
+        return self._after_dispatch(state)
+
     if state.phase == PHASE_PACK_READY:
         if approve_pack is not None:
             return self._approve_pack(state, approve_pack, actor)
-        if revise == "pack":
-            state.approved_pack = None
-            state.approval_hashes.pop("pack", None)
-            state.stages["pack_revision"] = {"status": "SAVED",
-                                            "reason": reason or "operator revision",
-                                            "at": now_utc()}
-            state.revisions.append({"revision": len(state.revisions) + 1,
-                                   "kind": "pack", "reason": reason or "",
-                                   "created_at": now_utc()})
-            state.phase = PHASE_PACK_READY
-            self._save(state)
-            print(f"workflow {workflow_id}: pack revision recorded; approvals invalidated")
-            return EXIT_OK
         print(f"workflow {workflow_id} is waiting for pack approval; "
               f"displayed digest {(state.observer or {}).get('pack_digest') or state.approved_pack}",
               file=os.sys.stderr)
@@ -2445,8 +2899,8 @@ def cmd_workflow_resume(self: "WorkflowDriver", workflow_id: Optional[str] = Non
         if disposition is not None:
             return self._disposition(state, disposition, decision or "accept",
                                     digest or "", actor, reason)
-        if approve_pack is not None and state.phase == PHASE_RUNNING:
-            return self._approve_pack(state, approve_pack, actor)
+        if approve_pack is not None:
+            return EXIT_FAILED
         if approve_ticket is not None:
             print("resume: the ticket is already committed; refusing a duplicate "
                   "approval before any write", file=os.sys.stderr)
@@ -2489,6 +2943,7 @@ def _hold_or_advance(self: "WorkflowDriver", state: WorkflowState) -> int:
 # The helpers above are module-level functions taking the driver explicitly;
 # bind them onto the class so `self._review_ticket(...)` and the public methods
 # read naturally from the CLI, the REPL and tests.
+WorkflowDriver._recheck_plan = _recheck_plan
 WorkflowDriver._publish_ticket = _publish_ticket
 WorkflowDriver._dispatch = _dispatch
 WorkflowDriver._resume_round_if_needed = _resume_round_if_needed
@@ -2511,7 +2966,15 @@ WorkflowDriver._approve_ticket = _approve_ticket
 WorkflowDriver._approve_pack = _approve_pack
 WorkflowDriver._disposition = _disposition
 WorkflowDriver.status = cmd_workflow_status
-WorkflowDriver.resume = cmd_workflow_resume
+def _resume_once(self, workflow_id=None, **options):
+    key = workflow_id or self.workflow_id_override
+    if not key or not state_path(self.target, key).is_file():
+        return cmd_workflow_resume(self, key, **options)
+    with _locked(workflow_dir(self.target, key) / "action.lock"):
+        return cmd_workflow_resume(self, key, **options)
+
+
+WorkflowDriver.resume = _resume_once
 
 
 def _run_command(self: "WorkflowDriver", argv: list, *, json: bool = False) -> int:

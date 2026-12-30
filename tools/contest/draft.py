@@ -1180,7 +1180,7 @@ def _json_object(text: str):
 
 def _review_rounds(text, brief, *, prompt, llm_call, review_call, rounds,
                    artifact, repo, tasks_dir, number, evidence=None,
-                   workflow=None) -> tuple:
+                   workflow=None, finalize=None, exempt_path=None) -> tuple:
     """`draft_ticket`'s review loop, as ``(text, problems)``.
 
     One review, then at most *rounds* rounds of "the problems go back to the
@@ -1212,8 +1212,17 @@ def _review_rounds(text, brief, *, prompt, llm_call, review_call, rounds,
         if attempt >= rounds:
             return text, verdict.problems
         text = _call(llm_call, _rework_prompt(prompt, text, list(verdict.problems)))
-        problems = lint_ticket(text, artifact, repo=repo, tasks_dir=tasks_dir,
-                               round_no=number)
+        if workflow is not None:
+            # Review feedback may change Acceptance or remove the workflow
+            # headers. Apply the same stamping and queued lint as on draft one.
+            text = finalize(text)
+            problems = _workflow_problems(
+                text, round_no=number, tasks_dir=tasks_dir, exempt_path=exempt_path,
+                artifact=artifact, repo=repo)
+            workflow = dict(workflow, acceptance_map=parse_acceptance(text))
+        else:
+            problems = lint_ticket(text, artifact, repo=repo, tasks_dir=tasks_dir,
+                                   round_no=number)
         if problems:
             return text, problems
     return text, ("the review refused the ticket on every round",)
@@ -1360,7 +1369,8 @@ def draft_ticket(brief, *, repo, llm_call, config=None, round_no=None, out=None,
                 text, brief, prompt=prompt, llm_call=llm_call,
                 review_call=review_call, rounds=review_rounds, artifact=artifact,
                 repo=repo, tasks_dir=tasks_dir, number=number,
-                evidence=plan_evidence, workflow=workflow_review)
+                evidence=plan_evidence, workflow=workflow_review,
+                finalize=finalize, exempt_path=exempt_path)
     else:
         problems = lint_ticket(text, artifact, repo=repo, tasks_dir=tasks_dir,
                                round_no=number, exempt_path=exempt_path)
@@ -1464,6 +1474,12 @@ def llm_call_for(settings, system: str = DRAFT_SYSTEM_PROMPT,
         )
         return strip_think(text) or ""
 
+    # Bind approval to the resolved profile even if the same factory builds
+    # every callable. Keep the endpoint and any embedded credentials private.
+    import hashlib
+    ask.profile_digest = hashlib.sha256(json.dumps([
+        api_format, str(getattr(settings, "base_url", "")),
+        str(getattr(settings, "model", ""))]).encode()).hexdigest()
     return ask
 
 

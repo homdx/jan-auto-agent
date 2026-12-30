@@ -1118,11 +1118,64 @@ def _render_markdown(providers, impls, by, base, ideal, ticket=None, round_no=No
     return "\n".join(lines)
 
 
+class _WorkflowCells:
+    """Save raw verdicts before row classification, so a changed column can
+    be rescored without reusing a stale classification or rerunning its peers.
+    Only the verified, materialized --state path may enable this cache.
+    """
+
+    def __init__(self, directory, state, target, profile, settings, args):
+        self.directory = Path(directory) / "cells"
+        self.commits = {run.agent.name: run.commit for run in state.agents}
+        self.commits["base"] = state.base_sha
+        modules = Path(__file__).resolve().parents[1] / "tools" / "contest"
+        versions = [hashlib.sha256(path.read_bytes()).hexdigest() for path in
+                    (Path(__file__), modules / "gates.py", modules / "target_profile.py",
+                     modules / "remote_pytest.py")]
+        self.context = [str(target), state.ticket, state.base_sha, profile.sha256,
+                        versions, sys.executable, sys.version, args.cell_timeout,
+                        CROSS_WORKERS, args.cross_local_only, repr(settings)]
+
+    @staticmethod
+    def _digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    def run(self, impl, compute, provider=None):
+        identity = f"{impl}:{self.commits[impl]}"
+        check = f"suite:{identity}"
+        files = []
+        if provider:
+            author, root, selected = provider
+            check = f"cross:{author}:{self.commits[author]}:{identity}"
+            files = [(f, hashlib.sha256((Path(root) / f).read_bytes()).hexdigest())
+                     for f in selected]
+        key = self._digest([self.context, check, files])
+        path = self.directory / (key + ".json")
+        field = "status" if provider else "tests_run"
+        try:
+            item = json.loads(path.read_text())
+            result = item["result"]
+            if (item["version"] == 1 and item["key"] == key and item["id"] == check
+                    and self._digest(result) == item["sha256"]
+                    and result[field] in ("PASS", "FAIL")
+                    and ({"passed", "total", "failures", "note"} if provider else
+                         {"agent", "sha", "gate", "test_files"}) <= result.keys()):
+                return result
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        result = compute()
+        if result.get(field) in ("PASS", "FAIL"):
+            from tools.contest.workflow import _atomic_write_json
+            _atomic_write_json(path, {"version": 1, "key": key, "id": check,
+                                      "sha256": self._digest(result), "result": result})
+        return result
+
+
 def cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOUT,
                 workers=CROSS_WORKERS, out_dir=None, round_no=None, ticket=None,
                 log=_say, remote_settings=None, local_only=False,
                 executor_factory=None, provider=None, profile=None,
-                roots=None, cross_mode=None):
+                roots=None, cross_mode=None, checkpoints=None):
     """Run every entry's own tests against every implementation, and print the matrix.
 
     *trees* is `[(name, path)]`, *base* the ref every entry started from and
@@ -1142,7 +1195,8 @@ def cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOUT
                             out_dir=out_dir, round_no=round_no, ticket=ticket, log=log,
                             remote_settings=remote_settings, local_only=local_only,
                             executor_factory=executor_factory, provider=provider,
-                            profile=profile, roots=roots, cross_mode=cross_mode)
+                            profile=profile, roots=roots, cross_mode=cross_mode,
+                            checkpoints=checkpoints)
     except Exception as e:  # the cross phase never takes the run down with it
         log(f"cross: the phase did not finish — {type(e).__name__}: {e}")
         return {"round": round_no, "ticket": ticket, "base": base, "ideal": ideal,
@@ -1210,7 +1264,7 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
                  workers=CROSS_WORKERS, out_dir=None, round_no=None, ticket=None,
                  log=_say, remote_settings=None, local_only=False,
                  executor_factory=None, provider=None, profile=None,
-                 roots=None, cross_mode=None):
+                 roots=None, cross_mode=None, checkpoints=None):
     repos = [p for _, p in trees if os.path.isdir(os.path.join(str(p), ".git"))
              or os.path.exists(os.path.join(str(p), ".git"))]
 
@@ -1300,24 +1354,23 @@ def _cross_tests(trees, base, ideal=None, jobs=1, cell_timeout=CROSS_CELL_TIMEOU
         log(f"  [{len(cells)}/{total}] {pn} on {in_}: {_cell_str(cell)} "
             f"[{runner_note}]{artifact_note}")
 
+    def evaluate(p, i):
+        def compute():
+            return _cross_cell(p[0], p[1], p[2], i[0], i[1], i[2],
+                               cell_timeout, workers, out_dir, remote_settings,
+                               local_only, executor_factory, profile=profile,
+                               roots=effective_roots or None, cross_mode=effective_mode)
+        return checkpoints.run(i[0], compute, p) if checkpoints else compute()
+
     if jobs and jobs > 1:
         with ThreadPoolExecutor(max_workers=jobs) as ex:
-            futs = [(p[0], i[0], ex.submit(_cross_cell, p[0], p[1], p[2], i[0], i[1], i[2],
-                                           cell_timeout, workers, out_dir, remote_settings,
-                                           local_only, executor_factory, profile=profile,
-                                           roots=effective_roots or None,
-                                           cross_mode=effective_mode))
-                    for p in providers for i in impls]
+            futs = [(p[0], i[0], ex.submit(evaluate, p, i)) for p in providers for i in impls]
             for pn, in_, f in futs:
                 _done(pn, in_, f.result())
     else:
         for p in providers:
             for i in impls:
-                _done(p[0], i[0], _cross_cell(p[0], p[1], p[2], i[0], i[1], i[2],
-                                              cell_timeout, workers, out_dir, remote_settings,
-                                              local_only, executor_factory, profile=profile,
-                                              roots=effective_roots or None,
-                                              cross_mode=effective_mode))
+                _done(p[0], i[0], evaluate(p, i))
 
     by = {(pn, in_): c for pn, in_, c in cells}
 
@@ -1999,7 +2052,10 @@ def _profile_for_state(state, target_repo, base):
             raise TargetConfigError(
                 "the state records a profile hash but no target repository was given "
                 "(pass --target REPO or keep state.target_path)")
-        profile = load_target_profile(target_repo, base, external=True)
+        from tools.contest.workflow import _host_root
+        host = _host_root()
+        profile = load_target_profile(target_repo, base, host_repo=host,
+                                      external=Path(target_repo).resolve() != host)
         if profile.sha256 != recorded_sha or profile.mode != recorded_mode or profile.path != state.profile_path:
             raise TargetConfigError(
                 f"the profile at {base} is {profile.sha256[:12]} ({profile.mode}), "
@@ -2068,6 +2124,7 @@ def main():
                     help="cross cells at once; the default 1 is sequential")
     ap.add_argument("--cell-timeout", type=float, default=CROSS_CELL_TIMEOUT, metavar="SEC",
                     help="wall clock one cross cell may spend")
+    ap.add_argument("--workflow-cells", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--cross-out", default=None, metavar="DIR",
                     help="write cross.json / cross.md there (default contest-out/NN)")
     ap.add_argument("--claims", nargs="?", const=CLAIMS_FROM_TICKET, default=None, metavar="FILE",
@@ -2254,11 +2311,21 @@ def main():
     # host pool as the harvest unless --cross-local-only is selected.
     remote_settings = (RemotePytestSettings() if os.environ.get("PYTEST_CURRENT_TEST")
                        else load_remote_pytest_settings())
+    checkpoints = None
+    if a.workflow_cells:
+        if state is None or not profile or not pinned or not a.cross_out or a.ideal or not a.tests:
+            print("judge: workflow cells require a pinned state and profile", file=sys.stderr)
+            return 1
+        checkpoints = _WorkflowCells(a.cross_out, state, target_repo, profile, remote_settings, a)
+
+    def score(n, p):
+        def compute():
+            return judge_worktree(n, p, base, declared, a.tests, profile=profile,
+                                  profile_pytest_runner=_profile_pytest_runner(remote_settings, n))
+        return checkpoints.run(n, compute) if checkpoints else compute()
+
     try:
-        rows = [judge_worktree(
-                    n, p, base, declared, a.tests, profile=profile,
-                    profile_pytest_runner=_profile_pytest_runner(remote_settings, n))
-                for n, p in trees]
+        rows = [score(n, p) for n, p in trees]
     except (TargetConfigError, subprocess.TimeoutExpired) as exc:
         print(f"judge: NOT RUN — {exc}", file=sys.stderr)
         return 1
@@ -2295,7 +2362,7 @@ def main():
                            remote_settings=(RemotePytestSettings()
                                             if a.cross_local_only else remote_settings),
                            local_only=a.cross_local_only, provider=a.cross_provider,
-                           profile=profile)
+                           profile=profile, checkpoints=checkpoints)
         crossed = not data.get("nothing_crossed", False) and not any(
             c.get("status") == "NOT RUN" for c in data.get("cells", []))
 

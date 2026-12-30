@@ -123,5 +123,3 @@ def test_reports_reveal_only_stage_and_digest():
     assert "f" * 64 in report
     assert "secret/bundle" not in report
     assert "probe" not in report.lower()
-
-

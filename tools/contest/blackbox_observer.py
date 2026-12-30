@@ -1439,6 +1439,9 @@ class BlackBoxObserver:
             self._state.rework_summary = next_rework["summary"]
             self._set_stage(STAGE_REWORKING)
             return
+        self._state.blackbox_status = [
+            {"candidate": item["name"], "sha": item["commit"], "status": item["status"]}
+            for item in comparison.get("candidates", [])]
         # A candidate READY after the last run is checked as soon as approval
         # completes; cells are reused by input digest, so only missing work runs.
         if self._pending_candidates(comparison, eligible):
@@ -2405,6 +2408,11 @@ def _observer_from_args(args, *, require_author=True):
         if ic.sha256_file(Path(args.profile)) != state.profile_sha256:
             raise ic.IdentityError("profile differs from pinned profile")
     roster = load_roster(args.roster) if args.roster else None
+    launch = getattr(args, "_workflow_launch", None)
+    if launch is not None:
+        from tools.contest.roster import AgentSpec
+        roster = replace(roster, agents=tuple(AgentSpec.from_dict(item) for item in launch["agents"]),
+                         workflow_endpoints=launch["endpoints"], variant="default")
     if (roster and getattr(args, "models", None)
             and (roster.blackbox_observer_enabled or getattr(args, "enabled", False))):
         from tools.contest.cli import DEFAULT_PROVIDER, agents_from_models

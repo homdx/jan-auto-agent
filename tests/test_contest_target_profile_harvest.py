@@ -646,3 +646,27 @@ def test_external_optional_contract_reaches_live_agents_and_saved_state(sandbox,
     state = json.loads((sandbox.repo / "contest-out/01/state.json").read_text())
     assert len(state["agents"]) == 2 and all(a["state"] == "READY" for a in state["agents"])
     assert "judge_epic_round.py" in (sandbox.repo / "contest-out/01/SUMMARY.md").read_text()
+
+
+def test_workflow_dispatch_with_real_intake_and_fake_kilo(sandbox, spawn_holder):
+    """Use production dispatch to catch namespace/profile drift before Kilo starts."""
+    from test_contest_cli import FakeKiloServer
+    from tools.contest.workflow import WorkflowDriver
+
+    profile = {"version": 1, "test_roots": ["tests"], "test_file_required": False,
+               "cross_mode": "command",
+               "full_test_command": ["python3", "-c", "pass", "{test_roots}"],
+               "selected_test_command": ["python3", "-c", "pass", "{test_files}"]}
+    (sandbox.repo / "contest-target.json").write_text(json.dumps(profile))
+    _commit_scripts(sandbox)
+    out = sandbox.repo / "contest-out/01"
+    driver = WorkflowDriver(target=sandbox.repo, roster=sandbox.repo / "contest.ini")
+    with FakeKiloServer(SCENARIO_ONE_READY) as fake:
+        spawn_holder.append(fake)
+        code = driver._invoke_runner(["run", "--ticket", "1", "--target", str(sandbox.repo),
+                                      "--out", str(out), "--roster", driver.roster,
+                                      "--base", "HEAD", "--legs", "1", "--no-gate"])
+    assert code == 0
+    data = json.loads((out / "state.json").read_text())
+    assert data["profile_mode"] == "PROFILE"
+    assert all(row["state"] == "READY" for row in data["agents"])

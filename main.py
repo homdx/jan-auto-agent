@@ -1406,6 +1406,8 @@ def main():
                 import shlex
                 try:
                     argv = shlex.split(body) if body else ["--help"]
+                    if _command == "/workflow":
+                        argv.insert(0, "workflow")
                 except ValueError as exc:
                     print(f"[{_ts()}] ⚠️  malformed quoting in {_command}: {exc}")
                     continue

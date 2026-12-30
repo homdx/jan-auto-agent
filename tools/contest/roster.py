@@ -506,6 +506,8 @@ class ContestConfig:
     #: WORKFLOW-2C: opt-in automatic blinded black-box observer flow. Absent
     #: or malformed means off, preserving today's single-pack observer.
     blackbox_observer_enabled: bool = False
+    # Workflow-only runtime binding. Never read credentials from round state.
+    workflow_endpoints: dict | None = None
     #: Character budget for each collect map in the draft prompt; an operator setting (KC-79).
     draft_map_budget: int = 8000
     #: Rework rounds the review may send a draft back for; 0 means one review only (KC-80).

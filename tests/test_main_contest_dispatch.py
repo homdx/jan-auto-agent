@@ -403,3 +403,19 @@ class TestContestGuardAndHelp:
                 main_mod._parse_args()
         out = capsys.readouterr().out
         assert "--contest \"run --ticket 63 --models hy3:free\"" in out
+
+def test_workflow_repl_preserves_subcommand_and_quoted_arguments(tmp_path, capsys):
+    contest = _contest_recorder(0)
+    orch = _run_repl([
+        "/workflow start --brief 'unfinished",
+        "/workflow start --target '/tmp/my repo' --brief 'add --flag'",
+        "/workflow status --target '/tmp/my repo' --id example",
+        "/workflow", "/exit",
+    ], tmp_path, contest)
+    assert "malformed quoting" in capsys.readouterr().out
+    assert contest.calls == [
+        ["workflow", "start", "--target", "/tmp/my repo", "--brief", "add --flag"],
+        ["workflow", "status", "--target", "/tmp/my repo", "--id", "example"],
+        ["workflow", "--help"],
+    ]
+    assert orch.pipeline_calls == []

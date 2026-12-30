@@ -668,6 +668,13 @@ records the actor and UTC time.
 
 ### Observer, rework and report
 
+For a required public change with automatic observation enabled, the new
+ticket commit may invalidate Collect. Run the printed host command with
+`--collect --rebuild --no-llm` at that commit, then repeat
+`python3 -m tools.contest workflow resume --target REPO --id ID`.
+Keep the private observer directory outside the target and all workspaces.
+A plain approval name is recorded as `human|https://operator.invalid|NAME`.
+
 When the host roster enables the black-box observer, the workflow hands the
 observer its exact inputs (state path, target, ticket-relative path, Acceptance
 map, public contract, private revision directory, isolation and effective
@@ -678,6 +685,13 @@ boundary is visible `NOT RUN` without authoring or execution. Rework requests
 are journaled by round/leg/agent/old SHA/pack digest/attempt, revalidated
 against the pinned digest, current READY SHA, workspace and budget, claimed
 atomically, and never reopen a READY round through ordinary resume.
+
+The judge stores the scorecard in `workflow/scorecard.csv`, the complete
+matrix in `workflow/cross.json` and validated suite and cross checkpoints
+in `workflow/cells/`. A changed candidate invalidates its suite and both
+axes involving that commit. Missing or corrupt cells are recomputed.
+Private probe outputs stay in the observer directory. The read-only
+`verify_blackbox_evidence` helper refuses incomplete evidence.
 
 After the contest, the workflow writes
 `<target>/contest-out/NN/workflow/REPORT.md` and `report.json` (version 1,
@@ -691,8 +705,9 @@ verification, and the aggregate precedence is `FAIL`, required `NOT RUN`,
 black-box timeout, an empty cross with tests expected, a `behaviour` lead
 without a digest-bound disposition, malformed state or target/profile/base
 drift produce the exact non-PASS status; `model_review` is
-`NOT RUN (ticket 332 not installed)` until 332 lands. The phase becomes
-`mechanical_complete` when the report is durable, independently of pass/fail.
+`NOT RUN (ticket 332 not installed)` until 332 lands. Missing required checks or unresolved leads keep the workflow in
+`reviewing_results`. A final PASS, a final FAIL or a terminal round with
+no READY entry can reach `mechanical_complete`.
 
 ### Recovery
 
@@ -706,8 +721,9 @@ exits `EXIT_NO_READY` with a valid terminal state is a completed no-READY
 outcome; an intake failure or missing/malformed state blocks advancement.
 Resume a nonterminal round with the runner's `--resume` rather than creating a
 new round, and reuse terminal rounds even after a crash before the workflow
-checkpoint. A workflow lock is held during state writes and released during the
-blocking contest call; a second CLI invocation may submit a digest-bound
-approval to the existing owner but must not dispatch another runner. Repeated
+checkpoint. The observer can start authorship when the first candidate is READY.
+The action lock serializes resume commands while the contest runs.
+Pack approvals and targeted rework are processed after the runner returns.
+Use status to inspect progress, then resume until the next approval or report. Repeated
 resume with unchanged inputs is idempotent and does not alter candidate
 worktrees or tracked target files.
