@@ -1186,3 +1186,17 @@ def test_leg_one_is_prepare_round_as_it_was(repo, config):
     base, _one = _leg_one(repo, config)
     with pytest.raises(WorkspaceError, match="holds work a reset would discard"):
         prepare_round(repo, config, 40, base)
+
+
+def test_clone_commits_without_global_identity(repo, clone_config, tmp_path, monkeypatch):
+    """A local-only target identity must not leak into worker commits."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL", "EMAIL"):
+        monkeypatch.delenv(key, raising=False)
+    _git(repo, "config", "--global", "user.useConfigOnly", "true")
+    clone = prepare_round(repo, clone_config, 40, _base_sha(repo))[0].path
+    _git(clone, "commit", "-q", "--allow-empty", "-m", "worker")
+    assert _git(clone, "log", "-1", "--format=%ae").strip() == "agent@contest.invalid"
+    assert _git(repo, "config", "user.email").strip() == "test@example.com"

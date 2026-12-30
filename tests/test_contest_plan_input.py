@@ -655,3 +655,31 @@ def test_plan_check_custom_plan_path(repo, tmp_path, capsys):
     err = capsys.readouterr().err
     assert code == 0
     assert "custom-plan.json" in err or "AUTO-T1" in err
+
+
+def test_missing_plan_shows_settings_without_refresh(repo, tmp_path, capsys, monkeypatch):
+    """Report disabled inputs even without a plan, without entering Auto."""
+    from tools.auto import collect_bridge
+
+    config = tmp_path / "host.ini"
+    config.write_text("[collect]\nenabled=false\nuse_in_auto=false\n"
+                      "auto_refresh_between_tasks=true\n[architect]\nprobe_enabled=false\n")
+    monkeypatch.setattr(collect_bridge, "make_collect_bridge",
+                        lambda *a, **k: pytest.fail("readiness entered Auto"))
+    assert contest_cli.cmd_plan_check(_pc_args(repo, config=str(config))) == 2
+    err = capsys.readouterr().err
+    for setting in ("[collect] enabled", "[collect] use_in_auto", "[architect] probe_enabled"):
+        assert err.index(setting + " = true") < err.index("--collect --check")
+
+
+def test_plan_check_recognizes_real_collect_output(repo, monkeypatch):
+    """Freshness uses the producer's manifest and never enters Auto."""
+    from tools.collect.cli import action_collect
+    from tools.auto import collect_bridge
+
+    cfg = contest_cli._host_config("")
+    action_collect(repo, config=cfg, llm_call=None)
+    monkeypatch.setattr(collect_bridge, "make_collect_bridge",
+                        lambda *a, **k: pytest.fail("readiness entered Auto"))
+    facts = contest_cli._collect_readiness(repo, cfg, None, "code")
+    assert facts["present"] and facts["status"] == "fresh"

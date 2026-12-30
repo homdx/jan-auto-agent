@@ -117,7 +117,7 @@ def _collect_dir(tmp_path, base, *, canary=True, stale=False, malformed=False):
     collect = tmp_path / "collect"
     collect.mkdir()
     git_sha = "0" * 40 if stale else base
-    (collect / "manifest.json").write_text(json.dumps({
+    (collect / bo.COLLECT_MANIFEST).write_text(json.dumps({
         "collector_version": "2", "generated_at": "2026-01-01T00:00:00Z",
         "git_sha": git_sha, "dirty": False, "file_hashes": {},
     }))
@@ -366,7 +366,7 @@ def test_bad_collect_is_not_run_before_any_model_or_probe(tmp_path, mutate):
         collect = _collect_dir(tmp_path, base, malformed=True)
     else:
         collect = _collect_dir(tmp_path, base)
-        (collect / "manifest.json").write_text(json.dumps({"git_sha": "e" * 40}))
+        (collect / bo.COLLECT_MANIFEST).write_text(json.dumps({"git_sha": "e" * 40}))
     inputs = bo.ObserverInputs(
         target=target, state_path=state_path, private_dir=tmp_path / "private",
         acceptance_map=acceptance, ticket_path=f"epic-tasks/{t.TICKET_NAME}",
@@ -696,3 +696,115 @@ def test_auto_flow_with_roster_and_peer_identities(tmp_path, monkeypatch):
     assert set(aggregate) == {"c1", "c2"}
     assert all(entry["status"] == "PASS" and len(entry["packs"]) == 2
                for entry in aggregate.values())
+
+
+def test_cli_approval_preserves_routes_and_runs_all_packs(tmp_path):
+    from tools.contest import cli
+
+    sink = []
+    observer, _, _, _, _, private, _ = _auto_inputs(tmp_path, sink=sink)
+    observer.step()
+    args = ["observe", "approve", "--state", str(private), "--actor", "op|https://op.invalid|u"]
+    second = list(observer.state.packs.values())[1]
+    assert cli.main([*args, "--pack-id", second["pack_id"]]) == 0
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+    assert not (private / "results").exists()
+    assert cli.main([*args, "--all"]) == 0
+    observer.step()
+    assert observer.state.stage == bo.STAGE_COMPLETE, observer.state.reason
+    assert len(sink) == 4  # one backend per session, including peer reviews
+    assert all(len(b.sessions) == 1 for b in sink)
+
+
+@pytest.mark.parametrize("change", ["routes", "collect", "dirty"])
+def test_resume_preserves_original_evidence(tmp_path, change):
+    observer, _, _, _, _, _, log = _auto_inputs(tmp_path)
+    observer.step()
+    pinned = observer.state.routes_digest, observer.state.collect_sha256
+    before = len(log)
+    if change == "routes":
+        observer.inputs.routes = tuple(reversed(observer.inputs.routes))
+    else:
+        path = observer.inputs.collect_dir / ("artifact.json" if change == "collect" else bo.COLLECT_MANIFEST)
+        data = json.loads(path.read_text())
+        if change == "collect":
+            data["modules"][0]["public_symbols"][0]["name"] = "changed"
+        else:
+            data["dirty"] = True
+        path.write_text(json.dumps(data))
+    resumed = bo.BlackBoxObserver(observer.inputs, event_source=[])
+    resumed.step()
+    assert resumed.state.stage == bo.STAGE_NOT_RUN
+    assert (resumed.state.routes_digest, resumed.state.collect_sha256) == pinned
+    assert len(log) == before
+
+
+def test_partial_matrix_and_withdrawn_approval_never_pass(tmp_path, monkeypatch):
+    observer, target, base, _, acceptance, _, _ = _auto_inputs(tmp_path)
+    observer.step()
+    _approve(observer, target, base, acceptance)
+    calls = []
+
+    def partial(state, pack, **kwargs):
+        calls.append(pack)
+        cells = [dict(name=e["name"], commit=e["commit"], status="PASS", probes=[])
+                 for e in ic.eligible_candidates(state, target)[0]]
+        return {"status": "RUN", "comparison": {"candidates": cells[len(calls)-1:]}}
+
+    monkeypatch.setattr(ic, "run_blackbox", partial)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_RUNNING
+    assert {e["candidate"]: e["status"] for e in observer.state.blackbox_status} == {
+        "c1": "NOT RUN", "c2": "PASS"}
+    (Path(calls[0]) / ic.APPROVAL_FILE).unlink()
+    observer.step()
+    assert len(calls) == 2
+    assert observer.state.stage != bo.STAGE_COMPLETE
+
+
+def test_automatic_sessions_wait_for_first_ready(tmp_path):
+    observer, _, _, state_path, _, _, log = _auto_inputs(tmp_path)
+    data = json.loads(state_path.read_text())
+    for agent in data["agents"]:
+        agent["state"] = "WAITING"
+    state_path.write_text(json.dumps(data))
+    observer.step()
+    assert observer.state.stage == bo.STAGE_WAITING
+    assert not log
+    data["agents"][0]["state"] = "READY"
+    state_path.write_text(json.dumps(data))
+    observer.step()
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
+
+
+def test_observe_models_override_replaces_static_roster(tmp_path, monkeypatch):
+    from tools.contest import cli
+
+    monkeypatch.setenv("KILO_CONFIG_CONTENT", json.dumps({"provider": {
+        name: {"options": {"baseURL": f"http://{name}/v1"}} for name in ("p", "q")
+    }}))
+    roster = _roster(tmp_path, enabled="true", agents=(("other", "other/model"),))
+    observer, target, _, state, acceptance, private, log = _auto_inputs(tmp_path)
+    monkeypatch.setattr(bo, "_observer_backend_factory",
+                        lambda *a: (_backend_factory(log), lambda: None))
+    monkeypatch.setattr(bo, "check_isolation", lambda *a: (True, ""))
+    args = ["observe", "start", "--target", str(target), "--state", str(state),
+            "--observer-dir", str(private), "--acceptance-map", str(acceptance),
+            "--collect-dir", str(observer.inputs.collect_dir), "--models", "p/m,q/m2",
+            "--roster", str(roster), "--max-steps", "1"]
+    assert cli.main(args) == 2
+    assert bo._read_state(private).stage == bo.STAGE_AWAITING_APPROVAL
+    assert cli.main(["observe", "approve", "--state", str(private),
+                     "--actor", "op|https://op.invalid|u", "--all"]) == 0
+    assert cli.main(args) == 0
+
+
+def test_real_collect_output_is_read_without_renaming(tmp_path):
+    """The observer consumes the same files the actual collector publishes."""
+    from tools.collect.cli import action_collect
+
+    target, base = t.init_target(tmp_path)
+    result = action_collect(target, llm_call=None)
+    context = bo.collect_context(result.collect_dir, base, target=target)
+    assert "calc.py" in context

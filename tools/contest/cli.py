@@ -2762,7 +2762,7 @@ def _collect_readiness(target: Path, cfg, config_path: str, task_mode: str) -> d
     or a broken read is "no collect data", not a failed preflight.  No LLM call
     is made here.
     """
-    from tools.collect.cli import resolve_collect_dir
+    from tools.collect.cli import ARTIFACT_FILENAME, MANIFEST_FILENAME, resolve_collect_dir
 
     try:
         enabled = cfg.getboolean("collect", "enabled", fallback=False)
@@ -2775,20 +2775,21 @@ def _collect_readiness(target: Path, cfg, config_path: str, task_mode: str) -> d
         use_in_auto = False
     try:
         collect_dir = resolve_collect_dir(target, cfg)
-        present = ((collect_dir / "manifest.json").is_file()
-                   and (collect_dir / "artifact.json").is_file())
+        present = ((collect_dir / MANIFEST_FILENAME).is_file()
+                   and (collect_dir / ARTIFACT_FILENAME).is_file())
     except Exception:  # noqa: BLE001 — a bad [collect] dir is "no data"
         collect_dir = target / ".collect"
-        present = ((collect_dir / "manifest.json").is_file()
-                   and (collect_dir / "artifact.json").is_file())
+        present = ((collect_dir / MANIFEST_FILENAME).is_file()
+                   and (collect_dir / ARTIFACT_FILENAME).is_file())
     status, usable = "absent", False
     try:
-        from tools.auto.collect_bridge import make_collect_bridge
-        bridge = make_collect_bridge(target, cfg, config_path=config_path,
-                                     task_mode=task_mode)
-        if bridge is not None:
-            status = str(getattr(bridge, "status", "absent") or "absent")
-            usable = bool(getattr(bridge, "usable", False))
+        # Auto's bridge can refresh a stale artifact and start a summarizer.
+        # Listing tasks must remain read-only regardless of refresh policy.
+        if present:
+            from tools.collect.cli import action_check
+            fresh = action_check(target, config=cfg, config_path=config_path).fresh
+            status = "fresh" if fresh else "stale"
+            usable = bool(enabled and use_in_auto and fresh)
     except Exception:  # noqa: BLE001
         status, usable = "absent", False
     return {
@@ -2851,23 +2852,48 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
     from tools.auto.utils import normalize_task_mode
     task_mode, _warning = normalize_task_mode(raw_mode)
 
-    if not plan_path.is_file():
-        # Both artifacts are missing: show collection first, then planning, then
-        # the check — with quoted paths and the goal placeholder clearly marked.
+    collect = _collect_readiness(target, cfg, config_path, task_mode)
+    if not collect["enabled"]:
         print(
-            f"plan-check: no Auto plan at {plan_path} — task import is "
-            f"unavailable. Generate a plan with the operator's goal, then list "
-            f"eligible ids:\n"
-            f"  python3 main.py --base {_sh(target)} --config "
-            f"{_sh(Path(config_path))} --collect --check\n"
-            f"  python3 main.py --base {_sh(target)} --config "
-            f"{_sh(Path(config_path))} --collect --no-llm\n"
-            f"  python3 main.py --base {_sh(target)} --config "
-            f"{_sh(Path(config_path))} --auto \"YOUR GOAL\" --dry-run\n"
-            f"  python3 -m tools.contest plan-check --target {_sh(target)} "
-            f"--config {_sh(Path(config_path))}",
-            file=sys.stderr,
+            "plan-check: [collect] enabled = true — collection is currently "
+            f"disabled; the resolved dir is {collect['dir']}", file=sys.stderr,
         )
+    key = "use_in_doc" if task_mode == "docs" else "use_in_auto"
+    if not collect["use_in_auto"]:
+        print(
+            f"plan-check: [collect] {key} = true — Auto consumption is "
+            f"currently off; the resolved dir is {collect['dir']}", file=sys.stderr,
+        )
+    probe_enabled = cfg.get("architect", "probe_enabled", fallback="true")
+    if task_mode == "code" and str(probe_enabled).strip().lower() not in ("1", "true", "yes", "on"):
+        print(
+            "plan-check: [architect] probe_enabled = true — recommend for future "
+            "code planning with fresh collection and use_in_auto = true; it is "
+            "optional when importing an existing task", file=sys.stderr,
+        )
+    skip = _presence_skip_info(cfg)
+    if skip:
+        print(
+            f"plan-check: presence verification is skipped ({skip}) — for code "
+            f"tasks set [auto] task_mode = code and [gate1] skip_llm = false "
+            f"only when current values prevent verification", file=sys.stderr,
+        )
+
+    if not plan_path.is_file():
+        common = f"--base {_sh(target)} --config {_sh(Path(config_path))}"
+        if args.plan:
+            print(f"plan-check: no Auto plan at {plan_path} — check --plan or omit it "
+                  "to inspect the default plan", file=sys.stderr)
+            return EXIT_NO_READY
+        print(f"plan-check: no Auto plan at {plan_path} — task import is unavailable.",
+              file=sys.stderr)
+        if collect["status"] != "fresh":
+            print(f"  python3 main.py {common} --collect --check\n"
+                  f"  python3 main.py {common} --collect --no-llm", file=sys.stderr)
+        print("Planning can write and commit the plan even in dry-run mode.\n"
+              f'  python3 main.py {common} --auto "YOUR GOAL" --dry-run\n'
+              f"  python3 -m tools.contest plan-check --target {_sh(target)} "
+              f"--config {_sh(Path(config_path))}", file=sys.stderr)
         return EXIT_NO_READY
 
     if args.task:
@@ -2975,17 +3001,6 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
         )
         return EXIT_NO_READY
 
-    collect = _collect_readiness(target, cfg, config_path, task_mode)
-    if not collect["enabled"]:
-        print(
-            "plan-check: [collect] enabled = true — collection is currently "
-            f"disabled; the resolved dir is {collect['dir']}", file=sys.stderr,
-        )
-    if not collect["use_in_auto"]:
-        print(
-            f"plan-check: [collect] use_in_auto = true — Auto consumption is "
-            f"currently off; the resolved dir is {collect['dir']}", file=sys.stderr,
-        )
     if collect["present"] and collect["status"] == "stale":
         print(
             f"plan-check: collection is stale ({collect['dir']}) — source-only "
@@ -3002,21 +3017,6 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
             f"{_sh(Path(config_path))} --collect --check`, then "
             f"`--collect --no-llm`", file=sys.stderr,
         )
-    probe_enabled = cfg.get("architect", "probe_enabled", fallback="true")
-    if str(probe_enabled).strip().lower() not in ("1", "true", "yes", "on"):
-        print(
-            "plan-check: [architect] probe_enabled = true — recommend for future "
-            "code planning with fresh collection and use_in_auto = true; it is "
-            "optional when importing an existing task", file=sys.stderr,
-        )
-    skip = _presence_skip_info(cfg)
-    if skip:
-        print(
-            f"plan-check: presence verification is skipped ({skip}) — for code "
-            f"tasks set [auto] task_mode = code and [gate1] skip_llm = false "
-            f"only when current values prevent verification", file=sys.stderr,
-        )
-
     eligible = plan_input.list_eligible_tasks(
         target, plan_path, source_commit, cfg)
     if not eligible:

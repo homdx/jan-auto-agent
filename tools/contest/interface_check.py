@@ -1012,7 +1012,7 @@ def _require_reviewer_independent(reviewer, author, entrants,
     if reviewer.key == author.key:
         raise IdentityError("a reviewer cannot be the pack author")
     entrant_keys = {entrant.key for entrant in entrants if entrant is not None}
-    if reviewer.key in entrant_keys:
+    if reviewer.key in entrant_keys and author.key in entrant_keys:
         return
     _require_distinct(reviewer, *entrants, what=what)
 
@@ -2541,21 +2541,9 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
         raise ApprovalError("approval has no reviewer identity")
     _require_distinct(approval.author, approval.reviewer, approval.approver,
                      what="approval identities")
-    # WORKFLOW-2C: a peer-review pack is authored and reviewed by entrant
-    # routes, so the reviewer may legitimately be one of the entrants. The
-    # rule that still matters — no self-review — is author != reviewer above;
-    # a reviewer that is an entrant is only refused when it is also the author.
-    entrant_key_set = {_norm_key(entrant.key) for entrant in approval.entrants}
-    entrant_pairs = {(entrant.base_url, entrant.model_id) for entrant in approval.entrants}
-    reviewer_key = _norm_key(approval.reviewer.key)
-    author_key = _norm_key(approval.author.key)
-    reviewer_pair = (approval.reviewer.base_url, approval.reviewer.model_id)
-    author_pair = (approval.author.base_url, approval.author.model_id)
-    if reviewer_key not in entrant_key_set and reviewer_pair not in entrant_pairs:
-        _require_distinct(approval.reviewer, *approval.entrants,
-                          what="reviewer and entrants")
-    elif author_key == reviewer_key or author_pair == reviewer_pair:
-        raise IdentityError("a reviewer cannot be the pack author")
+    _require_reviewer_independent(approval.reviewer, approval.author, approval.entrants)
+    reviewer_key = approval.reviewer.key
+    author_key = approval.author.key
     # Require the exact review behind the approval on every launch and resume.
     review_file = (Path(review_path) if review_path is not None
                   else (bundle / REVIEW_FILE if bundle is not None else None))
@@ -2581,40 +2569,17 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
     expected = {_norm_key(identity.key) for identity in approval.entrants}
     config = roster if isinstance(roster, ContestConfig) else (
         load_roster(roster) if roster is not None else None)
-    # WORKFLOW-2C: a peer-review pack is authored and reviewed by entrant
-    # routes, so the configured draft/review profiles need not be the pack's
-    # author/reviewer. The entrant set itself is still pinned and still must
-    # equal the round's agents (including failovers); only the two "configured
-    # profile" equalities are waived when both identities are entrant routes.
-    entrant_keys = {_norm_key(e.key) for e in _entrants_from_roster(config)} if config is not None else set()
-    peer = False
-    if config is not None:
-        try:
-            configured_reviewer = reviewer_identity(config).key
-            configured_author = author_identity(config).key
-        except IdentityError:
-            configured_reviewer = configured_author = None
-        entrant_pairs = {(entrant.base_url, entrant.model_id)
-                         for entrant in _entrants_from_roster(config)}
-        reviewer_pair = (approval.reviewer.base_url, approval.reviewer.model_id)
-        author_pair = (approval.author.base_url, approval.author.model_id)
-        if (reviewer_pair in entrant_pairs and author_pair in entrant_pairs
-                and reviewer_pair != author_pair
-                and configured_reviewer != reviewer_key
-                and configured_author != author_key):
-            peer = True
-    if peer:
-        # The observer pinned these routes and built the approval from them;
-        # match the round's agents by provider/model (endpoints are in the
-        # approval and were resolved through the roster).
-        expected_models = {(provider, model) for provider, _url, model in expected}
-        actual_models = set()
-        for run in state_obj.agents:
-            for ref in _agent_refs(run.agent):
-                actual_models.add((_norm_id(ref.provider_id), _norm_id(ref.model_id)))
-        if expected_models != actual_models:
-            raise ApprovalError(f"entrant set changed — missing {sorted(expected_models - actual_models)}, "
-                                f"unexpected {sorted(actual_models - expected_models)}")
+    # For peer packs both identities must be actual, distinct entrants.
+    # Pin complete endpoints even if a fixed profile happens to be an entrant.
+    peer = reviewer_key in expected and author_key in expected
+    if config is not None and peer:
+        if {identity.key for identity in _entrants_from_roster(config)} != expected:
+            raise ApprovalError("configured entrants differ from the approved roster")
+        actual = {(_norm_id(ref.provider_id), _effective_base_url(config, ref.provider_id),
+                   _norm_id(ref.model_id))
+                  for run in state_obj.agents for ref in _agent_refs(run.agent)}
+        if expected != actual:
+            raise ApprovalError("entrant set changed since approval")
     elif config is not None:
         if reviewer_identity(config).key != approval.reviewer.key:
             raise ApprovalError("configured reviewer differs from the approved reviewer")

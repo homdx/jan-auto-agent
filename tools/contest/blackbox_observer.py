@@ -44,6 +44,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 # The observer imports the pack engine lazily to keep module import light and to
 # avoid a cycle with the runner and the CLI.
+from tools.collect.cli import ARTIFACT_FILENAME as COLLECT_ARTIFACT
+from tools.collect.cli import MANIFEST_FILENAME as COLLECT_MANIFEST
 from tools.contest import interface_check as ic
 from tools.contest.roster import ContestConfig, load_roster
 
@@ -532,8 +534,6 @@ def _comparison_candidate(comparison, candidate_name):
 # WORKFLOW-2C — effective entrant routes, the peer-review ring, and Collect
 # ---------------------------------------------------------------------------
 
-COLLECT_MANIFEST = "manifest.json"
-COLLECT_ARTIFACT = "artifact.json"
 DEFAULT_COLLECT_BUDGET = 12000
 
 #: Uppercase constants and long opaque tokens are redacted from any emitted
@@ -635,10 +635,11 @@ def routes_from_config(config, *, models=None, provider=None, variant=None) -> t
     seen = set()
     for agent in agents:
         if isinstance(agent, AgentSpec):
-            refs = agent.models or (ModelRef(agent.provider_id, agent.model_id,
-                                            agent.variant),)
-            if chosen:
-                refs = tuple(replace(ref, variant=ref.variant or chosen) for ref in refs)
+            if (agent.variant or chosen) == "default":
+                agent = agent.with_default_variant(None)
+            elif not agent.variant:
+                agent = agent.with_default_variant(chosen)
+            refs = ic._agent_refs(agent)
             name = agent.name
         else:  # a plain (provider, model, variant) triple
             provider, model, ref_variant = (tuple(agent) + (None,))[:3]
@@ -858,6 +859,8 @@ def collect_context(collect_dir, base_sha, *, target=None, budget=DEFAULT_COLLEC
         raise CollectError(f"collect manifest is malformed: {exc}") from exc
     if not isinstance(manifest, Mapping):
         raise CollectError("collect manifest is not a JSON object")
+    if require_fresh and manifest.get("dirty", False) is not False:
+        raise CollectError("collect was generated from a dirty working tree")
     git_sha = manifest.get("git_sha")
     if not isinstance(git_sha, str) or not git_sha:
         raise CollectError("collect manifest has no git_sha")
@@ -1107,7 +1110,13 @@ class BlackBoxObserver:
             config = self.inputs.roster
             if not isinstance(config, ContestConfig):
                 config = self.inputs.roster = load_roster(config)
-            digest = _roster_digest(config)
+            # Peer mode uses the launch roster directly. The independent
+            # fixed profiles are required only by the single-pack workflow.
+            if self._auto_enabled():
+                digest = ic.sha256_bytes(ic.canonical_bytes(
+                    sorted(e.key for e in ic.entrants_from_config(config))))
+            else:
+                digest = _roster_digest(config)
             if self._state.roster_digest and digest != self._state.roster_digest:
                 raise ic.IdentityError("review or entrant identity changed")
             actual = {identity.key for identity in ic.entrants_from_state(state)}
@@ -1172,6 +1181,9 @@ class BlackBoxObserver:
         state = self._state
         if state.terminal and state.stage != STAGE_COMPLETE:
             return state
+        if state.packs and state.stage in (STAGE_COMPLETE, STAGE_RUNNING):
+            # Never publish a previous PASS while current evidence is absent.
+            state.blackbox_status = []
         if state.stage == STAGE_COMPLETE:
             # A later rework may have replaced a READY SHA since the previous
             # process exited. Reconcile from the validated cell cache.
@@ -1187,8 +1199,13 @@ class BlackBoxObserver:
 
         if state.stage != STAGE_WAITING and not self._isolated(round_state):
             return state
+        if state.routes_digest and not self._auto_enabled():
+            raise ic.ApprovalError("automatic observation must resume in the same mode")
         if self._auto_enabled():
             if state.stage == STAGE_WAITING:
+                if not any(run.state.value == "READY" for run in round_state.agents):
+                    self._wait_for_ready(round_state)
+                    return state
                 if not self._auto_preflight(round_state):
                     return self._state
             elif getattr(self, "_auto_context_cache", None) is None:
@@ -1206,16 +1223,8 @@ class BlackBoxObserver:
                 raise ic.ApprovalError("frozen pack changed")
         if state.stage in (STAGE_RUNNING, STAGE_REWORKING):
             if self._auto_enabled() and state.packs:
-                approved_digests = set()
-                for entry in state.packs.values():
-                    try:
-                        approval = self._approval_for(Path(entry["path"]), entry["digest"])
-                    except Exception:  # noqa: BLE001
-                        approval = None
-                    if approval is not None:
-                        approved_digests.add(entry["digest"])
-                if state.pack_digest not in approved_digests:
-                    raise ic.ApprovalError("approval changed since the previous step")
+                if len(self._approved_packs()) != len(state.packs):
+                    raise ic.ApprovalError("a required approval changed since the previous step")
             else:
                 approval = self._read_approval(Path(state.pack_path))
                 if (not approval or approval.pinned_digest() != state.approval_digest
@@ -1597,9 +1606,15 @@ class BlackBoxObserver:
                 return False
             context = self._auto_context()
             self._auto_context_cache = context
-            self._state.routes_digest = ic.sha256_bytes(
+            routes_digest = ic.sha256_bytes(
                 ic.canonical_bytes([route.to_dict() for route in routes]))
-            self._state.collect_sha256 = ic.sha256_bytes(ic.canonical_bytes(context))
+            collect_digest = ic.sha256_bytes(ic.canonical_bytes(context))
+            if self._state.routes_digest and self._state.routes_digest != routes_digest:
+                raise RouteError("entrant routes changed since observation")
+            if self._state.collect_sha256 and self._state.collect_sha256 != collect_digest:
+                raise CollectError("Collect context changed since observation")
+            self._state.routes_digest = routes_digest
+            self._state.collect_sha256 = collect_digest
             if advance:
                 self._set_stage(STAGE_DRAFTING)
             return True
@@ -1631,7 +1646,7 @@ class BlackBoxObserver:
         return None
 
     def _run_session(self, route: ModelRoute, prompt: str, scratch: Path, *,
-                     role: str, timeout: float | None = None) -> tuple:
+                     backend, role: str, timeout: float | None = None) -> tuple:
         """One fresh, isolated Kilo session on *route* for *prompt*.
 
         Returns ``(reply_text, meta)``. The session workspace is *scratch*,
@@ -1639,9 +1654,6 @@ class BlackBoxObserver:
         proof was taken before any session started. A non-idle wait, a missing
         reply or an interrupted turn raises, never a synthesized pack.
         """
-        backend = self._backend_for(scratch)
-        if backend is None:
-            raise ic.PackError("no backend for an isolated Kilo session")
         scratch.mkdir(parents=True, exist_ok=True)
         # A Kilo agent works in its workspace, so make the reply location
         # explicit and relative: the same instruction for every author keeps
@@ -1655,22 +1667,26 @@ class BlackBoxObserver:
             output_path.unlink()
         timeout = timeout if timeout is not None else max(60.0, 300.0 * self.inputs.timeout_scale)
         rules = [
-            {"permission": "*", "pattern": "*", "action": "allow"},
+            {"permission": "*", "pattern": "*", "action": "deny"},
+            {"permission": "edit", "pattern": "reply.json", "action": "allow"},
+            {"permission": "edit", "pattern": str(output_path.resolve()), "action": "allow"},
             # The session's workspace is private; anything outside it is denied.
             {"permission": "external_directory", "pattern": "*", "action": "deny"},
         ]
-        session = backend.create_session(
-            route.provider_id, route.model_id, rules=rules,
-            title=f"blackbox-{role}-{ic.sha256_bytes(ic.canonical_bytes(prompt))[:12]}",
-            variant=route.variant)
-        meta = {"session_id": getattr(session, "id", ""), "role": role,
-                "route": route.to_dict(), "input_digest":
-                ic.sha256_bytes(ic.canonical_bytes(session_prompt))}
         try:
+            if hasattr(backend, "wait_ready"):
+                backend.wait_ready()
+            session = backend.create_session(
+                route.provider_id, route.model_id, rules=rules,
+                title=f"blackbox-{role}-{ic.sha256_bytes(ic.canonical_bytes(prompt))[:12]}",
+                variant=route.variant)
+            meta = {"session_id": getattr(session, "id", ""), "role": role,
+                    "route": route.to_dict(), "input_digest":
+                    ic.sha256_bytes(ic.canonical_bytes(session_prompt))}
             backend.prompt(session, session_prompt)
             result = backend.wait_idle(
                 session, timeout,
-                on_permission=lambda event: ("allow", ""),
+                on_permission=lambda event: ("reject", ""),
                 on_question=lambda event: None)
             status = getattr(result, "status", None)
             if status != "idle":
@@ -1710,7 +1726,7 @@ class BlackBoxObserver:
         if isinstance(profile, ic.TargetProfile):
             profile_text = ic.canonical_json({
                 "path": profile.path, "sha256": profile.sha256, "mode": profile.mode,
-                "target": profile.target, "test_roots": list(profile.test_roots),
+                "test_roots": list(profile.test_roots),
                 "cross_mode": profile.cross_mode,
                 "full_test_command": list(profile.full_test_command),
                 "selected_test_command": list(profile.selected()),
@@ -1741,8 +1757,9 @@ class BlackBoxObserver:
             collect_context=context)
         scratch = self.state_dir / "authors" / pack_id
         scratch.mkdir(parents=True, exist_ok=True)
-        if self._backend_for(scratch) is not None:
-            reply, meta = self._run_session(route, prompt, scratch, role="author")
+        backend = self._backend_for(scratch)
+        if backend is not None:
+            reply, meta = self._run_session(route, prompt, scratch, backend=backend, role="author")
         else:
             if self.inputs.author_call is None:
                 raise ic.PackError("missing author callable: no pack can be drafted")
@@ -1799,8 +1816,9 @@ class BlackBoxObserver:
                                        collect_context=context)
         scratch = self.state_dir / "reviews" / ic.sha256_bytes(ic.canonical_bytes(assignment.key))[:24]
         scratch.mkdir(parents=True, exist_ok=True)
-        if self._backend_for(scratch) is not None:
-            reply, meta = self._run_session(assignment.reviewer, prompt, scratch, role="reviewer")
+        backend = self._backend_for(scratch)
+        if backend is not None:
+            reply, meta = self._run_session(assignment.reviewer, prompt, scratch, backend=backend, role="reviewer")
         else:
             if self.inputs.reviewer_call is None:
                 raise ic.PackError("missing reviewer callable: pack review required")
@@ -1849,8 +1867,9 @@ class BlackBoxObserver:
                              and review.verdict == "approve" and not review.findings
                              and review.acceptance_map_sha256 == self._state.acceptance_map_sha256)
                     route = _route_from_value(entry.get("route"))
-                    valid = valid and (review.reviewer is None
-                                       or review.reviewer.family != route.family)
+                    valid = (valid and review.reviewer is not None
+                             and review.review_digest == entry["review_digest"]
+                             and _identity_family(review.reviewer) != route.family)
                 except Exception:  # noqa: BLE001
                     valid = False
                 if valid:
@@ -1875,6 +1894,8 @@ class BlackBoxObserver:
         if len(approved) != len(self._state.packs):
             # A human approval is per pack; no probe runs before the exact
             # digest of every pack is approved.
+            if approved:
+                self._save()
             return self._state
         _key, entry, bundle, digest = approved[0]
         approval = self._approval_for(bundle, digest)
@@ -1920,7 +1941,8 @@ class BlackBoxObserver:
                         or review.acceptance_map_sha256 != self._state.acceptance_map_sha256):
                     continue
                 route = _route_from_value(entry.get("route"))
-                if review.reviewer is not None and _identity_family(review.reviewer) == route.family:
+                if (not review.reviewer or review.review_digest != entry["review_digest"]
+                        or _identity_family(review.reviewer) == route.family):
                     continue  # never let a pack be approved by its own family
             except Exception:  # noqa: BLE001 — an incomplete pack is not approvable
                 continue
@@ -1928,14 +1950,23 @@ class BlackBoxObserver:
                 approval = self._approval_for(bundle, digest)
             except Exception:  # noqa: BLE001
                 continue
-            if approval is None or not approval.approved_at:
+            if approval is None or not approval.approved_at or approval.review_digest != review.review_digest:
                 continue
+            # pinned_digest alone intentionally excludes the human and clock.
+            record_digest = ic.sha256_bytes(ic.canonical_bytes(approval.to_dict()))
+            if entry.get("approval_record_digest", record_digest) != record_digest:
+                continue
+            if entry.get("approval_digest") and entry["approval_digest"] != approval.pinned_digest():
+                continue
+            entry["approval_record_digest"] = record_digest
+            entry["approval_digest"] = approval.pinned_digest()
+            entry["approved_at"] = approval.approved_at
             approved.append((key, entry, bundle, digest))
         return approved
 
     def _run_auto(self, round_state) -> ObserverState:
         approved = self._approved_packs()
-        if not approved:
+        if not approved or len(approved) != len(self._state.packs):
             self._set_stage(STAGE_AWAITING_APPROVAL,
                             reason="no approved pack; no probe runs before approval")
             return self._state
@@ -2004,12 +2035,13 @@ class BlackBoxObserver:
         # Aggregate per candidate across every approved pack: PASS only when
         # all packs pass; any FAIL is FAIL, any missing cell is NOT RUN. The
         # per-check detail stays in the private results files.
-        aggregate: dict = {}
+        aggregate = {(e["name"], e["commit"]): dict.fromkeys(summaries, "NOT RUN")
+                     for e in eligible}
         for digest, summary in summaries.items():
             for candidate in summary.get("comparison", {}).get("candidates", []):
-                aggregate.setdefault(
-                    (candidate.get("name"), candidate.get("commit")), {})[digest] = \
-                    candidate.get("status", "NOT RUN")
+                cell = (candidate.get("name"), candidate.get("commit"))
+                if cell in aggregate:
+                    aggregate[cell][digest] = candidate.get("status", "NOT RUN")
         self._state.blackbox_status = [
             {"candidate": name, "sha": sha, "status":
              "PASS" if set(per_pack.values()) == {"PASS"}
@@ -2201,7 +2233,7 @@ def observe_round(observer: BlackBoxObserver, **kwargs) -> ObserverState:
 # ---------------------------------------------------------------------------
 
 def redacted_status(state: ObserverState) -> dict:
-    """The secret-free status workflow 329 and the operator may read.
+    """The secret-free status the workflow and operator may read.
 
     Reveals only stage status and stable digests — never pack source, pack path,
     probe input or detailed output.
@@ -2369,6 +2401,13 @@ def _observer_from_args(args, *, require_author=True):
         state = ic._resolve_state(state_path)
         if ic.sha256_file(Path(args.profile)) != state.profile_sha256:
             raise ic.IdentityError("profile differs from pinned profile")
+    roster = load_roster(args.roster) if args.roster else None
+    if (roster and getattr(args, "models", None)
+            and (roster.blackbox_observer_enabled or getattr(args, "enabled", False))):
+        from tools.contest.cli import DEFAULT_PROVIDER, agents_from_models
+        provider = args.provider or ("openrouter" if roster.backend == "openrouter"
+                                     else DEFAULT_PROVIDER)
+        roster = replace(roster, agents=agents_from_models(args.models, provider=provider))
     inputs = ObserverInputs(
         target=target,
         state_path=state_path,
@@ -2378,7 +2417,7 @@ def _observer_from_args(args, *, require_author=True):
         isolation=isolation,
         contract=Path(args.contract).read_text(encoding="utf-8") if args.contract else "",
         log_path=Path(args.log) if args.log else None,
-        roster=load_roster(args.roster) if args.roster else None,
+        roster=roster,
         rework_budget=args.rework_budget,
     )
     if getattr(args, "collect_dir", None):
@@ -2388,20 +2427,6 @@ def _observer_from_args(args, *, require_author=True):
         parser = configparser.ConfigParser(interpolation=None)
         parser.read(args.collect_config, encoding="utf-8-sig")
         inputs.collect_config = parser
-    if inputs.roster is not None and getattr(args, "models", None):
-        try:
-            inputs.routes = routes_from_config(
-                inputs.roster, models=args.models, provider=args.provider,
-                variant=args.variant)
-        except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
-            inputs.routes = ()
-            inputs.route_error = str(exc)
-    elif inputs.roster is not None and getattr(args, "variant", None):
-        try:
-            inputs.routes = routes_from_config(inputs.roster, variant=args.variant)
-        except Exception as exc:  # noqa: BLE001
-            inputs.routes = ()
-            inputs.route_error = str(exc)
     return BlackBoxObserver(inputs, approval_store=None), target, state_path
 
 
@@ -2479,9 +2504,7 @@ def cmd_observer_start(args):
         if config is not None and observer.inputs.routes is None:
             try:
                 observer.inputs.routes = routes_from_config(
-                    config, models=getattr(args, "models", None),
-                    provider=getattr(args, "provider", None),
-                    variant=getattr(args, "variant", None))
+                    config, variant=getattr(args, "variant", None))
             except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
                 observer.inputs.routes = ()
                 observer._route_error = str(exc)
@@ -2553,6 +2576,8 @@ def cmd_observer_approve(args):
     if args.round is not None and args.round != state.round_no:
         raise ic.ApprovalError("approval round differs from the observed round")
     if state.packs:
+        if sum(map(bool, (args.all, args.pack_id, args.digest))) != 1:
+            raise ic.ApprovalError("select exactly one of --all, --pack-id or --digest")
         if args.all:
             targets = list(state.packs.items())
         elif args.pack_id:
@@ -2567,10 +2592,6 @@ def cmd_observer_approve(args):
             if not matches:
                 raise ic.ApprovalError("--digest does not match any observed pack")
             targets = matches
-        else:
-            matches = [(k, v) for k, v in state.packs.items()
-                       if v.get("digest") == state.pack_digest]
-            targets = matches or list(state.packs.items())[:1]
     else:
         if args.pack_id is not None or args.all:
             raise ic.ApprovalError("this observer has a single pack; use --digest")
@@ -2604,8 +2625,10 @@ def cmd_observer_approve(args):
         if state.packs:
             route = _route_from_value(entry.get("route"))
             author = ic.Identity(route.provider_id, route.base_url, route.model_id)
-            reviewer = review.reviewer or ic.Identity(
-                route.provider_id, route.base_url, route.model_id)
+            reviewer = review.reviewer
+            if (not reviewer or review.review_digest != entry["review_digest"]
+                    or review.acceptance_map_sha256 != state.acceptance_map_sha256):
+                raise ic.ApprovalError("peer review changed since observation")
             routes = []
             seen = set()
             for other in state.packs.values():
@@ -2613,7 +2636,7 @@ def cmd_observer_approve(args):
                 if candidate.key not in seen:
                     seen.add(candidate.key)
                     routes.append(candidate)
-            entrants = tuple(ic.Identity("entrant", r.base_url, r.model_id) for r in routes)
+            entrants = tuple(ic.Identity(r.provider_id, r.base_url, r.model_id) for r in routes)
             if not entrants or any(not all(i.key) for i in (*entrants, author, reviewer, approver)):
                 raise ic.IdentityError("approval requires resolved author, reviewer and entrant endpoints")
         else:
@@ -2672,16 +2695,8 @@ def cmd_observer_approve(args):
             else:
                 ic.write_approval(path, approval)
         approved.append(digest)
-    if state.packs:
-        first = next(iter(state.packs.values()))
-        approval = ic.read_approval(Path(first["path"]) / ic.APPROVAL_FILE)
-        state.pack_digest = first["digest"]
-        state.pack_path = first["path"]
-        state.approval_digest = approval.pinned_digest()
-        state.approver = approval.approver.canonical
-        state.approved_at = approval.approved_at
-        state.reviewer = ic.read_review(Path(first["path"]) / ic.REVIEW_FILE).reviewer.canonical
-        _save()
+    # The observer owns the journal. Each file is independently durable,
+    # including when a later pack is approved before the first one.
     if args.json:
         print(ic.canonical_json({"ok": True, "approval_digests": approved,
                                  "pack_digest": state.pack_digest}))

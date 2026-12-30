@@ -663,6 +663,16 @@ def reset_clone(repo, rounds_dir, round_no: int, agent: str, base_sha: str,
 
     _disable_push(path)
     _copy_hooks_path(repo_path, path)
+    # Local clones do not inherit repo-local Git identity. A worker with
+    # no global identity can edit and stage files but cannot commit them.
+    # Preserve configured identities and keep personal host data out of
+    # fresh clones. The deadline committer has its own reserved identity.
+    if _git(path, ["var", "GIT_AUTHOR_IDENT"], check=False).returncode or \
+            _git(path, ["var", "GIT_COMMITTER_IDENT"], check=False).returncode:
+        for key, fallback in (("user.name", "Contest agent"),
+                              ("user.email", "agent@contest.invalid")):
+            if _git(path, ["config", "--get", key], check=False).returncode == 1:
+                _git(path, ["config", "--local", key, fallback])
     _git(path, ["clean", "-fdx", "-e", "runs/"])
     _empty_runs_dir(path, agent)
 
