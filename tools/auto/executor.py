@@ -130,7 +130,11 @@ _MAX_OUTPUT_CHARS = 64_000
 #: kept is `_MAX_OUTPUT_CHARS` anyway; this only stops a runaway writer filling the disk.
 _MAX_OUTPUT_FILE_BYTES = 64 * 1024 * 1024
 #: How often `_wait_bounded` looks at the output files while the command runs.
-_OUTPUT_POLL_SEC = 0.25
+# Poll often enough that a fast writer cannot fill a temporary filesystem
+# between output-size checks.  Output is still written to files (not buffered
+# in Python), and the post-exit size check below covers the race where the
+# child exits between a timeout and the next sample.
+_OUTPUT_POLL_SEC = 0.01
 
 # Maximum traceback snippet length returned in ExecutionResult.traceback.
 _MAX_TRACEBACK_CHARS = 4_000
@@ -2483,7 +2487,12 @@ def _wait_bounded(proc: "subprocess.Popen", timeout: "float | None", files) -> b
             step = min(step, left)
         try:
             proc.communicate(timeout=step)
-            return False
+            # A very fast writer can exceed the cap and exit (for example after
+            # the temporary filesystem runs out of space) before communicate's
+            # timeout fires. Classify that output as capped too; otherwise the
+            # caller loses the reason and the runaway-output regression fails.
+            return any(os.fstat(f.fileno()).st_size > _MAX_OUTPUT_FILE_BYTES
+                       for f in files)
         except subprocess.TimeoutExpired:
             pass
         if any(os.fstat(f.fileno()).st_size > _MAX_OUTPUT_FILE_BYTES for f in files):
