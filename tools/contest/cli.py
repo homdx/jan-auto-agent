@@ -1886,7 +1886,8 @@ def _start_server(config: ContestConfig, out_dir: Path, env: dict | None = None)
     unisolated entrant server.  The operator sets `server = spawn` (or runs the
     server in a verified runtime) to get the built-in boundary.
     """
-    if os.environ.get("CONTEST_ISOLATION_SANDBOX") and config.server != "spawn":
+    if config.server != "spawn" and ((env or {}).get("CONTEST_ISOLATION_SANDBOX")
+                                     or os.environ.get("CONTEST_ISOLATION_SANDBOX")):
         raise KiloServerError(
             "isolation refusal: an attached kilo serve cannot be verified in the "
             "contestant boundary; set server = spawn so the real server is launched "
@@ -2467,30 +2468,35 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     _roster_ini_path = str(_roster_path(repo, args.roster))
     # WORKFLOW-5: early disposable preflight before intake can contact providers.
-    # It measures the real boundary against the target as the candidate and the
-    # observer's private directory, and refuses before any session or provider
-    # call when the built-in runtime cannot establish the boundary.
     isolation_private = (getattr(args, "isolation_private_dir", None)
                          or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR") or None)
     if isolation_private:
+        from tools.contest.isolation import SandboxIsolationPolicy, check_paths
+        if config.backend != "kilo" or config.server != "spawn" or config.workspace_kind != "clone":
+            print("intake: isolated rounds require backend = kilo, server = spawn "
+                  "and workspace_kind = clone", file=sys.stderr)
+            return EXIT_FAILED
         try:
-            from tools.contest.isolation import (BlackboxIsolationError,
-                                                SandboxIsolationPolicy)
-            _early_policy = SandboxIsolationPolicy()
-            if not _early_policy.runtime_supported():
-                print(f"intake: {_early_policy.unsupported_reason()}", file=sys.stderr)
+            # The output path may not exist yet. Check planned overlaps without
+            # mounting the host project or creating round artifacts in dry-run.
+            isolation_private = Path(isolation_private).resolve()
+            planned = [repo, out_dir]
+            if resume:
+                planned.extend(Path(run.workspace.path) for run in resume.agents)
+            ok, _ = check_paths(isolation_private, planned)
+            if not ok:
+                print("intake: isolation refusal: overlapping paths", file=sys.stderr)
                 return EXIT_FAILED
-            _early = _early_policy.prove_candidate_denied(
-                isolation_private, [repo], writable_paths=[repo, out_dir])
-            if not _early.ok:
-                print(f"intake: isolation refusal before intake: {_early.reason}",
+            policy = SandboxIsolationPolicy.discover()
+            with tempfile.TemporaryDirectory(prefix="contest-preflight-") as scratch:
+                (Path(scratch) / "visible.txt").write_text("candidate", encoding="utf-8")
+                proof = policy.prove_candidate_denied(isolation_private, [scratch])
+            if not proof.ok:
+                print(f"intake: isolation refusal before intake: {proof.reason}",
                       file=sys.stderr)
                 return EXIT_FAILED
-        except BlackboxIsolationError as exc:
-            print(f"intake: isolation refusal before intake: {exc}", file=sys.stderr)
-            return EXIT_FAILED
-        except Exception as exc:  # noqa: BLE001 — a broken preflight is a refusal
-            print(f"intake: isolation preflight failed: {exc}", file=sys.stderr)
+        except Exception as exc:
+            print(f"intake: isolation preflight failed ({type(exc).__name__})", file=sys.stderr)
             return EXIT_FAILED
     result = intake(repo, tasks_dir, args.ticket, args.base, config,
                     argv=getattr(args, "argv", None),
@@ -2553,10 +2559,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # operator), prove the boundary before the first contestant session and run
     # the real Kilo server inside the same measured boundary.  The built-in
     # measures; a missing runtime or a changed mount refuses the round.
-    isolation_private = (getattr(args, "isolation_private_dir", None)
-                         or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR") or None)
     if isolation_private:
-        os.environ["CONTEST_ISOLATION_SANDBOX"] = json.dumps({
+        # Keep the launch request local to the entrant server. The concurrent
+        # observer and later rounds in this REPL must never inherit it.
+        env["CONTEST_ISOLATION_SANDBOX"] = json.dumps({
             "private": str(isolation_private),
             "workspaces": [str(ws.path) for ws in workspaces],
             "base_dir": str(out_dir),
@@ -2692,7 +2698,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         prior, leg = state, leg + 1
 
     patches = export_patches(state, workspaces, final_out)
-    os.environ.pop("CONTEST_ISOLATION_SANDBOX", None)
     # Writes the two files that make the output folder the input of contest-bench (KC-7).
     exports_written: list = []
     try:

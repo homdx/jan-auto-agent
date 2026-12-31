@@ -555,7 +555,9 @@ class KiloServer:
         # the real Kilo server is launched in the same measured boundary as the
         # canary probe.  A failed measurement refuses the round instead of
         # starting an unisolated server.
-        spec = os.environ.get("CONTEST_ISOLATION_SANDBOX")
+        env = dict(env or {})
+        spec = env.pop("CONTEST_ISOLATION_SANDBOX", None) or os.environ.get(
+            "CONTEST_ISOLATION_SANDBOX")
         if spec:
             try:
                 data = json.loads(spec)
@@ -568,8 +570,11 @@ class KiloServer:
                 log_file.close()
                 raise KiloServerError(
                     f"isolation refusal before starting kilo serve: {exc}") from exc
+            command[0] = os.path.realpath(binary)
             command = prefix + command
-            child_env = {**os.environ, **(env or {}), **updates}
+            child_env = {**os.environ, **updates}
+            for key in ("CONTEST_ISOLATION_SANDBOX", "CONTEST_ISOLATION_PRIVATE_DIR"):
+                child_env.pop(key, None)
         elif env:
             child_env = {**os.environ, **env}
         try:

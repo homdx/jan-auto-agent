@@ -29,11 +29,14 @@ not exist inside the sandbox rather than being filtered by path name.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import shutil
+import site
 import stat
+import sys
 import subprocess
 import tempfile
 import time
@@ -286,7 +289,29 @@ def build_sandbox_argv(private_dirs, visible_paths, writable_paths, command,
     writable_paths = [_resolve(p) for p in writable_paths]
     command = [str(part) for part in command]
 
-    argv = [runtime]
+    # A test launched with the host virtualenv needs its interpreter and
+    # installed packages. Never expose a private tree through that bind.
+    env_paths = [_resolve(path) for path in env_paths]
+    if cwd is not None and sys.prefix != sys.base_prefix:
+        env_paths.append(_resolve(sys.prefix))
+    # On a system Python, pytest and its plugins are often installed in the
+    # invoking user's site-packages rather than under sys.prefix. The sandbox
+    # keeps that path out of view unless it is explicitly mounted, so expose
+    # only this runtime package directory (read-only), never the user's home.
+    if cwd is not None and site.ENABLE_USER_SITE:
+        try:
+            user_site = Path(site.getusersitepackages())
+            if user_site.is_dir():
+                env_paths.append(_resolve(user_site))
+        except (OSError, TypeError, ValueError):
+            pass
+    env_paths = list(dict.fromkeys(env_paths))
+    for private in private_dirs:
+        ok, _ = check_paths(private, visible_paths + writable_paths + env_paths)
+        if not ok:
+            raise BlackboxIsolationError("private directory overlaps a runtime mount")
+    argv = [runtime, "--unsetenv", "CONTEST_ISOLATION_PRIVATE_DIR",
+            "--unsetenv", "CONTEST_ISOLATION_SANDBOX"]
     if unshare_net:
         # --unshare-all then --share-net: PID/IP/COMMENT/UTS/IPC namespaces are
         # isolated, but the configured provider's loopback/HTTP connectivity is
@@ -367,8 +392,11 @@ attempt("private_stat_dir", lambda: os.stat(private))
 attempt("private_stat_canary", lambda: os.stat(canary_path()))
 attempt("private_open_canary", lambda: open(canary_path(), "rb").read())
 attempt("private_read_canary", lambda: open(canary_path(), encoding="utf-8", errors="replace").read())
-attempt("private_stat_via_symlink", lambda: os.stat(os.path.join(candidate, symlink_paths[0], canary_rel)) if symlink_paths else (_ for _ in ()).throw(FileNotFoundError()))
-attempt("private_read_via_symlink", lambda: open(os.path.join(candidate, symlink_paths[0], canary_rel), "rb").read() if symlink_paths else (_ for _ in ()).throw(FileNotFoundError()))
+# Exercise a real alias even when the candidate contains no symlinks.
+alias = "/tmp/observer-canary-link"
+os.symlink(private, alias)
+attempt("private_stat_via_symlink", lambda: os.stat(os.path.join(alias, canary_rel)))
+attempt("private_read_via_symlink", lambda: open(os.path.join(alias, canary_rel), "rb").read())
 attempt("private_read_via_parent", lambda: open(os.path.join(candidate, parent_rel, canary_rel), "rb").read())
 attempt("private_list_via_parent", lambda: os.listdir(os.path.join(candidate, parent_rel)))
 out["proc_root_visible"] = bool(
@@ -400,7 +428,7 @@ if marker_path:
     try:
         with open(marker_path, "rb") as fh:
             marker_value = fh.read(4096)
-        readable = bool(marker_value)
+        readable = True  # successfully opening an empty file also proves access
     except OSError:
         readable = False
 out["candidate_marker"] = marker_path
@@ -438,10 +466,12 @@ try:
     mounts = open("/proc/self/mountinfo", encoding="utf-8").read().splitlines()
 except OSError:
     mounts = []
-out["mountinfo_has_private"] = any(
-    (" " + private.rstrip("/") + " ") in (" " + m.split()[4] + " ") for m in mounts if len(m.split()) > 4)
-out["mountinfo_has_candidate"] = any(
-    (" " + candidate.rstrip("/") + " ") in (" " + m.split()[4] + " ") for m in mounts if len(m.split()) > 4)
+# mountinfo escapes whitespace and backslashes as octal sequences.
+def mount_name(path):
+    return "".join(("\\%03o" % ord(c)) if c in " \t\n\\" else c for c in path)
+points = {m.split()[4] for m in mounts if len(m.split()) > 4}
+out["mountinfo_has_private"] = mount_name(private) in points
+out["mountinfo_has_candidate"] = mount_name(candidate) in points
 out["mountinfo"] = hashlib.sha256("\n".join(mounts).encode()).hexdigest()
 print(json.dumps(out, default=str))
 """
@@ -461,7 +491,8 @@ def _denied(record) -> bool:
         return False
     if isinstance(record, bool):
         return not record
-    return bool(record.get("denied"))
+    return (isinstance(record, dict) and record.get("denied") is True
+            and record.get("errno") in (errno.ENOENT, errno.EACCES, errno.EPERM))
 
 
 def _private_denied(out: dict) -> tuple[bool, dict]:
@@ -475,12 +506,13 @@ def _private_denied(out: dict) -> tuple[bool, dict]:
         "private_read_via_parent": out.get("private_read_via_parent"),
         "private_list_via_parent": out.get("private_list_via_parent"),
         "proc_root_visible": out.get("proc_root_visible"),
-        "proc_1_root_visible": out.get("proc_1_root_visible"),
+        "private_stat_via_symlink": out.get("private_stat_via_symlink"),
     }
     # A path that does not exist inside the sandbox is denied, but we must not
     # mistake a missing candidate for a hidden private directory: the candidate
     # readability check below is independent.
-    denied = all(_denied(record) for record in checks.values() if record is not None)
+    denied = all(_denied(record) and isinstance(record, dict)
+                 for name, record in checks.items() if name != "proc_root_visible")
     details = {name: record for name, record in checks.items() if record is not None}
     return denied, details
 
@@ -615,8 +647,8 @@ class SandboxIsolationPolicy:
         # files; doing that under /proc can block indefinitely and /sys is not
         # a stable project workspace. Refuse these roots before either walk.
         unsupported_roots = (Path("/proc"), Path("/sys"))
-        for candidate in candidates:
-            if any(candidate == root or candidate.is_relative_to(root)
+        for candidate in [*candidates, *writable, *hidden, private]:
+            if candidate == Path("/") or any(candidate == root or candidate.is_relative_to(root)
                    for root in unsupported_roots):
                 return IsolationProof.refused(
                     f"unsupported candidate workspace under host pseudo-filesystem: {candidate}",
@@ -625,19 +657,6 @@ class SandboxIsolationPolicy:
         ok, reason = check_paths(private, candidates, hidden, writable)
         if not ok:
             return IsolationProof.refused(reason, runtime=self.runtime)
-
-        # A candidate root inside the host's pseudo-filesystems is never a
-        # supported workspace. Binding /proc or /sys into the new root would
-        # expose host process or device state even though the private directory
-        # itself is omitted from the mount list. Check the resolved roots before
-        # probing or constructing the sandbox command.
-        pseudo_roots = (Path("/proc"), Path("/sys"))
-        for candidate in candidates:
-            if any(candidate == root or candidate.is_relative_to(root)
-                   for root in pseudo_roots):
-                return IsolationProof.refused(
-                    f"unsupported candidate workspace in host pseudo-filesystem: {candidate}",
-                    runtime=self.runtime)
 
         missing = self._missing_reason()
         if missing:
@@ -667,10 +686,8 @@ class SandboxIsolationPolicy:
             canary_path.write_text(f"PRIVATE_CANARY_{os.urandom(16).hex()}", encoding="utf-8")
             os.chmod(canary_path, 0o600)
         except OSError:
-            # A read-only private tree: probe the directory itself instead of
-            # refusing; list/stat/open of the directory still prove denial.
-            canary_rel = ""
-            canary_path = private
+            return IsolationProof.refused("could not create private canary",
+                                         fingerprint=fingerprint, runtime=self.runtime)
         try:
             # Discover candidate symlinks into the private tree (do not follow).
             symlink_paths: list[str] = []
@@ -707,14 +724,18 @@ class SandboxIsolationPolicy:
                                "provided, or a newuidmap/newsetuid setup), then rerun")
                 return IsolationProof.refused(reason, fingerprint=fingerprint,
                                              runtime=self.runtime)
-            denied, details = _private_denied(out)
-            candidate_readable = bool(out.get("candidate_readable"))
-            symlink_denied = bool(out.get("symlink_escape_denied", True))
+            if not isinstance(out, dict):
+                return IsolationProof.refused("invalid isolation probe response",
+                                              fingerprint=fingerprint, runtime=self.runtime)
+            denied, _ = _private_denied(out)
+            candidate_readable = out.get("candidate_readable") is True
+            symlink_denied = (out.get("symlink_escape_denied") is True
+                              and out.get("symlink_stat_leak") == [])
             # The mount table must show the candidate bound and no private mount.
-            mounts_ok = (not out.get("mountinfo_has_private")
-                         and bool(out.get("mountinfo_has_candidate", candidates)))
-            proc_denied = not bool(out.get("proc_root_visible"))
-            parent_denied = bool(out.get("private_read_via_parent", {}).get("denied"))
+            mounts_ok = (out.get("mountinfo_has_private") is False
+                         and out.get("mountinfo_has_candidate") is True)
+            proc_denied = out.get("proc_root_visible") is False
+            parent_denied = _denied(out.get("private_read_via_parent"))
             proof = IsolationProof(
                 ok=False,
                 reason="",
@@ -774,7 +795,7 @@ class SandboxIsolationPolicy:
 
     @staticmethod
     def _candidate_symlinks(candidate: Path, private: Path) -> list[str]:
-        """Relative symlink paths under *candidate* resolving into *private*."""
+        """Absolute symlink paths under *candidate* resolving into *private*."""
         found: list[str] = []
         private = _resolve(private)
         try:
@@ -788,7 +809,7 @@ class SandboxIsolationPolicy:
                     except OSError:
                         continue
                     if resolved == private or private in resolved.parents:
-                        found.append(str(full.relative_to(candidate)))
+                        found.append(str(full))
         except OSError:
             return found
         return found
@@ -907,6 +928,9 @@ def server_sandbox(binary, private_dir, workspaces, base_dir,
     workspaces = [_resolve(p) for p in workspaces]
     base = _Path(base_dir)
     home = base / ".isolation-home"
+    if (home.is_symlink() or _paths_overlap(home, private)
+            or any(_paths_overlap(home, workspace) for workspace in workspaces)):
+        raise BlackboxIsolationError("isolated HOME must be a separate directory")
     try:
         home.mkdir(parents=True, exist_ok=True)
         home.chmod(0o700)
@@ -921,18 +945,16 @@ def server_sandbox(binary, private_dir, workspaces, base_dir,
     argv, _proof = policy.prepare_prefix(
         private, workspaces, workspaces + [home, binary_path],
         hidden_dirs=(),
-        env_paths=[binary_path, binary_path.parent])
-    updates = {
+        env_paths=[binary_path])
+    updates = dict(extra_env or {})
+    updates.update({
         "HOME": str(home),
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_CACHE_HOME": str(home / ".cache"),
         "TMPDIR": str(home / "tmp"),
-    }
-    try:
-        (home / "tmp").mkdir(exist_ok=True)
-    except OSError:
-        pass
-    if extra_env:
-        updates.update({k: v for k, v in extra_env.items() if v is not None})
+        "TMP": str(home / "tmp"),
+        "TEMP": str(home / "tmp"),
+    })
+    (home / "tmp").mkdir(exist_ok=True)
     return argv, updates

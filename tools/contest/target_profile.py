@@ -713,9 +713,9 @@ def run_profile_tests(cwd, profile: TargetProfile, *, budget_sec: float | None =
     # Keep target commands argv-based and only hand commands that are actually
     # pytest to that bridge; arbitrary profile commands stay shell-free/local.
     if sandbox is not None and private_dir is not None:
-        argv = list(sandbox.build_argv([private_dir], [root], [root], argv,
+        isolated = list(sandbox.build_argv([private_dir], [root], [root], argv,
                                       hidden_dirs=tuple(hidden_dirs), cwd=root))
-        result = run_command(argv, root, budget_sec=budget, timeout_sec=None)
+        result = run_command(isolated, root, budget_sec=budget, timeout_sec=None)
     elif pytest_runner is not None and invokes_pytest(argv):
         result = pytest_runner(argv, cwd=cwd, budget_sec=budget)
     else:

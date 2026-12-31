@@ -772,3 +772,17 @@ namespaces, path overlap and changed mounts are named refusals that stop before
 the first contestant session — never an unisolated fallback. `--isolation-check`
 remains an explicit custom-runtime override for the observer, but the runner
 requires a `SandboxIsolationPolicy` and measures the boundary itself.
+
+For the built-in boundary use `backend = kilo`, `server = spawn` and
+`workspace_kind = clone`. A linked worktree needs its host Git common
+directory, which is outside the mounted checkout. An attached server cannot
+be measured by this launcher. These configurations are refused before live
+intake when isolation is required.
+
+For direct runs set `CONTEST_ISOLATION_PRIVATE_DIR` to an existing private
+directory outside the target, workspaces and output. Workflow supplies the
+private revision directory for required public behavior, including rework.
+The entrant server has a separate HOME and temporary directory. Host Kilo
+login files are outside it. Check provider access with an isolated test
+session before a paid round. The filesystem canary does not test provider
+connectivity or restrict network destinations.

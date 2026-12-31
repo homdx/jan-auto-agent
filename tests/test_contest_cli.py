@@ -3639,3 +3639,26 @@ def test_a_ticket_without_a_size_line_runs_one_leg_as_today(
     assert not (out.parent / f"{ROUND:02d}.1").exists()
     data = json.loads((out / "state.json").read_text(encoding="utf-8"))
     assert set(data) == {"round_no", "ticket", "base_sha", "started_at", "agents"}
+
+
+def test_failed_isolated_server_never_exports_launch_spec(sandbox, tmp_path, monkeypatch):
+    from tools.contest.isolation import SandboxIsolationPolicy
+    if not SandboxIsolationPolicy().runtime_supported():
+        pytest.skip("bubblewrap unavailable")
+    private = tmp_path / "observer"
+    private.mkdir()
+    monkeypatch.setenv("CONTEST_ISOLATION_PRIVATE_DIR", str(private))
+    monkeypatch.delenv("CONTEST_ISOLATION_SANDBOX", raising=False)
+    seen = []
+
+    def refuse(config, out_dir, env, workspaces):
+        seen.append(env.get("CONTEST_ISOLATION_SANDBOX"))
+        raise OSError("fixture: startup failed")
+
+    monkeypatch.setattr(cli, "_make_backends", refuse)
+    with FakeKiloServer(SCENARIO_ONE_READY) as fake:
+        monkeypatch.setattr(cli.KiloServer, "spawn",
+                            staticmethod(lambda *a, **k: KiloServer.attach(fake.url)))
+        assert cli.main(["run", "--ticket", "1", "--no-gate", "--no-tests"]) != 0
+    assert len(seen) == 1 and json.loads(seen[0])["private"] == str(private)
+    assert "CONTEST_ISOLATION_SANDBOX" not in os.environ

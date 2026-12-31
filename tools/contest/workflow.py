@@ -1755,7 +1755,7 @@ def _run_argv(self: "WorkflowDriver", state: WorkflowState, *, resume: bool) -> 
     return argv
 
 
-def _invoke_runner(self: "WorkflowDriver", argv: list[str], *, rework=None) -> int:
+def _invoke_runner(self: "WorkflowDriver", argv: list[str], *, rework=None, state=None) -> int:
     """Call the injected contest runner, or production `cmd_run` from the host."""
     from tools.contest import cli
     if self.contest_runner is None:
@@ -1765,6 +1765,11 @@ def _invoke_runner(self: "WorkflowDriver", argv: list[str], *, rework=None) -> i
         namespace._workflow_run = True
         namespace._workflow_launch = getattr(self, "_capture_launch", None)
         namespace._workflow_rework = rework
+        if (state and self.observer_dir and not self.observer_runner
+                and state.model_review.get("public_behavior") == "required"):
+            private = _private_dir(self, state)
+            private.mkdir(mode=0o700, parents=True, exist_ok=True)
+            namespace.isolation_private_dir = private
         namespace._draft_profile_sha256 = _profile_for(self, self.target, namespace.base).sha256
         previous = os.getcwd()
         # The host checkout owns agents.ini and the executor config.
@@ -2213,7 +2218,7 @@ def _rework_pending(driver, state, current, private):
                         "old_sha": request["old_sha"], "at": now_utc()}
         driver._save(state)
         code = driver._invoke_runner(driver._run_argv(state, resume=True),
-                                     rework=(request, pinned))
+                                     rework=(request, pinned), state=state)
         updated = _checked_round(driver, state, Path(state.contest["output"]))
         if code or not updated:
             raise WorkflowError("targeted rework could not be reconciled")
@@ -2228,9 +2233,9 @@ def _dispatch_watching(driver, state, out, argv):
     """Start private authorship on first READY while the contest still runs."""
     import threading
 
-    if (driver.observer_runner or not driver.observer_dir or not driver.isolation_check
+    if (driver.observer_runner or not driver.observer_dir
             or not driver.contract or state.model_review.get("public_behavior") != "required"):
-        return driver._invoke_runner(argv)
+        return driver._invoke_runner(argv, state=state)
     done = threading.Event()
 
     def watch():
@@ -2248,7 +2253,7 @@ def _dispatch_watching(driver, state, out, argv):
     thread = threading.Thread(target=watch, name="workflow-observer", daemon=True)
     thread.start()
     try:
-        return driver._invoke_runner(argv)
+        return driver._invoke_runner(argv, state=state)
     finally:
         done.set()
         thread.join(timeout=driver.observer_budget)

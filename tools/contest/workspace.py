@@ -58,6 +58,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -1031,7 +1032,7 @@ def _stage_collect_snapshot(repo: Path, ws: Workspace) -> bool:
     """
     source = repo / _COLLECT_DIR
     manifest_path = source / _COLLECT_MANIFEST
-    if source.is_symlink() or not manifest_path.is_file():
+    if source.is_symlink() or manifest_path.is_symlink() or not manifest_path.is_file():
         return False
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1054,9 +1055,17 @@ def _stage_collect_snapshot(repo: Path, ws: Workspace) -> bool:
         def ignore_links(directory, names):
             return [name for name in names if (Path(directory) / name).is_symlink()]
 
-        shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=False,
-                        ignore=ignore_links)
-    except OSError as exc:
+        # Do not merge a host snapshot into a tracked or locally modified
+        # directory, or follow a destination link outside the checkout.
+        if destination.is_symlink() or destination.exists():
+            raise WorkspaceError(f"refusing to overwrite existing Collect data for {ws.agent}")
+        with tempfile.TemporaryDirectory(dir=ws.path, prefix=".stage-collect-") as tmp:
+            staged = Path(tmp) / "snapshot"
+            shutil.copytree(source, staged, ignore=ignore_links)
+            if json.loads((staged / _COLLECT_MANIFEST).read_text(encoding="utf-8")) != manifest:
+                raise WorkspaceError("Collect manifest changed during staging")
+            staged.rename(destination)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise WorkspaceError(
             f"could not stage the pinned collect snapshot for {ws.agent} at {destination}: {exc}"
         ) from exc

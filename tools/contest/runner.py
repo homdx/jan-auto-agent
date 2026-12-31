@@ -6753,10 +6753,6 @@ def _isolation_preflight(config, private_dir, isolation_policy, workspaces,
         or getattr(config, "observer_private_dir", None)
     if private is None:
         return None, None, ()
-    policy = isolation_policy
-    if policy is None:
-        policy = getattr(config, "isolation_policy", None) \
-            or getattr(config, "sandbox_policy", None)
     from tools.contest.isolation import (BlackboxIsolationError,
                                         SandboxIsolationPolicy)
     policy = isolation_policy
@@ -6779,7 +6775,7 @@ def _isolation_preflight(config, private_dir, isolation_policy, workspaces,
         raise BlackboxIsolationError(f"isolation proof raised: {exc}") from exc
     if not proof.ok:
         raise BlackboxIsolationError(proof.reason)
-    return policy, private, (private,)
+    return policy, private, ()
 
 
 def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces: list, *,

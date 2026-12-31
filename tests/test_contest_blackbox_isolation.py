@@ -420,3 +420,128 @@ def test_host_pseudo_filesystem_candidate_refuses_before_tree_walk(candidate, tm
 
     assert not proof.ok
     assert "unsupported candidate workspace under host pseudo-filesystem" in proof.reason
+
+
+def _isolated_cli(tmp_path, monkeypatch):
+    from tests.test_contest_cli import _target_sandbox
+    host, repo = _target_sandbox(tmp_path)
+    monkeypatch.chdir(host)
+    private = tmp_path / "observer"
+    private.mkdir()
+    monkeypatch.setenv("CONTEST_ISOLATION_PRIVATE_DIR", str(private))
+    monkeypatch.delenv("CONTEST_ISOLATION_SANDBOX", raising=False)
+    monkeypatch.setenv("CONTEST_GATE_API_KEY", "offline")
+    out = tmp_path / "new-output"
+    return ["run", "--ticket", "1", "--target", str(repo), "--roster",
+            str(host / "contest.ini"), "--no-tests", "--no-gate", "--out", str(out)], out
+
+
+def test_isolated_dry_run_does_not_need_existing_output(tmp_path, monkeypatch, capsys):
+    from tools.contest import cli
+    if not SandboxIsolationPolicy().runtime_supported():
+        pytest.skip("bubblewrap unavailable")
+    args, out = _isolated_cli(tmp_path, monkeypatch)
+    assert cli.main(args + ["--dry-run"]) == 0, capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_isolated_attach_is_rejected_before_provider_intake(tmp_path, monkeypatch, capsys):
+    from tools.contest import cli
+    args, out = _isolated_cli(tmp_path, monkeypatch)
+    out.mkdir()
+    roster = Path("contest.ini")
+    roster.write_text(roster.read_text().replace("server = spawn", "server = http://localhost:12345"))
+    monkeypatch.setattr(cli, "intake", lambda *a, **k: pytest.fail("live intake reached"))
+    assert cli.main(args) != 0
+    assert "server = spawn" in capsys.readouterr().err
+
+
+def test_isolated_harvest_uses_active_python(tmp_path, monkeypatch):
+    from tools.contest.gates import run_tests_detail
+    policy = SandboxIsolationPolicy.discover()
+    if not policy.runtime_supported():
+        pytest.skip("bubblewrap unavailable")
+    private, candidate = _refusal_fixtures(tmp_path)
+    monkeypatch.setenv("CONTEST_ISOLATION_PRIVATE_DIR", str(private))
+    (candidate / "tests").mkdir()
+    (candidate / "tests/test_visible.py").write_text(
+        "import os\ndef test_visible():\n"
+        "    assert 'CONTEST_ISOLATION_PRIVATE_DIR' not in os.environ\n")
+    summary, tail = run_tests_detail(candidate, sandbox=policy, private_dir=private)
+    assert "tests:PASS" in summary, (summary, tail)
+
+
+def test_sandboxed_profile_empty_pytest_is_not_a_test_failure(tmp_path):
+    from tools.contest.target_profile import TargetProfile, run_profile_tests
+    policy = SandboxIsolationPolicy.discover()
+    if not policy.runtime_supported():
+        pytest.skip("bubblewrap unavailable")
+    private, candidate = _refusal_fixtures(tmp_path)
+    (candidate / "tests").mkdir()
+    profile = TargetProfile(
+        version=1, test_roots=("tests",), cross_mode="pytest",
+        full_test_command=("python3", "-m", "pytest", "{test_roots}"),
+        selected_test_command=("python3", "-m", "pytest", "{test_files}"))
+    result = run_profile_tests(candidate, profile, sandbox=policy, private_dir=private)
+    assert result.exit_code == 5, result.stderr
+    assert result.status == "NOT RUN"
+
+
+def test_workflow_binds_private_revision_to_contest_and_rework(tmp_path, monkeypatch):
+    from tools.contest import cli, workflow as wf
+    from tests.test_contest_workflow import make_target
+    repo, base = make_target(tmp_path)
+    driver = wf.WorkflowDriver(target=repo, observer_dir=tmp_path / "observer")
+    state = wf.WorkflowState(workflow_id="w", target=str(repo), ticket_number=1,
+                             ticket_commit_sha=base, model_review={"public_behavior": "required"})
+    seen = []
+    monkeypatch.setattr(cli, "cmd_run", lambda args: seen.append(args) or 0)
+    for rework in (None, ({"agent": "c1"}, "approved")):
+        driver._invoke_runner(driver._run_argv(state, resume=bool(rework)), state=state,
+                              rework=rework)
+    assert all(ns.isolation_private_dir == wf._private_dir(driver, state) for ns in seen)
+    assert seen[0].isolation_private_dir.is_dir()
+
+
+def test_server_home_and_temp_override_unmounted_host_paths(tmp_path):
+    from tools.contest.isolation import server_sandbox
+    if not SandboxIsolationPolicy().runtime_supported():
+        pytest.skip("bubblewrap unavailable")
+    private, candidate = _refusal_fixtures(tmp_path)
+    binary = tmp_path / "kilo"
+    binary.write_text("fixture")
+    _, updates = server_sandbox(binary, private, [candidate], tmp_path / "out",
+                                extra_env={"TMPDIR": "/host/tmp", "HOME": "/host/home"})
+    home = tmp_path / "out/.isolation-home"
+    assert Path(updates["HOME"]) == home
+    assert all(Path(updates[k]) == home / "tmp" for k in ("TMP", "TEMP", "TMPDIR"))
+
+
+def test_workspace_with_spaces_and_empty_first_file_is_readable(tmp_path):
+    private, candidate = _refusal_fixtures(tmp_path)
+    policy = SandboxIsolationPolicy.discover()
+    if not policy.runtime_supported():
+        pytest.skip("bubblewrap unavailable")
+    candidate = candidate.rename(tmp_path / "workspace with spaces")
+    (candidate / ".empty").touch()
+    proof = policy.prove_candidate_denied(private, [candidate])
+    assert proof.ok, proof.reason
+
+
+def test_incomplete_measurement_is_never_an_isolation_proof(tmp_path, monkeypatch):
+    private, candidate = _refusal_fixtures(tmp_path)
+    policy = SandboxIsolationPolicy.discover()
+    monkeypatch.setattr(policy, "_run_probe", lambda argv: ({
+        "private_read_via_parent": {"denied": True},
+        "candidate_readable": True,
+    }, ""))
+    assert not policy.prove_candidate_denied(private, [candidate]).ok
+
+
+def test_isolated_home_overlap_refused_before_directory_creation(tmp_path, monkeypatch):
+    from tools.contest.isolation import server_sandbox
+    monkeypatch.setattr(SandboxIsolationPolicy, "runtime_supported", lambda self: True)
+    private, candidate = _refusal_fixtures(tmp_path)
+    with pytest.raises(BlackboxIsolationError, match="HOME"):
+        server_sandbox("kilo", private, [candidate], private)
+    assert not (private / ".isolation-home").exists()

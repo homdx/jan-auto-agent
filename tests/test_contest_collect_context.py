@@ -81,3 +81,15 @@ def test_dirty_or_wrong_base_collect_snapshot_is_not_staged(tmp_path):
         prompt = round_prompt("writer", repo / "epic-tasks/334-test.md",
                               workspace.base_sha, repo=workspace.path)
         assert "Project structure context is available" not in prompt
+
+
+def test_collect_does_not_merge_into_existing_checkout_data(tmp_path):
+    from tools.contest.workspace import _stage_collect_snapshot, WorkspaceError
+    import pytest
+    repo, _ = _repo_with_collect(tmp_path)
+    (ws,) = prepare_round(repo, _config(tmp_path), 334, "HEAD", force=True)
+    artifact = ws.path / ".collect/ARCHITECTURE.md"
+    artifact.write_text("local changes")
+    with pytest.raises(WorkspaceError):
+        _stage_collect_snapshot(repo, ws)
+    assert artifact.read_text() == "local changes"
