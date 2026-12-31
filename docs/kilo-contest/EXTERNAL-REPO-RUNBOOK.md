@@ -750,3 +750,25 @@ Pack approvals and targeted rework are processed after the runner returns.
 Use status to inspect progress, then resume until the next approval or report. Repeated
 resume with unchanged inputs is idempotent and does not alter candidate
 worktrees or tracked target files.
+
+### Black-box isolation (WORKFLOW-5)
+
+`tools/contest/isolation.py` owns the built-in Linux boundary. The observer
+refuses hidden execution until `SandboxIsolationPolicy.discover()` measures a
+fresh random canary inside the same bubblewrap mount builder used for real
+contestant execution. A private directory is not bound at all, so it does not
+exist inside the sandbox (not merely mode-restricted); candidate symlinks and
+parent traversals are probed and refused. The probe proves private denial,
+candidate readability and symlink escape independently, and a proof is refused
+when stale, when a path or mount fingerprint changes, or when the private
+directory is a mount point.
+
+The runner runs the same builder for the pytest harvest when a private directory
+is supplied (`CONTEST_ISOLATION_PRIVATE_DIR`, or the workflow's observer private
+directory), so candidate tests and the local fallback cannot read observer
+material; a sandboxed profile run also bypasses the remote pytest bridge so no
+private evidence is staged to a remote host. Missing bubblewrap, disabled user
+namespaces, path overlap and changed mounts are named refusals that stop before
+the first contestant session — never an unisolated fallback. `--isolation-check`
+remains an explicit custom-runtime override for the observer, but the runner
+requires a `SandboxIsolationPolicy` and measures the boundary itself.

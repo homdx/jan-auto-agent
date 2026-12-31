@@ -676,15 +676,22 @@ def _terminate_group(proc) -> None:
 def run_profile_tests(cwd, profile: TargetProfile, *, budget_sec: float | None = None,
                       timeout_sec: float | None = None,
                       files: Sequence[str] | None = None,
-                      repo=None, pytest_runner=None) -> CommandResult:
+                      repo=None, pytest_runner=None, sandbox=None,
+                      private_dir=None, hidden_dirs=()) -> CommandResult:
     """Run a profile's full or selected command and return the structured result.
 
+    WORKFLOW-5: *sandbox* plus *private_dir*/*hidden_dirs* launch the command
+    through the same mount builder as the canary probe, so a candidate-authored
+    or target-profile test cannot read observer private material.  Without a
+    sandbox the behaviour is byte-for-byte the old local/remote dispatch.
     *files* selects the selected command (pytest collision-safe renaming is the
     caller's business — the files it names are the exact paths it passes);
     without it the full command runs with the harvest budget. In pytest mode a
     pytest exit 5 (no tests collected) is NOT RUN, not a pass. An optional
     ``pytest_runner`` may execute direct pytest argv remotely; non-pytest
-    commands always retain the local ``shell=False`` path.
+    commands always retain the local ``shell=False`` path. When a sandbox is
+    present the command runs locally inside it and the remote bridge is not
+    used, so private evidence never reaches a remote pytest host.
     """
     root = Path(cwd).resolve()
     for rel in profile.roots():
@@ -705,7 +712,11 @@ def run_profile_tests(cwd, profile: TargetProfile, *, budget_sec: float | None =
     # A host may provide the same remote pytest bridge used by legacy harvests.
     # Keep target commands argv-based and only hand commands that are actually
     # pytest to that bridge; arbitrary profile commands stay shell-free/local.
-    if pytest_runner is not None and invokes_pytest(argv):
+    if sandbox is not None and private_dir is not None:
+        argv = list(sandbox.build_argv([private_dir], [root], [root], argv,
+                                      hidden_dirs=tuple(hidden_dirs), cwd=root))
+        result = run_command(argv, root, budget_sec=budget, timeout_sec=None)
+    elif pytest_runner is not None and invokes_pytest(argv):
         result = pytest_runner(argv, cwd=cwd, budget_sec=budget)
     else:
         result = None

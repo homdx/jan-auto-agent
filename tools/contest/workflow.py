@@ -2100,8 +2100,10 @@ def _observe_once(driver, state, out, current):
     from tools.contest import blackbox_observer as bo, cli
 
     private = _private_dir(driver, state)
-    if not driver.isolation_check or not driver.contract:
-        raise WorkflowError("missing --isolation-check or --contract")
+    if not driver.contract:
+        raise WorkflowError("missing --contract")
+    # WORKFLOW-5: the built-in boundary is used when no custom verifier is
+    # supplied; --isolation-check remains an explicit override of the runtime.
     for run in current.agents:
         if run.workspace and private.is_relative_to(Path(run.workspace.path).resolve()):
             raise WorkflowError("observer overlaps candidate")
@@ -2117,7 +2119,8 @@ def _observe_once(driver, state, out, current):
         "observe", "resume", "--target", str(driver.target),
         "--state", str(out / "state.json"), "--observer-dir", str(private),
         "--acceptance-map", str(acceptance), "--ticket-path", state.ticket_path,
-        "--contract", driver.contract, "--isolation-check", driver.isolation_check,
+        "--contract", driver.contract,
+        *(["--isolation-check", driver.isolation_check] if driver.isolation_check else []),
         "--roster", driver.roster or str(driver.host_root / "contest.ini"),
         "--collect-config", driver.config_path or str(driver.host_root / "agents.ini"),
         "--max-steps", "1"])

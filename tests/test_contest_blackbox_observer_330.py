@@ -293,6 +293,34 @@ def test_auto_pin_does_not_require_unused_contest_endpoints(tmp_path, monkeypatc
     assert observer.state.round_no == 1
 
 
+def test_pin_round_persists_all_entrant_identities_for_terminal_review_approval(
+        tmp_path, monkeypatch):
+    """Review-only authoring still pins every contestant for later approval."""
+    from tools.contest.roster import load_roster
+
+    monkeypatch.setenv("KILO_CONFIG_CONTENT", json.dumps({"provider": {
+        "p": {"options": {"baseURL": "http://p.invalid/v1"}},
+        "q": {"options": {"baseURL": "http://q.invalid/v1"}},
+    }}))
+    observer, _target, _base, _state_path, _acceptance, _private, _log = _auto_inputs(
+        tmp_path)
+    roster_dir = tmp_path / "roster"
+    roster_dir.mkdir()
+    roster_path = _roster(roster_dir, enabled="true",
+                          agents=(("c1", "p/m"), ("c2", "q/m2")))
+    roster = load_roster(roster_path)
+    observer.inputs.roster = roster
+
+    observer._pin_round(observer._read_round_state())
+
+    assert observer.state.entrant_identities == [
+        {"provider_id": "p", "base_url": "http://p.invalid/v1", "model_id": "m",
+         "key": "p|http://p.invalid/v1|m"},
+        {"provider_id": "q", "base_url": "http://q.invalid/v1", "model_id": "m2",
+         "key": "q|http://q.invalid/v1|m2"},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Routes and the peer ring
 # ---------------------------------------------------------------------------
@@ -768,7 +796,7 @@ def test_kilo_author_can_write_private_scratch_but_not_project_context(tmp_path)
         bo.ModelRoute("p", "https://p.invalid/v1", "m"), "Return a pack JSON.",
         scratch, backend=backend, role="author")
     assert reply == answer
-    assert backend.agent == "build"
+    assert backend.agent == "ask"
     assert "save exactly that JSON to reply.json" in backend.prompt_text
     allowed_edits = [rule["pattern"] for rule in backend.rules
                      if rule["permission"] == "edit" and rule["action"] == "allow"]
@@ -799,6 +827,10 @@ def test_terminal_review_only_authors_and_reviews_but_never_runs_probes(
         tmp_path, log=log)
     observer.inputs.isolation = None
     observer.inputs.terminal_review_only = True
+    # Built-in isolation is now auto-discovered by WORKFLOW-5.  Keep this
+    # terminal-only scenario deterministic: it tests missing configured proof.
+    monkeypatch.setattr(bo, "check_isolation",
+                        lambda *args, **kwargs: (False, "no isolation verifier configured"))
     probe_calls = []
     monkeypatch.setattr(ic, "run_blackbox", lambda *a, **k: probe_calls.append(a))
 
@@ -1537,3 +1569,34 @@ def test_completed_handoff_never_logs_private_paths(tmp_path, caplog):
     assert str(private) in (results / "review-handoff.md").read_text()
     assert str(private) not in caplog.text
     assert "Reviewer prompt:" not in caplog.text
+
+
+def test_failed_isolation_clears_stale_pass_on_resume(tmp_path, monkeypatch):
+    observer, target, base, _, acceptance, _, _ = _auto_inputs(tmp_path)
+    observer.step()
+    _approve(observer, target, base, acceptance)
+    observer.step()
+    assert observer.state.stage == bo.STAGE_COMPLETE
+    assert observer.state.blackbox_status
+    broken = bo.RuntimeIsolation(lambda private, candidates: (False, "runtime refused"))
+    observer.inputs.isolation = broken
+    resumed = bo.BlackBoxObserver(observer.inputs, event_source=[])
+    resumed.step()
+    assert resumed.state.stage == bo.STAGE_NOT_RUN
+    assert not resumed.state.blackbox_status
+
+
+def test_failed_isolation_clears_stale_pass_in_review_stage(tmp_path, monkeypatch):
+    observer, target, base, _, acceptance, _, _ = _auto_inputs(tmp_path)
+    observer.step()
+    _approve(observer, target, base, acceptance)
+    observer.state.stage = bo.STAGE_AWAITING_APPROVAL
+    observer.state.blackbox_status = [{"candidate": "c1", "status": "PASS"}]
+    observer.state.isolated = True
+    observer._save()
+    broken = bo.RuntimeIsolation(lambda private, candidates: (False, "runtime refused"))
+    observer.inputs.isolation = broken
+    resumed = bo.BlackBoxObserver(observer.inputs, event_source=[])
+    resumed.step()
+    assert resumed.state.stage == bo.STAGE_NOT_RUN
+    assert not resumed.state.blackbox_status

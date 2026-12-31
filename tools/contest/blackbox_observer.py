@@ -414,6 +414,19 @@ class RuntimeIsolation(IsolationPolicy):
         return ok, str(reason or "")
 
 
+def _built_in_isolation_policy():
+    """The WORKFLOW-5 built-in boundary, used when no custom verifier is set.
+
+    Kept imported lazily so a missing/broken isolation module degrades to the
+    explicit refusal rather than raising into observer startup.
+    """
+    try:
+        from tools.contest.isolation import SandboxIsolationPolicy
+        return SandboxIsolationPolicy.discover()
+    except Exception:  # noqa: BLE001 — fail open to a named refusal
+        return IsolationPolicy()
+
+
 def check_isolation(private_dir, candidate_paths, policy: Optional[IsolationPolicy] = None):
     """True only when *policy* proves candidate tools are denied *private_dir*.
 
@@ -427,8 +440,21 @@ def check_isolation(private_dir, candidate_paths, policy: Optional[IsolationPoli
     for candidate in candidate_paths:
         if private_dir.is_relative_to(candidate) or candidate.is_relative_to(private_dir):
             return False, f"private and candidate workspace overlap at {candidate}"
-    policy = policy or IsolationPolicy()
-    ok, reason = policy.prove_candidate_denied(private_dir, candidate_paths)
+    policy = policy or _built_in_isolation_policy()
+    result = policy.prove_candidate_denied(private_dir, candidate_paths)
+    if isinstance(result, tuple):
+        ok, reason = result
+    else:
+        # The built-in policy returns an IsolationProof; a tuple adapter keeps
+        # working.  Anything else is a refusal, never a truthiness claim.
+        try:
+            from tools.contest.isolation import IsolationProof
+            if isinstance(result, IsolationProof):
+                ok, reason = result.ok, result.reason
+            else:
+                return False, "isolation policy did not answer with a proof"
+        except ImportError:
+            return False, "isolation policy did not answer with a proof"
     if not ok:
         return False, reason or "candidate tools can read the private bundle"
     return True, reason
@@ -1213,6 +1239,20 @@ class BlackBoxObserver:
             if _state_model_keys(state) != _configured_model_keys(config):
                 raise ic.IdentityError("state entrants differ from roster")
             self._state.roster_digest = digest
+            if self._auto_enabled():
+                # Terminal-review-only skips _auto_preflight because it is
+                # allowed to author/review without running probes. Approval
+                # still has to pin the full contestant endpoints, though;
+                # otherwise the later approval path can only see the author
+                # routes and must reject a valid roster digest as incomplete.
+                try:
+                    entrants = [item.to_dict() for item in
+                                ic._entrants_from_roster(config)]
+                except ic.IdentityError:
+                    entrants = []
+                if self._state.entrant_identities and self._state.entrant_identities != entrants:
+                    raise ic.IdentityError("contestant endpoints changed since observation")
+                self._state.entrant_identities = entrants
         elif self._state.roster_digest:
             raise ic.IdentityError("missing pinned roster")
         self._state.pin(
@@ -1272,6 +1312,11 @@ class BlackBoxObserver:
         """
         state = self._state
         if state.terminal and state.stage != STAGE_COMPLETE:
+            # A terminal NOT RUN / review-required state must never keep a PASS
+            # produced by an older run: there is no current evidence behind it.
+            if state.blackbox_status or state.result_digest:
+                self._drop_stale_evidence("terminal state without a current run")
+                self._save()
             return state
         if state.stage in (STAGE_COMPLETE, STAGE_RUNNING, STAGE_REWORKING):
             # Never publish a previous PASS while current evidence is absent.
@@ -1383,12 +1428,29 @@ class BlackBoxObserver:
         self._set_stage(STAGE_DRAFTING)
         self._draft(round_state)
 
+    def _drop_stale_evidence(self, reason: str) -> None:
+        """Remove PASS evidence no current run produced.
+
+        A failed or refused isolation (or any terminal non-complete state) must
+        not leave a previous PASS behind: the next reader must see NOT RUN, not
+        a stale verdict.
+        """
+        if self._state.blackbox_status:
+            self._state.blackbox_status = []
+        if self._state.result_digest:
+            self._state.result_digest = ""
+        self._state.isolated = False
+        self._state.isolation_reason = reason
+
     def _isolated(self, round_state):
         ok, reason = check_isolation(self.state_dir, self._candidate_paths(round_state),
                                      self.inputs.isolation)
         self._state.isolated = ok
         self._state.isolation_reason = reason
         if not ok:
+            # Clear any PASS written by an earlier run before refusing, so a
+            # resumed observer in ANY stage cannot publish it as current.
+            self._drop_stale_evidence(reason)
             self._set_stage(STAGE_NOT_RUN, reason="hidden execution refused: " + reason)
         return ok
 
@@ -2000,7 +2062,7 @@ class BlackBoxObserver:
             session = backend.create_session(
                 route.provider_id, route.model_id, rules=rules,
                 title=f"blackbox-{role}-{ic.sha256_bytes(ic.canonical_bytes(prompt))[:12]}",
-                agent="build" if role == "author" else "ask",
+                agent="ask",
                 variant=route.variant)
             meta = {"session_id": getattr(session, "id", ""), "role": role,
                     "route": route.to_dict(), "input_digest":

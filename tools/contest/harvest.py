@@ -463,7 +463,8 @@ def _uncommitted_reason(lines: list[str]) -> Reason:
 def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
             budget_sec: float = 0.0, waited: float = 0.0, ahead: int = 0,
             test_lock=None, pytest_runner=None, profile_pytest_runner=None,
-            profile: TargetProfile | None = None) -> Harvest:
+            profile: TargetProfile | None = None, sandbox=None,
+            private_dir=None, hidden_dirs=()) -> Harvest:
     """Score one worktree against its ticket and return the verdict.
 
     *ws* is the agent's checkout (`tools/contest/workspace.py`), *ticket_path*
@@ -660,7 +661,9 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
                             # structured status decides; a token string never does.
                             result = run_profile_tests(
                                 target, profile, budget_sec=budget or None,
-                                pytest_runner=profile_pytest_runner)
+                                pytest_runner=profile_pytest_runner,
+                                sandbox=sandbox, private_dir=private_dir,
+                                hidden_dirs=hidden_dirs)
                             facts["tests_run"] = result.summary()
                             if result.status == "TIMEOUT":
                                 reasons.append(Reason(
@@ -689,6 +692,10 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
                             test_kwargs = {"budget_sec": budget}
                             if pytest_runner is not None:
                                 test_kwargs["pytest_runner"] = pytest_runner
+                            if sandbox is not None:
+                                test_kwargs["sandbox"] = sandbox
+                                test_kwargs["private_dir"] = private_dir
+                                test_kwargs["hidden_dirs"] = hidden_dirs
                             summary, tail = run_tests_detail(target, **test_kwargs)
                         if profile is None:
                             facts["tests_run"] = summary

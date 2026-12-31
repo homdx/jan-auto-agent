@@ -257,18 +257,19 @@ def _links_into_tests(cwd, root) -> bool:
     return True
 
 
-def _pytest(cwd, *args, budget: float = 0.0) -> subprocess.CompletedProcess:
+def _pytest(cwd, *args, budget: float = 0.0, sandbox_argv=None) -> subprocess.CompletedProcess:
     """Run a local harvest root and record its load and exit status."""
     task = "harvest:" + ",".join(map(str, args))
     log_local_pytest_load(_log, task)
     started = time.monotonic()
-    result = _run_local_pytest(cwd, *args, budget=budget)
+    result = _run_local_pytest(cwd, *args, budget=budget, sandbox_argv=sandbox_argv)
     log_pytest_elapsed(_log, "local", time.monotonic() - started, result.returncode)
     _log.info("local harvest pytest completed: task=%s exit=%d", task, result.returncode)
     return result
 
 
-def _run_local_pytest(cwd, *args, budget: float = 0.0) -> subprocess.CompletedProcess:
+def _run_local_pytest(cwd, *args, budget: float = 0.0,
+                     sandbox_argv=None) -> subprocess.CompletedProcess:
     """Run one pytest root, optionally bounded by the harvest's wall-clock budget.
 
     `budget <= 0` is today's direct `subprocess.run` — no session, no clock, the
@@ -288,6 +289,10 @@ def _run_local_pytest(cwd, *args, budget: float = 0.0) -> subprocess.CompletedPr
     """
     timeout = ["--timeout=180"] if importlib.util.find_spec("pytest_timeout") else []
     cmd = [sys.executable, "-m", "pytest", *args, *timeout]
+    if sandbox_argv:
+        # Same builder as the canary probe: the private tree is not bound, so a
+        # candidate pytest cannot read it even through a symlink or parent path.
+        cmd = list(sandbox_argv) + cmd
     if budget <= 0:
         return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
                               errors="replace")
@@ -431,8 +436,16 @@ def _budget_tail(header: str, r: subprocess.CompletedProcess) -> list[str]:
 
 def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None,
                      profile=None, files=None, timeout_sec=None,
-                     profile_pytest_runner=None) -> tuple[str, list[str]]:
+                     profile_pytest_runner=None, sandbox=None,
+                     private_dir=None, hidden_dirs=()) -> tuple[str, list[str]]:
     """Same four roots as `run_tests`, plus the tail of the failing output.
+
+    WORKFLOW-5: *sandbox* is a :class:`tools.contest.isolation.SandboxIsolationPolicy`
+    together with *private_dir*/*hidden_dirs*.  When given, every pytest root is
+    launched through the same mount builder the canary probe uses, so candidate
+    tests and the local fallback cannot read the observer's private material.  A
+    refusal (missing runtime, changed mounts, overlap) is a named ``NOT RUN``/
+    ``SPAWN_ERROR``, never an unisolated fallback.
 
     With a *profile* the command is the target's own, not the fixed-root pytest
     runner: *files* selects the profile's selected command (the cross cell) and
@@ -470,10 +483,19 @@ def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None,
     """
     out = []
     tail: list[str] = []
+    sandbox_argv = None
+    if sandbox is not None and private_dir is not None:
+        try:
+            sandbox_argv = sandbox.build_argv([private_dir], [cwd], [cwd], [],
+                                             hidden_dirs=tuple(hidden_dirs), cwd=cwd)
+        except Exception as exc:  # noqa: BLE001 — a broken sandbox is a refusal
+            return "NOT RUN", [f"--- isolation setup refused: {exc}"]
     if profile is not None:
         result = run_profile_tests(cwd, profile, budget_sec=budget_sec,
                                    timeout_sec=timeout_sec, files=files, repo=cwd,
-                                   pytest_runner=profile_pytest_runner)
+                                   pytest_runner=profile_pytest_runner,
+                                   sandbox=sandbox, private_dir=private_dir,
+                                   hidden_dirs=hidden_dirs)
         lines = ((result.stdout or "") + "\n" + (result.stderr or "")).strip().splitlines()
         tail.append(f"--- {'full' if files is None else 'selected'} command")
         tail.append("$ " + " ".join(result.command))
@@ -508,6 +530,9 @@ def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None,
         else:
             remaining = 0.0
         runner = pytest_runner or _pytest
+        if sandbox_argv is not None:
+            runner = lambda c, *a, budget=0.0: _pytest(  # noqa: E731 — same signature
+                c, *a, budget=budget, sandbox_argv=sandbox_argv)
         r = runner(cwd, d, *durations, budget=remaining)
         if r.returncode == 0:
             out.append(f"{d}:PASS")

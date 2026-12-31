@@ -1880,7 +1880,17 @@ def _start_server(config: ContestConfig, out_dir: Path, env: dict | None = None)
     KC-35: *env* is added on top of `os.environ` for the child, so the
     round's own server gets the same `KILO_CONFIG_CONTENT` intake registered
     with — `None` spawns exactly as before.
+
+    WORKFLOW-5: an attached server cannot be shown to run in the measured
+    boundary, so when the round requires one it refuses instead of running an
+    unisolated entrant server.  The operator sets `server = spawn` (or runs the
+    server in a verified runtime) to get the built-in boundary.
     """
+    if os.environ.get("CONTEST_ISOLATION_SANDBOX") and config.server != "spawn":
+        raise KiloServerError(
+            "isolation refusal: an attached kilo serve cannot be verified in the "
+            "contestant boundary; set server = spawn so the real server is launched "
+            "inside the measured sandbox (or run it in a verified runtime)")
     if config.server == "spawn":
         kwargs = {}
         if env:
@@ -2456,6 +2466,32 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     return EXIT_FAILED
 
     _roster_ini_path = str(_roster_path(repo, args.roster))
+    # WORKFLOW-5: early disposable preflight before intake can contact providers.
+    # It measures the real boundary against the target as the candidate and the
+    # observer's private directory, and refuses before any session or provider
+    # call when the built-in runtime cannot establish the boundary.
+    isolation_private = (getattr(args, "isolation_private_dir", None)
+                         or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR") or None)
+    if isolation_private:
+        try:
+            from tools.contest.isolation import (BlackboxIsolationError,
+                                                SandboxIsolationPolicy)
+            _early_policy = SandboxIsolationPolicy()
+            if not _early_policy.runtime_supported():
+                print(f"intake: {_early_policy.unsupported_reason()}", file=sys.stderr)
+                return EXIT_FAILED
+            _early = _early_policy.prove_candidate_denied(
+                isolation_private, [repo], writable_paths=[repo, out_dir])
+            if not _early.ok:
+                print(f"intake: isolation refusal before intake: {_early.reason}",
+                      file=sys.stderr)
+                return EXIT_FAILED
+        except BlackboxIsolationError as exc:
+            print(f"intake: isolation refusal before intake: {exc}", file=sys.stderr)
+            return EXIT_FAILED
+        except Exception as exc:  # noqa: BLE001 — a broken preflight is a refusal
+            print(f"intake: isolation preflight failed: {exc}", file=sys.stderr)
+            return EXIT_FAILED
     result = intake(repo, tasks_dir, args.ticket, args.base, config,
                     argv=getattr(args, "argv", None),
                     register_missing=args.register_missing,
@@ -2513,6 +2549,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(f"intake: {exc}", file=sys.stderr)
             return EXIT_FAILED
 
+    # WORKFLOW-5: when the observer's private directory is supplied (workflow or
+    # operator), prove the boundary before the first contestant session and run
+    # the real Kilo server inside the same measured boundary.  The built-in
+    # measures; a missing runtime or a changed mount refuses the round.
+    isolation_private = (getattr(args, "isolation_private_dir", None)
+                         or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR") or None)
+    if isolation_private:
+        os.environ["CONTEST_ISOLATION_SANDBOX"] = json.dumps({
+            "private": str(isolation_private),
+            "workspaces": [str(ws.path) for ws in workspaces],
+            "base_dir": str(out_dir),
+        })
+
     # A relay is a round of whole turns, one folder per leg; one leg is the round as it always ran (KC-43).
     relay = legs > 1
     leg = 1 if relay else None
@@ -2566,6 +2615,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     {run.agent.name for run in prior.agents if run.state in RELAY_STATES})
         # The server log the heartbeat names; an attached or openrouter server has none (KC-81).
         server_log = getattr(server, "log_path", None) if server is not None else None
+        # Only thread the isolation seam when it is active, so injected runner
+        # doubles keep their original keyword signature.
+        leg_extra = ({"private_dir": isolation_private}
+                     if isolation_private is not None else {})
         try:
             if relay:
                 state = run_leg(config, args.ticket, result.ticket_path, workspaces,
@@ -2573,21 +2626,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
                                 carry=prior, records=leg_records, run_tests=run_tests,
                                 server_pid=server.pid if server else None,
                                 legs=legs, legs_from=legs_from,
-                                log_path=server_log, target_profile=round_profile)
+                                log_path=server_log, target_profile=round_profile,
+                                **leg_extra)
             else:
                 # A one-leg round keeps the state it always had, with no legs keys (KC-44).
-                # run_round is a compatibility wrapper around run_leg. Dispatch
-                # explicitly so simultaneous rounds never share mutable policy.
-                run_one = run_round if round_profile is None else run_leg
-                state = run_one(config, args.ticket, result.ticket_path, workspaces,
-                                  **({"workflow_run": True,
-                                      "workflow_rework": getattr(args, "_workflow_rework", None)}
-                                     if workflow_run else {}),
-                                  **({"target_profile": round_profile} if round_profile else {}),
-                                  make_backend=make_backend, out_dir=leg_out, resume=resume,
-                                  run_tests=run_tests,
-                                  server_pid=server.pid if server else None,
-                                  log_path=server_log)
+                # run_round is a compatibility wrapper around run_leg with the original
+                # keyword signature; the isolation seam (and workflow/profile
+                # extras) go through run_leg, which accepts them.
+                if round_profile is not None or workflow_run or isolation_private is not None:
+                    state = run_leg(config, args.ticket, result.ticket_path, workspaces,
+                                    make_backend=make_backend, out_dir=leg_out,
+                                    resume=resume, run_tests=run_tests,
+                                    server_pid=server.pid if server else None,
+                                    log_path=server_log,
+                                    **({"workflow_run": True,
+                                        "workflow_rework": getattr(args, "_workflow_rework", None)}
+                                       if workflow_run else {}),
+                                    **({"target_profile": round_profile} if round_profile else {}),
+                                    **leg_extra)
+                else:
+                    state = run_round(config, args.ticket, result.ticket_path, workspaces,
+                                      make_backend=make_backend, out_dir=leg_out,
+                                      resume=resume, run_tests=run_tests,
+                                      server_pid=server.pid if server else None,
+                                      log_path=server_log)
         finally:
             if server is not None:
                 server.close()
@@ -2630,6 +2692,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         prior, leg = state, leg + 1
 
     patches = export_patches(state, workspaces, final_out)
+    os.environ.pop("CONTEST_ISOLATION_SANDBOX", None)
     # Writes the two files that make the output folder the input of contest-bench (KC-7).
     exports_written: list = []
     try:

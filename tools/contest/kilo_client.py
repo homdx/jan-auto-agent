@@ -549,14 +549,34 @@ class KiloServer:
         url = f"http://{hostname}:{port}"
         log_file = open(log_path, "a", encoding="utf-8")
         child_env = None
-        if env:
+        command = [str(binary), "serve", "--port", str(port),
+                  "--hostname", hostname, "--print-logs"]
+        # WORKFLOW-5: when the operator supplies the observer private directory,
+        # the real Kilo server is launched in the same measured boundary as the
+        # canary probe.  A failed measurement refuses the round instead of
+        # starting an unisolated server.
+        spec = os.environ.get("CONTEST_ISOLATION_SANDBOX")
+        if spec:
+            try:
+                data = json.loads(spec)
+                from tools.contest.isolation import (BlackboxIsolationError,
+                                                    server_sandbox)
+                prefix, updates = server_sandbox(
+                    binary, data["private"], data["workspaces"], data["base_dir"],
+                    extra_env=env)
+            except Exception as exc:  # noqa: BLE001 — a broken proof is a refusal
+                log_file.close()
+                raise KiloServerError(
+                    f"isolation refusal before starting kilo serve: {exc}") from exc
+            command = prefix + command
+            child_env = {**os.environ, **(env or {}), **updates}
+        elif env:
             child_env = {**os.environ, **env}
         try:
             log_file.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} kilo serve --port {port}\n")
             log_file.flush()
             proc = subprocess.Popen(
-                [str(binary), "serve", "--port", str(port),
-                 "--hostname", hostname, "--print-logs"],
+                command,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 env=child_env,

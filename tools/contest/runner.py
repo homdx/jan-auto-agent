@@ -1492,7 +1492,8 @@ class _RootsHold:
 
 
 def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=None,
-             target_profile: TargetProfile | None = None):
+             target_profile: TargetProfile | None = None, sandbox=None,
+             private_dir=None, hidden_dirs=()):
     """`harvest` for one worktree, with the pytest roots serialized round-wide.
 
     KC-57: `config.harvest_budget_sec` bounds the roots' wall time, and the lock
@@ -1544,6 +1545,11 @@ def _harvest(ws, ticket_path, run_tests, config=None, remote_pytest_settings=Non
             )
     hold = _RootsHold(getattr(ws, "agent", ""), ws.path, budget, _suite_slots_armed(config))
     harvest_kwargs = dict(run_tests=True, budget_sec=budget, test_lock=hold)
+    if sandbox is not None or private_dir is not None:
+        # Only thread the isolation seam when it is active, so injected harvest
+        # doubles keep their original keyword signature.
+        harvest_kwargs.update(sandbox=sandbox, private_dir=private_dir,
+                             hidden_dirs=hidden_dirs)
     if target_profile is not None:
         harvest_kwargs["profile"] = target_profile
         if profile_pytest_runner is not None:
@@ -4122,7 +4128,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
               config: ContestConfig, ticket_path: Path, out_dir: Path,
               on_transition: Callable[[AgentRun], None],
               run_tests: bool = False, agent_tmp: Path | None = None,
-              target_profile: TargetProfile | None = None) -> AgentRun:
+              target_profile: TargetProfile | None = None,
+              sandbox=None, private_dir=None, hidden_dirs=()) -> AgentRun:
     """Drive *run* to a terminal state — single-threaded, one session for every
     turn; a context overflow (KC-54) or a reply cut off by a full context window
     (KC-56) opens a fresh one, which are the only second ``POST /session`` this
@@ -5992,6 +5999,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
                         transition(AgentState.HARVESTING, note="tests on" if run_tests else "tests off")
                         verdict = _harvest(ws, ticket_path, run_tests, config,
                                            remote_pytest_settings=remote_pytest_settings,
+                                           sandbox=sandbox, private_dir=private_dir,
+                                           hidden_dirs=hidden_dirs,
                                            **({"target_profile": target_profile} if target_profile else {}))
                         turn["harvest"] = {
                             "verdict": verdict.verdict,
@@ -6032,6 +6041,11 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
             paused = pause_time_up()
             try:
                 harvest_kwargs = {"remote_pytest_settings": remote_pytest_settings}
+                if sandbox is not None or private_dir is not None:
+                    # Keep the isolation seam out of the way for injected
+                    # harvest doubles that predate it.
+                    harvest_kwargs.update(sandbox=sandbox, private_dir=private_dir,
+                                          hidden_dirs=hidden_dirs)
                 if target_profile is not None:
                     harvest_kwargs["target_profile"] = target_profile
                 verdict = _harvest(ws, ticket_path, run_tests, config, **harvest_kwargs)
@@ -6690,6 +6704,49 @@ def _targeted_rework(state, request, digest, target):
     return runs
 
 
+def _isolation_preflight(config, private_dir, isolation_policy, workspaces,
+                         out_dir):
+    """WORKFLOW-5: prove the boundary before the first contestant session.
+
+    The built-in policy always measures; a custom adapter is never allowed to
+    authorize an unmeasured boundary.  A refusal raises
+    ``BlackboxIsolationError`` before any backend or session exists.  Fail-open
+    only for an absent private material (nothing to protect) or an absent policy.
+    """
+    private = private_dir or getattr(config, "isolation_private_dir", None) \
+        or getattr(config, "private_dir", None) \
+        or getattr(config, "observer_private_dir", None)
+    if private is None:
+        return None, None, ()
+    policy = isolation_policy
+    if policy is None:
+        policy = getattr(config, "isolation_policy", None) \
+            or getattr(config, "sandbox_policy", None)
+    from tools.contest.isolation import (BlackboxIsolationError,
+                                        SandboxIsolationPolicy)
+    policy = isolation_policy
+    if policy is None:
+        policy = getattr(config, "isolation_policy", None) \
+            or getattr(config, "sandbox_policy", None)
+    if policy is None:
+        policy = SandboxIsolationPolicy.discover()
+    if not isinstance(policy, SandboxIsolationPolicy):
+        # A custom adapter cannot attest the built-in contestant boundary.
+        raise BlackboxIsolationError(
+            "a custom isolation adapter cannot attest the built-in contestant "
+            "boundary; configure the built-in bwrap runtime or a "
+            "SandboxIsolationPolicy")
+    try:
+        proof = policy.prove_candidate_denied(
+            private, [Path(ws.path) for ws in workspaces],
+            writable_paths=[Path(out_dir)])
+    except Exception as exc:  # noqa: BLE001 — a broken proof is a refusal
+        raise BlackboxIsolationError(f"isolation proof raised: {exc}") from exc
+    if not proof.ok:
+        raise BlackboxIsolationError(proof.reason)
+    return policy, private, (private,)
+
+
 def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces: list, *,
               make_backend: Callable[[Workspace], ContestBackend], out_dir: Path,
               leg: int | None = None, carry: RoundState | None = None,
@@ -6701,7 +6758,8 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
               legs_from: str | None = None,
               log_path: str | None = None,
               target_profile: TargetProfile | None = None,
-              workflow_run: bool = False, workflow_rework=None) -> RoundState:
+              workflow_run: bool = False, workflow_rework=None,
+              private_dir=None, isolation_policy=None) -> RoundState:
     """One round — or, with *leg*, one leg of it: a `run_agent` per workspace in a
     pool of `config.max_parallel`.
 
@@ -6764,6 +6822,12 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
     else:
         runs = _plan(config, workspaces, ticket_path, resume, run_tests=run_tests,
                      target_profile=target_profile)
+    # WORKFLOW-5: before any backend, session or state transition, prove the
+    # private boundary with the same builder the canary probe uses.  No private
+    # material means no boundary to enforce; a configured one that cannot be
+    # proven is a refusal before the first contestant prompt.
+    isolation_sandbox, isolation_private, isolation_hidden = _isolation_preflight(
+        config, private_dir, isolation_policy, workspaces, out_dir)
     # The host keeps its exact old state.json bytes when it has no profile file;
     # an external run (a real profile or the marked legacy fallback) records the
     # pinned identity. BUILTIN_DEFAULTS is the host's, so it is not written.
@@ -6827,7 +6891,9 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
             run_agent(run, backend=backend, policy=policy, config=config,
                       ticket_path=ticket_path, out_dir=out_dir, on_transition=on_transition,
                       run_tests=run_tests, agent_tmp=agent_tmp,
-                      target_profile=target_profile)
+                      target_profile=target_profile,
+                      sandbox=isolation_sandbox, private_dir=isolation_private,
+                      hidden_dirs=isolation_hidden)
         except _Stopped:
             pass
         finally:

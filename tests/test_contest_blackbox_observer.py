@@ -425,6 +425,10 @@ def test_blinded_before_approval_and_rechecks_isolation_on_resume(tmp_path, monk
     assert review.acceptance_map_sha256 == ic.load_acceptance_map(acceptance)[1]
     approve_observed(observer, target, base, acceptance)
     observer.inputs.isolation = None
+    # The observer now auto-discovers the real runtime policy.  Simulate a
+    # missing/failed host proof explicitly instead of relying on None to mean it.
+    monkeypatch.setattr(bo, "check_isolation",
+                        lambda *args, **kwargs: (False, "runtime proof unavailable"))
     assert bo.BlackBoxObserver(observer.inputs).step().stage == bo.STAGE_NOT_RUN
 
 
