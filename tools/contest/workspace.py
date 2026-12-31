@@ -53,6 +53,7 @@ the way the runbook does.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -96,6 +97,14 @@ _KIND_CLONE: Literal["worktree", "clone"] = "clone"
 
 #: How many dirty paths a refusal names before it says there are more.
 _DIRTY_NAMED = 5
+
+# Collect is generated and gitignored, so ``git clone --local`` cannot carry it
+# into an agent checkout. Copy the complete, validated snapshot after creating
+# each workspace; the runner's prompt tells the agent which human-readable maps
+# to consult. The manifest is kept alongside the files so the copy remains
+# auditable without committing generated data to the repository.
+_COLLECT_DIR = ".collect"
+_COLLECT_MANIFEST = "collect_manifest.json"
 
 
 class WorkspaceError(RuntimeError):
@@ -1004,7 +1013,58 @@ def prepare_round(
                 reset_clone(repo_path, root, round_no, agent.name, base_sha,
                             force=force)
             )
+    for ws in workspaces:
+        _stage_collect_snapshot(repo_path, ws)
     return workspaces
+
+
+def _stage_collect_snapshot(repo: Path, ws: Workspace) -> bool:
+    """Copy a clean collect snapshot pinned to *ws*'s base into its checkout.
+
+    ``.collect`` is intentionally gitignored. A successful ``--collect
+    --refresh`` in the operator's target therefore does not make the maps
+    visible in the contestants' local clones. Only stage a snapshot whose
+    manifest says it was produced from this exact base and from a clean tree;
+    otherwise it could describe another revision or include uncommitted local
+    configuration. No artifact is the normal legacy path and leaves the
+    workspace unchanged.
+    """
+    source = repo / _COLLECT_DIR
+    manifest_path = source / _COLLECT_MANIFEST
+    if source.is_symlink() or not manifest_path.is_file():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        _log.warning("collect snapshot not staged for %s: unreadable manifest: %s",
+                     ws.agent, exc)
+        return False
+    if not isinstance(manifest, dict):
+        _log.warning("collect snapshot not staged for %s: manifest is not an object", ws.agent)
+        return False
+    if manifest.get("git_sha") != ws.base_sha or manifest.get("dirty") is not False:
+        _log.warning(
+            "collect snapshot not staged for %s: expected clean base %s, got %s (dirty=%s)",
+            ws.agent, ws.base_sha[:12], str(manifest.get("git_sha", "missing"))[:12],
+            manifest.get("dirty", "missing"),
+        )
+        return False
+    destination = ws.path / _COLLECT_DIR
+    try:
+        def ignore_links(directory, names):
+            return [name for name in names if (Path(directory) / name).is_symlink()]
+
+        shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=False,
+                        ignore=ignore_links)
+    except OSError as exc:
+        raise WorkspaceError(
+            f"could not stage the pinned collect snapshot for {ws.agent} at {destination}: {exc}"
+        ) from exc
+    total_bytes = sum(p.stat().st_size for p in destination.rglob("*") if p.is_file())
+    _log.info("collect snapshot staged for %s: base=%s files=%d bytes=%d",
+              ws.agent, ws.base_sha[:12],
+              sum(1 for p in destination.rglob("*") if p.is_file()), total_bytes)
+    return True
 
 
 def remove_round(repo, config: ContestConfig, round_no: int) -> None:

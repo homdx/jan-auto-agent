@@ -2261,6 +2261,39 @@ def _scratch_note(agent_name: str, tmp_roots, tmp_dir: str = "") -> str:
     return "\n" + note + "\n\n"
 
 
+def _collect_context_note(repo, base_sha: str) -> str:
+    """Point a contestant at generated maps staged in its own worktree.
+
+    The collection is an optional runtime input. A legacy target with no
+    ``.collect`` remains unchanged; a prepared workspace with a manifest gets
+    an explicit instruction so the files are actually read, not merely present.
+    """
+    if repo is None:
+        return ""
+    collect = Path(repo) / ".collect"
+    manifest_path = collect / "collect_manifest.json"
+    if not manifest_path.is_file():
+        return ""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return ""
+    if (not isinstance(manifest, dict) or manifest.get("git_sha") != base_sha
+            or manifest.get("dirty") is not False):
+        return ""
+    if not any((collect / name).is_file() for name in
+               ("ARCHITECTURE.md", "MODULE_MAP.md", "TEST_MAP.md")):
+        return ""
+    return (
+        "\n\nProject structure context is available in `.collect/`. Before editing, "
+        "read the relevant `.collect/ARCHITECTURE.md`, `.collect/MODULE_MAP.md`, "
+        "`.collect/TEST_MAP.md`, `.collect/CONTRACTS.md`, and configuration or risk "
+        "maps for this ticket. Treat these generated maps as navigation help: verify "
+        "claims against the source and tests, and follow the ticket's acceptance "
+        "criteria. Do not edit or commit `.collect/`."
+    )
+
+
 def round_prompt(agent_name: str, ticket_path: Path, base_sha: str, *, dirty: str = "",
                  tmp_dir: str = "", tmp_roots=(), leg_note: str = "", repo=None,
                  target_profile=None) -> str:
@@ -2271,8 +2304,9 @@ def round_prompt(agent_name: str, ticket_path: Path, base_sha: str, *, dirty: st
     external --target, whose prompt carries no `CollectBridge`/ini rules (GYRO-01).
     A ticket copied outside the repo says nothing about the repo, so *repo* lets a
     caller that has the agent's checkout pass it to `_house_repo`; without it the
-    repo is read off the ticket's folder, as today. Every existing caller passes
-    none and gets the unchanged text.
+    repo is read off the ticket's folder, as today. If this checkout has a
+    staged collect snapshot, the prompt names its useful maps explicitly; a
+    checkout without one keeps the previous text.
     When *tmp_dir* is non-empty (KC-59), the sentence that names the agent's own
     scratch dir is appended first; when *dirty* is non-empty (a `--resume` into a
     worktree that still holds uncommitted work, KC-22), the `continue_message`
@@ -2283,7 +2317,7 @@ def round_prompt(agent_name: str, ticket_path: Path, base_sha: str, *, dirty: st
     scratch path the reviewer would refuse. When *leg_note* is non-empty (KC-43,
     the first prompt of a leg after the first) it goes last, after the `dirty`
     paragraph: `leg_message`'s account of the relay so far and the instruction to
-    continue. Every existing caller passes none of them and gets the unchanged text.
+    continue.
     """
     house = _house_repo(ticket_path, base_sha, repo=repo)
     text = _PROMPT.format(name=agent_name, base_sha=base_sha,
@@ -2307,6 +2341,7 @@ def round_prompt(agent_name: str, ticket_path: Path, base_sha: str, *, dirty: st
             test_note = (f"This target's test roots are {roots}; a test file is optional "
                          f"for this target (test_file_required is false).")
         text = text + "\n\n" + test_note
+    text += _collect_context_note(repo, base_sha)
     if leg_note:
         text = text + "\n\n" + leg_note
     return text
