@@ -33,6 +33,7 @@ prove.
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import queue
@@ -207,6 +208,7 @@ class ObserverState:
     routes_digest: str = ""
     collect_sha256: str = ""
     contract_sha256: str = ""
+    isolation_digest: str = ""
     entrant_identities: list = field(default_factory=list)
     #: Redacted per-candidate aggregate across all approved packs, written
     #: after each run. A candidate is PASS only when every pack passes.
@@ -255,6 +257,7 @@ class ObserverState:
             "routes_digest": self.routes_digest,
             "collect_sha256": self.collect_sha256,
             "contract_sha256": self.contract_sha256,
+            "isolation_digest": self.isolation_digest,
             "entrant_identities": self.entrant_identities,
             "blackbox_status": self.blackbox_status,
             "reason": self.reason,
@@ -287,6 +290,7 @@ class ObserverState:
         known["routes_digest"] = data.get("routes_digest", "")
         known["collect_sha256"] = data.get("collect_sha256", "")
         known["contract_sha256"] = data.get("contract_sha256", "")
+        known["isolation_digest"] = data.get("isolation_digest", "")
         known["entrant_identities"] = list(data.get("entrant_identities") or [])
         known["blackbox_status"] = list(data.get("blackbox_status") or [])
         known["round_no"] = int(known.get("round_no") or 0)
@@ -401,8 +405,17 @@ class RuntimeIsolation(IsolationPolicy):
     to *private_dir*; a negative answer is a named refusal.
     """
 
-    def __init__(self, prove: Callable[[Path, Iterable[Path]], tuple[bool, str]]):
+    def __init__(self, prove: Callable[[Path, Iterable[Path]], tuple[bool, str]],
+                 identity: str = ""):
         self._prove = prove
+        if identity:
+            self._identity = str(identity)
+        else:
+            code = getattr(prove, "__code__", None)
+            self._identity = (
+                f"{code.co_filename}:{code.co_firstlineno}:"
+                f"{getattr(prove, '__qualname__', '')}" if code is not None
+                else type(prove).__name__)
 
     def prove_candidate_denied(self, private_dir, candidate_paths) -> tuple[bool, str]:
         try:
@@ -425,6 +438,18 @@ def _built_in_isolation_policy():
         return SandboxIsolationPolicy.discover()
     except Exception:  # noqa: BLE001 — fail open to a named refusal
         return IsolationPolicy()
+
+
+def _isolation_identity(policy=None) -> str:
+    """A stable, secret-free identity for the configured boundary runtime."""
+    policy = policy or _built_in_isolation_policy()
+    if isinstance(policy, RuntimeIsolation):
+        raw = policy._identity
+    elif hasattr(policy, "runtime"):
+        raw = f"builtin:{getattr(policy, 'runtime', type(policy).__name__)}"
+    else:
+        raw = type(policy).__name__
+    return ic.sha256_bytes(ic.canonical_bytes({"isolation_runtime": raw}))
 
 
 def check_isolation(private_dir, candidate_paths, policy: Optional[IsolationPolicy] = None):
@@ -809,6 +834,111 @@ def review_assignments(routes, packs=None, reviewer_routes=None) -> tuple:
 #: Descriptive aliases: callers may name the assignment helper either way.
 assign_reviewers = review_assignments
 peer_review_assignments = review_assignments
+
+
+def acceptance_from_ticket(ticket_bytes: bytes) -> list:
+    """Derive the Acceptance map from the exact pinned ticket bytes.
+
+    Uses ``draft.parse_acceptance`` so the observer and the ticket share one
+    parser.  Returns ``[{"id": ..., "text": ...}, ...]`` in source order; an
+    absent/empty Acceptance section is an empty list (a named preflight
+    refusal before any author call, never a guessed contract).
+    """
+    try:
+        text = ticket_bytes.decode("utf-8")
+    except (AttributeError, UnicodeDecodeError):
+        return []
+    from tools.contest.draft import parse_acceptance
+    return list(parse_acceptance(text))
+
+
+def contract_from_acceptance(items) -> str:
+    """The default public contract rendered from the approved Acceptance map."""
+    lines = []
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        identifier = str(item.get("id") or "").strip()
+        text = str(item.get("text") or "").strip()
+        if identifier and text:
+            lines.append(f"{identifier}: {text}")
+    return "\n".join(lines)
+
+
+def write_acceptance_map(private_dir, items) -> Path:
+    """Persist the derived Acceptance map inside the private observer store."""
+    private_dir = Path(private_dir)
+    private_dir.mkdir(parents=True, exist_ok=True)
+    path = private_dir / "acceptance.json"
+    mapping = {}
+    for item in items or ():
+        if isinstance(item, Mapping):
+            identifier = str(item.get("id") or "").strip()
+            text = str(item.get("text") or "").strip()
+            if identifier:
+                mapping[identifier] = text
+    ic._write_json_atomic(path, mapping)
+    return path
+
+
+def profile_gate_message(profile) -> tuple:
+    """Whether the target profile enables the observer, and the operator line.
+
+    Returns ``(enabled, message)``.  ``LEGACY_DEFAULTS`` and the host's
+    ``BUILTIN_DEFAULTS`` are distinct skips; a malformed explicit profile is
+    refused earlier by ``load_target_profile``.
+    """
+    mode = getattr(profile, "mode", None)
+    if mode == "PROFILE":
+        return True, ""
+    if mode == "LEGACY_DEFAULTS":
+        return False, ("black-box: NOT RUN — target uses LEGACY_DEFAULTS; "
+                       "add a valid contest-target.json to enable observer mode")
+    if mode == "BUILTIN_DEFAULTS":
+        return False, ("black-box: NOT RUN — host target uses BUILTIN_DEFAULTS "
+                       "(unverified); add a valid contest-target.json to enable "
+                       "observer mode")
+    return False, "black-box: NOT RUN — target profile mode is not PROFILE"
+
+
+def launch_snapshot(config, content=None) -> dict:
+    """Pin only secret-free agent identities and resolved endpoints.
+
+    Shared by the direct CLI and the workflow so both observers see the same
+    effective launch routes (including ``--models``/``--provider``/``--variant``
+    after intake) without copying credentials into a journal.
+    """
+    from dataclasses import asdict
+    try:
+        from tools.contest.cli import agents_from_models
+        providers = ic.loads_strict(content or "{}").get("provider", {})
+        endpoints = {}
+        agents = list(config.agents)
+        for models in (getattr(config, "blackbox_author_models", ()),
+                       getattr(config, "blackbox_reviewer_models", ())):
+            if models:
+                agents.extend(agents_from_models(",".join(models)))
+        for agent in agents:
+            for ref in ic._agent_refs(agent):
+                options = providers.get(ref.provider_id, {}).get("options", {})
+                raw = (options["baseURL"] if "baseURL" in options else
+                       ic._effective_base_url(config, ref.provider_id))
+                if not isinstance(raw, str) or not raw.startswith(("https://", "http://")):
+                    raise ValueError("unresolved endpoint")
+                endpoints[ref.provider_id] = ic._normalize_base_url(raw)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        endpoints = {}
+    snapshot = {"agents": [asdict(agent) for agent in config.agents],
+                "endpoints": endpoints}
+    return json.loads(ic.canonical_json(snapshot))
+
+
+def auto_isolation_preflight(private_dir, candidate_paths, policy=None) -> tuple:
+    """Run the ticket-333 boundary proof, fail-open to a named refusal."""
+    try:
+        return check_isolation(private_dir, candidate_paths, policy)
+    except Exception as exc:  # noqa: BLE001 — a broken proof is a refusal
+        return False, f"isolation preflight failed: {exc}"
 
 
 def _collect_path(inputs) -> Optional[Path]:
@@ -1910,10 +2040,16 @@ class BlackBoxObserver:
                 "reviewers": [route.to_dict() for route in reviewer_routes],
             }))
             collect_digest = ic.sha256_bytes(ic.canonical_bytes(context))
+            isolation_digest = _isolation_identity(self.inputs.isolation)
             if self._state.routes_digest and self._state.routes_digest != routes_digest:
                 raise RouteError("entrant routes changed since observation")
             if self._state.collect_sha256 and self._state.collect_sha256 != collect_digest:
                 raise CollectError("Collect context changed since observation")
+            if (self._state.isolation_digest
+                    and self._state.isolation_digest != isolation_digest):
+                self._drop_stale_evidence("isolation runtime changed since observation")
+                raise ic.ApprovalError("isolation runtime changed since observation")
+            self._state.isolation_digest = isolation_digest
             # Changing prose need not change Collect's module selection.
             contract_digest = ic.sha256_bytes(str(self.inputs.contract or "").encode("utf-8"))
             if self._state.contract_sha256 and self._state.contract_sha256 != contract_digest:
@@ -3184,6 +3320,31 @@ def add_observer_command(sub):
     return observer
 
 
+def isolation_from_check(verifier_path, target, state_path):
+    """Build the explicit ``--isolation-check`` runtime override adapter."""
+    target = Path(target).resolve()
+    state_path = Path(state_path)
+    verifier = Path(verifier_path).resolve(strict=True)
+
+    def verify(private, candidates):
+        # The host provides this adapter. Never discover it in a target,
+        # contestant checkout, or pack supplied by an author.
+        if any(verifier.is_relative_to(path.resolve()) for path in
+               [target, state_path.parent, private, *candidates]):
+            return False, "verifier is not on the host"
+        result = subprocess.run(
+            [str(verifier)], input=ic.canonical_bytes({
+                "private_dir": str(private), "target": str(target),
+                "state": str(state_path.resolve()), "workspaces": list(map(str, candidates))}),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+            cwd=verifier.parent, env=ic._minimal_env({}, False))
+        if result.returncode or result.stdout.strip() != b"ISOLATED":
+            return False, "host runtime cannot prove isolation"
+        return True, ""
+
+    return RuntimeIsolation(verify, identity=f"check:{verifier}")
+
+
 def _observer_dir_from_arg(value):
     """Accept either the private directory or its observer.state.json path."""
     path = Path(value)
@@ -3199,27 +3360,8 @@ def _observer_from_args(args, *, require_author=True):
         state_path = state_path / "state.json"
     private_dir = Path(args.observer_dir).resolve()
     acceptance_map = Path(args.acceptance_map)
-    isolation = None
-    if args.isolation_check:
-        verifier = args.isolation_check.resolve(strict=True)
-
-        def verify(private, candidates):
-            # The host provides this adapter. Never discover it in a target,
-            # contestant checkout, or pack supplied by an author.
-            if any(verifier.is_relative_to(path.resolve()) for path in
-                   [target, state_path.parent, private, *candidates]):
-                return False, "verifier is not on the host"
-            result = subprocess.run(
-                [str(verifier)], input=ic.canonical_bytes({
-                    "private_dir": str(private), "target": str(target),
-                    "state": str(state_path.resolve()), "workspaces": list(map(str, candidates))}),
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
-                cwd=verifier.parent, env=ic._minimal_env({}, False))
-            if result.returncode or result.stdout.strip() != b"ISOLATED":
-                return False, "host runtime cannot prove isolation"
-            return True, ""
-
-        isolation = RuntimeIsolation(verify)
+    isolation = (isolation_from_check(args.isolation_check, target, state_path)
+                 if args.isolation_check else None)
     if args.profile:
         state = ic._resolve_state(state_path)
         if ic.sha256_file(Path(args.profile)) != state.profile_sha256:

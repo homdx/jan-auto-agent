@@ -1982,31 +1982,10 @@ def _resume_round_if_needed(self: "WorkflowDriver", state: WorkflowState) -> int
 
 def _record_launch(driver, state, config, content):
     """Snapshot only the launch identities. Credentials never enter the journal."""
-    from tools.contest import interface_check as ic
     if not config.blackbox_observer_enabled:
         return
-    from dataclasses import asdict
-    try:
-        from tools.contest.cli import agents_from_models
-        providers = ic.loads_strict(content or "{}").get("provider", {})
-        endpoints = {}
-        # Resolve role-only providers too, without adding them to the round.
-        agents = list(config.agents)
-        for models in (config.blackbox_author_models, config.blackbox_reviewer_models):
-            if models:
-                agents.extend(agents_from_models(",".join(models)))
-        for agent in agents:
-            for ref in ic._agent_refs(agent):
-                options = providers.get(ref.provider_id, {}).get("options", {})
-                raw = (options["baseURL"] if "baseURL" in options else
-                       ic._effective_base_url(config, ref.provider_id))
-                if not isinstance(raw, str) or not raw.startswith(("https://", "http://")):
-                    raise ValueError("unresolved endpoint")
-                endpoints[ref.provider_id] = ic._normalize_base_url(raw)
-    except (ValueError, KeyError, TypeError, AttributeError):
-        endpoints = {}
-    snapshot = {"agents": [asdict(agent) for agent in config.agents], "endpoints": endpoints}
-    snapshot = json.loads(ic.canonical_json(snapshot))
+    from tools.contest import blackbox_observer as bo
+    snapshot = bo.launch_snapshot(config, content)
     if state.extra.get("launch", snapshot) != snapshot:
         raise WorkflowError("effective launch routes changed")
     state.extra["launch"] = snapshot
@@ -2090,12 +2069,19 @@ def _checked_round(driver, state, out):
     return current
 
 
+def _observer_root(driver, state):
+    if driver.observer_dir:
+        return driver.observer_dir
+    root = (Path.home() / ".kilo-contest" / "blackbox-observer"
+            / "workflows").resolve()
+    return root
+
+
 def _private_dir(driver, state):
-    if not driver.observer_dir:
-        raise WorkflowError("missing --observer-dir")
+    root = _observer_root(driver, state)
     revision = sum(item.get("kind") == "pack" for item in state.revisions)
-    private = (driver.observer_dir / state.workflow_id / str(revision)).resolve()
-    if not private.is_relative_to(driver.observer_dir) or private.is_relative_to(driver.target):
+    private = (root / state.workflow_id / str(revision)).resolve()
+    if not private.is_relative_to(root) or private.is_relative_to(Path(driver.target).resolve()):
         raise WorkflowError("observer needs a private host directory outside the target")
     return private
 
@@ -2105,8 +2091,6 @@ def _observe_once(driver, state, out, current):
     from tools.contest import blackbox_observer as bo, cli
 
     private = _private_dir(driver, state)
-    if not driver.contract:
-        raise WorkflowError("missing --contract")
     # WORKFLOW-5: the built-in boundary is used when no custom verifier is
     # supplied; --isolation-check remains an explicit override of the runtime.
     for run in current.agents:
@@ -2120,11 +2104,18 @@ def _observe_once(driver, state, out, current):
         _atomic_write_json(acceptance, criteria)
     elif json.loads(acceptance.read_text()) != criteria:
         raise WorkflowError("Acceptance map changed")
+    contract = driver.contract
+    if not contract:
+        from tools.contest import blackbox_observer as _bo
+        contract_path = private / "contract.txt"
+        contract_path.parent.mkdir(parents=True, exist_ok=True)
+        contract_path.write_text(_bo.contract_from_acceptance(criteria), encoding="utf-8")
+        contract = str(contract_path)
     args = cli._parser().parse_args([
         "observe", "resume", "--target", str(driver.target),
         "--state", str(out / "state.json"), "--observer-dir", str(private),
         "--acceptance-map", str(acceptance), "--ticket-path", state.ticket_path,
-        "--contract", driver.contract,
+        "--contract", str(contract),
         *(["--isolation-check", driver.isolation_check] if driver.isolation_check else []),
         "--roster", driver.roster or str(driver.host_root / "contest.ini"),
         "--collect-config", driver.config_path or str(driver.host_root / "agents.ini"),
@@ -2233,8 +2224,10 @@ def _dispatch_watching(driver, state, out, argv):
     """Start private authorship on first READY while the contest still runs."""
     import threading
 
-    if (driver.observer_runner or not driver.observer_dir
-            or not driver.contract or state.model_review.get("public_behavior") != "required"):
+    if (driver.observer_runner or state.model_review.get("public_behavior") != "required"):
+        return driver._invoke_runner(argv, state=state)
+    config = _resolve_roster(driver)
+    if not (config and getattr(config, "blackbox_observer_enabled", False)):
         return driver._invoke_runner(argv, state=state)
     done = threading.Event()
 
@@ -2274,6 +2267,13 @@ def _after_dispatch(self, state):
     elif not any(run.state.value == "READY" for run in current.agents):
         state.observer = {"stage": "NOT RUN", "reason": "no READY candidates"}
     else:
+        if not self.observer_runner:
+            config = _resolve_roster(self)
+            if not (config and getattr(config, "blackbox_observer_enabled", False)):
+                state.observer = {"stage": "NOT RUN", "reason": "blackbox observer disabled"}
+                state.phase = PHASE_REVIEWING_RESULTS
+                self._save(state)
+                return self._mechanical(state)
         try:
             if self.observer_runner:
                 result = self.observer_runner({

@@ -1,0 +1,1 @@
+../tests/test_contest_blackbox_auto_start.py

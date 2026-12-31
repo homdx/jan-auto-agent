@@ -582,6 +582,40 @@ provider); a fixture that binds an HTTP port carries
 `@pytest.mark.xdist_group("port_bound_http_servers")`. Tier with
 `python3 scripts/sync_test_tiers.py`.
 
+### WORKFLOW-6: automatic observer start for an explicitly profiled direct run
+
+`blackbox_observer_enabled = true` is the only direct-run opt-in; no separate
+`workflow start`, manual `observe start` or per-round `--isolation-check` is
+required. Before intake can contact a provider, `contest run` resolves the
+pinned target profile and runs the ticket-333 isolation proof. `--isolation-check`
+remains a custom-runtime override. The profile gate is explicit:
+
+* `PROFILE` (a committed v1 `contest-target.json`): preflight must pass, then
+  the first durable `READY` in `state.json` wakes the observer while other
+  entrants may still be `WAITING`. The Acceptance map is derived with
+  `draft.parse_acceptance` from the exact ticket bytes at the pinned base and is
+  the default public contract. Effective launch routes, author/reviewer roles,
+  Collect identity, target/base/ticket identity and contract/profile digests
+  are pinned in the private observer journal.
+* `LEGACY_DEFAULTS` (external target with no profile): the contest keeps its
+  legacy behavior and prints
+  `black-box: NOT RUN — target uses LEGACY_DEFAULTS; add a valid contest-target.json to enable observer mode`.
+* `BUILTIN_DEFAULTS` (host target with no profile): a distinct unverified skip;
+  no authors or reviewers are called.
+* A malformed explicit profile remains a named intake refusal, and a disabled
+  option makes zero observer calls.
+
+Author and independent review start automatically and pause at digest-bound
+human approval; no probe runs before approval. The hold prints shell-safe
+`observe status` and digest-bound `observe approve` commands plus the private
+review handoff path in the operator channel only. A workflow-triggered round
+keeps the workflow as the sole observer owner, so the nested direct run never
+starts a duplicate observer. Resume reuses the pinned journal without creating
+duplicate author/reviewer sessions, and a terminal round can resume observer
+preparation without creating entrant sessions. `run --dry-run` reports whether
+the profile-gated isolation preflight passes but creates no private pack or
+round state and starts no session.
+
 ---
 
 ## WORKFLOW-3 — run and resume one target workflow

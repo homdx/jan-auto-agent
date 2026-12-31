@@ -6790,7 +6790,8 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
               log_path: str | None = None,
               target_profile: TargetProfile | None = None,
               workflow_run: bool = False, workflow_rework=None,
-              private_dir=None, isolation_policy=None) -> RoundState:
+              private_dir=None, isolation_policy=None,
+              on_state_change: Callable[[RoundState], None] | None = None) -> RoundState:
     """One round — or, with *leg*, one leg of it: a `run_agent` per workspace in a
     pool of `config.max_parallel`.
 
@@ -6890,6 +6891,13 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
             _write_json(out_dir / "state.json", state.to_dict())
             # The worker file follows the round too, since a freed slot is a worker the next pytest can have (KC-65).
             refresh_pytest_workers(out_dir, config, state, _workers_memo)
+        # A durable READY is the observer's only wakeup; the hook is fail-open so
+        # an observer problem can never interrupt the contestant round.
+        if on_state_change is not None:
+            try:
+                on_state_change(state)
+            except Exception:  # noqa: BLE001 — observer work never alters harvest
+                _log.warning("observer state-change hook failed", exc_info=True)
 
     def on_transition(run: AgentRun) -> None:
         if stop.is_set():

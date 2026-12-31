@@ -1003,6 +1003,12 @@ class _Handler(BaseHTTPRequestHandler):
                                  "properties": {"sessionID": session.id, "error": rejected}})
                 return self._json(204)
             turns = self.fake.scenario.get("turns") or []
+            by_name = self.fake.scenario.get("turns_by_name") or {}
+            if by_name:
+                name = os.path.basename(str(directory).rstrip("/"))
+                selected = by_name.get(name)
+                if selected is not None:
+                    turns = selected if isinstance(selected, list) else [selected]
             if session.turn_index >= len(turns):
                 # no script for this prompt: go idle, and leave a trace
                 self.fake.turn_errors.append(
