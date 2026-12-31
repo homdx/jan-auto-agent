@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -275,7 +276,8 @@ def _prompt_texts(fake):
 
 def _run(tmp_path, monkeypatch, *, enabled="true", profile=True, collect="fresh",
          models=("agent-a", "agent-b"), extra=(), agent_b_ready=True,
-         observer_dir=None, scenario_hook=None, same_model=False):
+         observer_dir=None, scenario_hook=None, same_model=False, hold_timeout=3.0,
+         real_isolation=False):
     host = _host(tmp_path)
     roster = _roster(host, enabled=enabled, models=models, same_model=same_model)
     target, base = _target(tmp_path, profile=profile, collect=collect)
@@ -285,7 +287,8 @@ def _run(tmp_path, monkeypatch, *, enabled="true", profile=True, collect="fresh"
     scenario = _scenario(probe, agent_b_ready=agent_b_ready)
     if scenario_hook:
         scenario_hook(scenario, probe)
-    _isolation_ok(monkeypatch)
+    if not real_isolation:
+        _isolation_ok(monkeypatch)
     holder = []
     _spawn(monkeypatch, holder)
     with FakeKiloServer(scenario) as fake:
@@ -296,7 +299,7 @@ def _run(tmp_path, monkeypatch, *, enabled="true", profile=True, collect="fresh"
                 "--observer-dir", str(private), *extra]
         # Keep the sibling WAITING only long enough for the observer to start;
         # a variant that must not author still finishes promptly.
-        timer = threading.Timer(3.0, probe.agent_b_hold.set)
+        timer = threading.Timer(hold_timeout, probe.agent_b_hold.set)
         timer.start()
         try:
             code = cli.main(argv)
@@ -328,7 +331,8 @@ def test_direct_observer_never_falls_back_to_unpinned_ticket(
 
 def test_direct_run_starts_observer_at_first_ready_and_pins_identity(
         tmp_path, monkeypatch, capsys):
-    code, fake, probe, target, base, out, private = _run(tmp_path, monkeypatch)
+    code, fake, probe, target, base, out, private = _run(
+        tmp_path, monkeypatch, hold_timeout=20.0)
     assert code == 0, capsys.readouterr().err
     state = bo._read_state(private)
     assert state is not None
@@ -367,8 +371,16 @@ def test_direct_run_starts_observer_at_first_ready_and_pins_identity(
     assert "observe status" in err and "observe approve" in err
     for entry in state.packs.values():
         assert entry["digest"] in err
+        report = private / "results" / entry["digest"] / "review-report.json"
+        assert {candidate["name"] for candidate in json.loads(report.read_text())["candidates"]} == {
+            "agent-a", "agent-b"}
     # No probe ran before approval.
     assert not state.blackbox_status
+    approvals = [line.split("python3 -m tools.contest ", 1)[1]
+                 for line in err.splitlines() if line.startswith("black-box: observe approve:")]
+    assert len(approvals) == len(state.packs)
+    for command in approvals:
+        assert cli.main(shlex.split(command.replace("OPERATOR", "fixture"))) == 0
 
 
 def test_direct_run_disabled_makes_zero_observer_calls(tmp_path, monkeypatch, capsys):
@@ -459,3 +471,55 @@ def test_direct_run_resume_does_not_duplicate_observer_sessions(
     resumed = bo._read_state(private)
     assert resumed.stage == bo.STAGE_AWAITING_APPROVAL
     assert {k: v["digest"] for k, v in resumed.packs.items()} == digests
+
+
+def test_direct_new_private_dir_before_real_proof(tmp_path, monkeypatch, capsys):
+    """First use must work with the same boundary check as a live entrant."""
+    if not isolation.SandboxIsolationPolicy.discover().runtime_supported():
+        pytest.skip("requires a working bubblewrap runtime")
+    code, fake, probe, target, base, out, private = _run(
+        tmp_path, monkeypatch, real_isolation=True)
+    assert code == 0, capsys.readouterr().err
+    assert bo._read_state(private).stage == bo.STAGE_AWAITING_APPROVAL
+
+
+def test_direct_no_ready_never_joins_idle_worker(tmp_path, monkeypatch, capsys):
+    """A failed harvest has no observer work to wait for."""
+    waits = []
+    original = threading.Thread.join
+
+    def bounded_join(thread, timeout=None):
+        if thread.name == "direct-blackbox-observer":
+            waits.append(timeout)
+            timeout = 0.1
+        return original(thread, timeout)
+
+    def no_commits(scenario, probe):
+        for turn in scenario["turns_by_name"].values():
+            turn["on_prompt"] = lambda d, t: None
+
+    monkeypatch.setattr(threading.Thread, "join", bounded_join)
+    code, fake, probe, target, base, out, private = _run(
+        tmp_path, monkeypatch, agent_b_ready=False, scenario_hook=no_commits)
+    assert (out / "state.json").exists(), capsys.readouterr().err
+    assert not waits
+    assert not probe.prompts
+
+
+def test_direct_relay_reads_first_ready_leg(tmp_path, monkeypatch, capsys):
+    code, fake, probe, target, base, out, private = _run(
+        tmp_path, monkeypatch, extra=("--legs", "2"))
+    assert code == 0, capsys.readouterr().err
+    assert not (out / "state.json").exists()
+    state = bo._read_state(private)
+    assert state and state.leg == 1, capsys.readouterr().err
+    assert state.stage == bo.STAGE_AWAITING_APPROVAL
+
+
+def test_direct_refuses_conflicting_private_roots(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CONTEST_ISOLATION_PRIVATE_DIR", str(tmp_path / "other"))
+    code, fake, probe, target, base, out, private = _run(tmp_path, monkeypatch)
+    assert code != 0
+    assert "private directories differ" in capsys.readouterr().err
+    assert not private.exists()
+    assert not _sessions(fake)

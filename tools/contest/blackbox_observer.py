@@ -3541,6 +3541,9 @@ def cmd_observer_start(args):
                 close()
             except Exception:  # noqa: BLE001
                 pass
+    if getattr(args, "_direct_run", False):
+        # The direct CLI prints one operator handoff after final harvest.
+        return 0 if state.stage == STAGE_COMPLETE else 2
     if args.json:
         print(ic.canonical_json(redacted_status(state)))
     else:

@@ -2701,11 +2701,13 @@ def _append_jsonl(path: Path, entry: dict) -> None:
         _log.warning("could not append %s: %s: %s", path, type(exc).__name__, exc)
 
 
-def _write_json(path: Path, data) -> None:
+def _write_json(path: Path, data) -> bool:
     try:
         save_state(data, path)  # tmp + fsync + rename, so a reader never sees a torn file
+        return True
     except Exception as exc:  # noqa: BLE001 — see the module docstring
         _log.warning("could not write %s: %s: %s", path, type(exc).__name__, exc)
+        return False
 
 
 def _brief(value) -> str:
@@ -6888,14 +6890,17 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
 
     def save() -> None:
         with lock:
-            _write_json(out_dir / "state.json", state.to_dict())
+            snapshot = state.to_dict()
+            published = _write_json(out_dir / "state.json", snapshot)
             # The worker file follows the round too, since a freed slot is a worker the next pytest can have (KC-65).
             refresh_pytest_workers(out_dir, config, state, _workers_memo)
         # A durable READY is the observer's only wakeup; the hook is fail-open so
         # an observer problem can never interrupt the contestant round.
-        if on_state_change is not None:
+        if published and on_state_change is not None:
             try:
-                on_state_change(state)
+                # The shared AgentRuns may already be ahead of this save.
+                # Never wake on an unpublished READY (or a failed write).
+                on_state_change(RoundState.from_dict(snapshot))
             except Exception:  # noqa: BLE001 — observer work never alters harvest
                 _log.warning("observer state-change hook failed", exc_info=True)
 

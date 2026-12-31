@@ -2293,7 +2293,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def _direct_observer_dir(args, repo, ticket, base):
     value = (getattr(args, "observer_dir", None)
-             or os.environ.get("CONTEST_OBSERVER_DIR"))
+             or os.environ.get("CONTEST_OBSERVER_DIR")
+             or getattr(args, "isolation_private_dir", None)
+             or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR"))
     if value:
         return Path(value).expanduser().resolve()
     from types import SimpleNamespace
@@ -2342,6 +2344,7 @@ def _direct_observer_step(args, *, repo, state_path, private, acceptance,
         argv += ["--isolation-check", str(args.isolation_check)]
     obs_args = _parser().parse_args(argv)
     obs_args._workflow_launch = launch
+    obs_args._direct_run = True
     code = bo.cmd_observer_start(obs_args)
     return code
 
@@ -2382,6 +2385,8 @@ def _print_direct_observer_hold(private):
           file=sys.stderr)
     print(f"black-box: observe status: python3 -m tools.contest observe status "
           f"--observer-dir {quoted}", file=sys.stderr)
+    print("black-box: replace OPERATOR with your identity before approving each "
+          "reviewed digest", file=sys.stderr)
     entries = list(state.packs.values()) or [
         {"digest": state.pack_digest, "pack_id": ""}]
     for entry in entries:
@@ -2389,62 +2394,84 @@ def _print_direct_observer_hold(private):
         if not digest:
             continue
         print(f"black-box: observe approve: python3 -m tools.contest observe approve "
-              f"--observer-dir {quoted} --actor OPERATOR --digest "
+              f"--observer-dir {quoted} --actor 'OPERATOR|http://localhost|human' --digest "
               f"{shlex.quote(digest)}", file=sys.stderr)
 
 
-def _start_direct_observer(args, *, repo, out_dir, state_path, private, acceptance,
-                           contract, ticket_rel, roster_path, host_config, launch):
-    """Watch durable state.json for the first READY and author/review once."""
+def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
+                            contract, ticket_rel, roster_path, host_config, launch):
+    """Start once, only after run_leg publishes this invocation's first READY.
+
+    run_leg also saves on resume. Polling an existing output directory before
+    that save could authorize work against a previous round during --fresh.
+    """
     from tools.contest import blackbox_observer as bo
-    _log = logging.getLogger(__name__)
-    stop = threading.Event()
-    ready = threading.Event()
+    lock = threading.Lock()
+    worker = None
+    observed_path = None
+    started = time.monotonic()
 
-    def wake(_state=None):
-        try:
-            if any(getattr(run.state, "value", "") == "READY"
-                   for run in getattr(_state, "agents", ())):
-                ready.set()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def watch():
-        started = time.monotonic()
-        last_beat = started
-        # A resumed terminal round already has READY in state.json.
-        while not stop.is_set() and not ready.is_set():
-            try:
-                data = json.loads(state_path.read_text(encoding="utf-8"))
-                state = RoundState.from_dict(data)
-                if any(run.state.value == "READY" for run in state.agents):
-                    ready.set()
-                    break
-            except Exception:  # noqa: BLE001 — absent/partial state is not ready
-                pass
-            now = time.monotonic()
-            if now - last_beat >= 60.0:
-                _log.info("round %s blackbox: %s elapsed %ss",
-                          args.ticket, bo.STAGE_WAITING, int(now - started))
-                last_beat = now
-            stop.wait(0.05)
-        if stop.is_set() or not ready.is_set():
-            return
+    def observe(state_path):
         try:
             _direct_observer_step(
                 args, repo=repo, state_path=state_path, private=private,
                 acceptance=acceptance, contract=contract, ticket_rel=ticket_rel,
                 roster_path=roster_path, host_config=host_config, launch=launch)
         except Exception as exc:  # noqa: BLE001 — observer never interrupts harvest
-            _log.warning("black-box observer failed (%s); contest continues",
-                         type(exc).__name__)
-        finally:
-            _print_direct_observer_hold(private)
+            logging.getLogger(__name__).warning(
+                "black-box observer failed (%s); contest continues", type(exc).__name__)
 
-    thread = threading.Thread(target=watch, name="direct-blackbox-observer",
-                              daemon=True)
-    thread.start()
-    return thread, stop, wake
+    def wake(state):
+        nonlocal worker, started, observed_path
+        with lock:
+            if worker is not None:
+                return
+            if not any(run.state.value == "READY" for run in state.agents):
+                now = time.monotonic()
+                if now - started >= 60:
+                    logging.getLogger(__name__).info(
+                        "round %s blackbox: %s", args.ticket, bo.STAGE_WAITING)
+                    started = now
+                return
+            # The notification is just a hint. The observer reads identities,
+            # commits and eligibility from this leg's durable state.
+            path = _leg_out_dir(out_dir, state.leg) / "state.json"
+            thread = threading.Thread(target=observe, args=(path,),
+                                      name="direct-blackbox-observer", daemon=True)
+            thread.start()
+            worker = thread
+            observed_path = path
+
+    def finish():
+        if worker is None:
+            print("black-box: NOT RUN — no READY candidate", file=sys.stderr)
+            return
+        # Authoring may have started while another entrant was still
+        # working. Refresh pending reports with the final durable candidates,
+        # without reopening a NOT RUN or retrying failed provider work.
+        deadline = time.monotonic() + 600.0
+        worker.join(timeout=600.0)
+        pending = worker
+        if not worker.is_alive():
+            try:
+                journal = bo._read_state(private)
+                if (journal and journal.stage in (bo.STAGE_AWAITING_APPROVAL,
+                                                 bo.STAGE_RUNNING, bo.STAGE_COMPLETE)
+                        and journal.state_path == str(observed_path)):
+                    pending = threading.Thread(target=observe, args=(observed_path,),
+                                               name="direct-blackbox-observer", daemon=True)
+                    pending.start()
+                    pending.join(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception as exc:  # noqa: BLE001 — keep entrant exports available
+                logging.getLogger(__name__).warning(
+                    "black-box final reconciliation failed (%s)", type(exc).__name__)
+        if pending.is_alive():
+            print("black-box: observer still running after 600s; check observe status "
+                  "before --resume", file=sys.stderr)
+            return
+        _print_direct_observer_hold(private)
+
+    return wake, finish
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -2594,8 +2621,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
                         args.isolation_check, repo, out_dir / "state.json")
                 else:
                     _policy = None
-                _ok, _reason = _bo.auto_isolation_preflight(
-                    direct_private, [repo], _policy)
+                from tools.contest.isolation import check_paths
+                planned = [repo, out_dir]
+                if legs > 1:
+                    planned.extend(_leg_out_dir(out_dir, n) for n in range(1, legs + 1))
+                configured = (getattr(args, "isolation_private_dir", None)
+                              or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR"))
+                if configured and Path(configured).expanduser().resolve() != direct_private:
+                    raise ValueError("observer and isolation private directories differ")
+                _ok, _reason = check_paths(direct_private, planned)
+                if _ok:
+                    # The real canary requires an existing directory. Never
+                    # create the operator's observer tree during a dry run.
+                    if args.dry_run and not direct_private.exists():
+                        with tempfile.TemporaryDirectory(prefix="observer-check-") as scratch:
+                            _ok, _reason = _bo.auto_isolation_preflight(
+                                Path(scratch), [repo], _policy)
+                    else:
+                        direct_private.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        _ok, _reason = _bo.auto_isolation_preflight(
+                            direct_private, [repo], _policy)
             except Exception as exc:  # noqa: BLE001 — broken override is a refusal
                 _ok, _reason = False, f"isolation preflight failed: {exc}"
             if getattr(args, "dry_run", False):
@@ -2681,7 +2726,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             ok, reasons = check_paths(isolation_private, planned)
             if not ok:
                 print("intake: isolation refusal: overlapping paths "
-                      + "; ".join(reasons), file=sys.stderr)
+                      + reasons, file=sys.stderr)
                 return EXIT_FAILED
             if getattr(args, "isolation_check", None):
                 from tools.contest import blackbox_observer as _bo
@@ -2772,22 +2817,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(f"intake: {exc}", file=sys.stderr)
             return EXIT_FAILED
 
-    # WORKFLOW-5: when the observer's private directory is supplied (workflow or
-    # operator), prove the boundary before the first contestant session and run
-    # the real Kilo server inside the same measured boundary.  The built-in
-    # measures; a missing runtime or a changed mount refuses the round.
-    if isolation_private:
-        # Keep the launch request local to the entrant server. The concurrent
-        # observer and later rounds in this REPL must never inherit it.
-        env["CONTEST_ISOLATION_SANDBOX"] = json.dumps({
-            "private": str(isolation_private),
-            "workspaces": [str(ws.path) for ws in workspaces],
-            "base_dir": str(out_dir),
-        })
-
     # WORKFLOW-6: prepare the direct observer's pinned journal inputs and wake it
     # on the first durable READY state.  No private pack exists until then.
-    observer_thread = observer_stop = observer_wake = None
+    observer_finish = observer_wake = None
     if direct_observer and direct_private is not None:
         try:
             from tools.contest import blackbox_observer as _bo
@@ -2796,8 +2828,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 direct_private, repo, pinned_base, ticket_rel, result.ticket_path)
             launch = _bo.launch_snapshot(
                 config, env.get("KILO_CONFIG_CONTENT") or os.environ.get("KILO_CONFIG_CONTENT"))
-            observer_thread, observer_stop, observer_wake = _start_direct_observer(
-                args, repo=repo, out_dir=out_dir, state_path=out_dir / "state.json",
+            observer_wake, observer_finish = _direct_observer_worker(
+                args, repo=repo, out_dir=out_dir,
                 private=direct_private, acceptance=acceptance, contract=contract,
                 ticket_rel=ticket_rel, roster_path=_roster_ini_path,
                 host_config=_config_path_for(args), launch=launch)
@@ -2816,6 +2848,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     while True:
         leg_out = _leg_out_dir(out_dir, leg)
         leg_out.mkdir(parents=True, exist_ok=True)
+        if isolation_private:
+            # Relay legs own different output directories and worker files.
+            env["CONTEST_ISOLATION_SANDBOX"] = json.dumps({
+                "private": str(isolation_private),
+                "workspaces": [str(ws.path) for ws in workspaces],
+                "base_dir": str(leg_out),
+            })
         # Worker count file is written before the server spawns; a failed write falls back to xdist (KC-65).
         workers_file = leg_out / WORKERS_FILE
         try:
@@ -2939,10 +2978,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             break
         prior, leg = state, leg + 1
 
-    if observer_thread is not None:
-        observer_thread.join(timeout=600.0)
-        if observer_stop is not None:
-            observer_stop.set()
+    if observer_finish is not None:
+        observer_finish()
     patches = export_patches(state, workspaces, final_out)
     # Writes the two files that make the output folder the input of contest-bench (KC-7).
     exports_written: list = []
