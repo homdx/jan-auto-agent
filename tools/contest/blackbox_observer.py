@@ -2203,7 +2203,11 @@ class BlackBoxObserver:
                     value, pack_id=pack_id, base_sha=self._state.base_sha,
                     ticket_sha=self._state.ticket_blob_sha256,
                     target_profile_sha256=self._state.profile_sha256,
-                    require_complete=True),
+                    # The host injects all immutable pack pins and `required`
+                    # below. Requiring the model to echo these values turns a
+                    # valid probe proposal into a schema failure for fields it
+                    # cannot author or change.
+                    require_complete=False),
                 extension_deadline_at=deadline_at)
         else:
             if self.inputs.author_call is None:
@@ -2301,7 +2305,11 @@ class BlackBoxObserver:
                     value, pack_id=old_pack.pack_id, base_sha=self._state.base_sha,
                     ticket_sha=self._state.ticket_blob_sha256,
                     target_profile_sha256=self._state.profile_sha256,
-                    require_complete=True),
+                    # The host injects all immutable pack pins and `required`
+                    # below. Requiring the model to echo these values turns a
+                    # valid revision into a schema failure for fields it
+                    # cannot author or change.
+                    require_complete=False),
                 extension_deadline_at=deadline_at)
         else:
             if self.inputs.author_call is None:

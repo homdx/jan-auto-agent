@@ -1215,7 +1215,10 @@ def validate_draft_reply(reply, *, pack_id=None, base_sha="", ticket_sha="",
         if value:
             payload[key] = value
     payload.setdefault("version", PROTOCOL_VERSION)
-    payload.setdefault("required", required)
+    # `required` is an operator policy, not an author choice. A model reply
+    # may contain the wrong JSON type here (or guess a different policy); the
+    # host always pins the configured value before BlackBoxPack validation.
+    payload["required"] = bool(required)
     payload.setdefault("base_sha", base_sha or "0" * 40)
     payload.setdefault("ticket_sha", ticket_sha or "0" * 40)
     payload.setdefault("target_profile_sha256", target_profile_sha256 or "0" * 64)

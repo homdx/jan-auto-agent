@@ -579,6 +579,48 @@ def test_auto_flow_authors_per_route_reviews_ring_and_runs_both_packs(tmp_path, 
         assert (Path(output) / ic.COMPARISON_JSON).is_file()
 
 
+def test_auto_author_host_pins_fields_and_required_policy(tmp_path):
+    """The host supplies pins and required policy; authors only write probes."""
+    log = []
+
+    class MinimalAuthorBackend(FakeBackend):
+        def prompt(self, session, text):
+            if "Author one version-1 black-box pack" not in text:
+                return super().prompt(session, text)
+            # Deliberately omit host-owned schema fields and return `required`
+            # with the wrong type. The observer must pin these values itself.
+            reply = json.dumps({
+                "required": ["model must not decide this"],
+                "probes": [{
+                    "id": "cli",
+                    "argv": ["python3", "probes/check.py"],
+                    "timeout_sec": 20,
+                    "needs_port": False,
+                    "checks": [{"id": "behavior", "expectation": "add(2, 3) == 5",
+                                "acceptance_ids": ["A1"]}],
+                }],
+                "sources": {"probes/check.py": t.DEFAULT_PROBE},
+            })
+            (self.scratch / "reply.json").write_text(reply, encoding="utf-8")
+            self.log.append(("prompt", self.scratch.name, len(text)))
+
+    observer, _target, base, _state_path, _acceptance, _private, _log = _auto_inputs(
+        tmp_path, log=log,
+        backend=lambda scratch: MinimalAuthorBackend(scratch, log))
+
+    observer.step()
+
+    assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL, observer.state.reason
+    assert observer.state.packs
+    for entry in observer.state.packs.values():
+        pack = ic.load_pack(entry["path"])
+        assert pack.required is True
+        assert pack.base_sha == base
+        assert pack.ticket_sha == observer.state.ticket_blob_sha256
+        assert pack.target_profile_sha256 == observer.state.profile_sha256
+        assert entry["status"] == "reviewed"
+
+
 def test_auto_flow_real_runs_both_packs_against_base_and_candidates(tmp_path):
     """End to end without a fake runner: each approved pack runs on the base
     and both exact candidate SHAs; candidates PASS, base shows the old bug."""
