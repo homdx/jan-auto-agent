@@ -561,6 +561,12 @@ class KiloServer:
         # boundary for an unrelated Kilo, observer or later REPL session.
         spec = env.pop("CONTEST_ISOLATION_SANDBOX", None)
         env.pop("CONTEST_ISOLATION_PRIVATE_DIR", None)
+        if spec and "KILO_CONFIG_CONTENT" not in env:
+            inherited_overlay = os.environ.get("KILO_CONFIG_CONTENT")
+            if inherited_overlay:
+                # The isolated HOME must materialize the operator overlay too;
+                # it is removed from the child environment after staging.
+                env["KILO_CONFIG_CONTENT"] = inherited_overlay
         child_env = {**os.environ, **env}
         if spec:
             try:
@@ -577,6 +583,12 @@ class KiloServer:
             command[0] = os.path.realpath(binary)
             command = prefix + command
             child_env.update(updates)
+            # server_sandbox has materialized the filtered profile in its
+            # private HOME. The parent-only overlay can include unrelated
+            # provider credentials, so it must not remain in Kilo's process
+            # environment (or be inherited by contestant shell tools).
+            child_env.pop("KILO_CONFIG_CONTENT", None)
+            child_env.pop("CONTEST_KILO_MODELS", None)
         for key in ("CONTEST_ISOLATION_SANDBOX", "CONTEST_ISOLATION_PRIVATE_DIR"):
             child_env.pop(key, None)
         try:

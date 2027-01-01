@@ -1937,7 +1937,37 @@ def _make_backends(config: ContestConfig, out_dir: Path, env: dict | None = None
 
     for workspace in workspaces:
         drop_stale_kilo_file(str(workspace.path), assume_stale=True)
-    server = _start_server(config, out_dir, env=env)
+    server_env = dict(env or {})
+    isolated = bool(server_env.get("CONTEST_ISOLATION_SANDBOX"))
+    if isolated:
+        # server_sandbox replaces HOME so Kilo cannot see the host's provider
+        # config or auth store. Give it only the models in this round; it stages
+        # their profile into the isolated HOME before `kilo serve` starts.
+        models_by_provider: dict[str, list[str]] = {}
+        for agent in config.agents:
+            models_by_provider.setdefault(agent.provider_id, [])
+            if agent.model_id not in models_by_provider[agent.provider_id]:
+                models_by_provider[agent.provider_id].append(agent.model_id)
+            for ref in agent.models:
+                models_by_provider.setdefault(ref.provider_id, [])
+                if ref.model_id not in models_by_provider[ref.provider_id]:
+                    models_by_provider[ref.provider_id].append(ref.model_id)
+        server_env["CONTEST_KILO_MODELS"] = json.dumps(models_by_provider)
+    server = _start_server(config, out_dir, env=server_env or None)
+
+    if isolated:
+        try:
+            offered = KiloClient(server, str(out_dir)).providers()
+        except (KiloHttpError, KiloServerError, ValueError) as exc:
+            server.close()
+            raise KiloServerError(
+                f"isolated kilo serve GET /provider failed before agent prompts: {exc}") from exc
+        failures = roster_on_offer(offered, config.agents, kilo_bin=config.kilo_bin)
+        if failures:
+            server.close()
+            raise KiloServerError(
+                "isolated kilo serve does not offer the contest roster; no agent "
+                "prompt was sent:\n" + "\n".join(failures))
 
     def make_backend(workspace):
         return KiloBackend(server, str(workspace.path),

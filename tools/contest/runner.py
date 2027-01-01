@@ -4200,6 +4200,17 @@ def _is_working(working) -> bool:
 
 # One agent
 
+def _agent_forbidden_paths(worktree, out_dir, scratch_others=(), *,
+                           isolation_active: bool = False) -> tuple:
+    """Paths contestant policy must never approve, including isolated Kilo auth."""
+    paths = tuple(HARD_DENYLIST) + (Path(worktree).parent,) + tuple(scratch_others)
+    if isolation_active:
+        # Kilo needs its profile inside this HOME, but a contestant shell must
+        # not be allowed to read the provider auth file that was staged there.
+        paths += (Path(out_dir) / ".isolation-home",)
+    return paths
+
+
 def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
               config: ContestConfig, ticket_path: Path, out_dir: Path,
               on_transition: Callable[[AgentRun], None],
@@ -4403,7 +4414,8 @@ def run_agent(run: AgentRun, *, backend: ContestBackend, policy: Policy,
             tmp_roots=tuple(tmp_roots) + agent_tmp_globs(tmp_roots, spec.name)
                       + ((agent_tmp_glob,) if agent_tmp_glob else ()),
             # Forbidden paths: the rounds folder, other agents' scratch dirs; this agent's own worktree is allowed (KC-46).
-            forbidden=tuple(HARD_DENYLIST) + (ws.path.parent,) + scratch_others,
+            forbidden=_agent_forbidden_paths(
+                ws.path, out_dir, scratch_others, isolation_active=sandbox is not None),
             ticket_title=Path(ticket_path).name,
             ticket_files=tuple(ticket_files),
             recent_tools=recent,

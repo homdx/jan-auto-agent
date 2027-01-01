@@ -1213,6 +1213,111 @@ def default_policy() -> SandboxIsolationPolicy:
     return SandboxIsolationPolicy.discover()
 
 
+def _merge_kilo_config(base: dict, overlay: dict) -> dict:
+    """Apply Kilo's additive config overlay without replacing operator values."""
+    merged = dict(base or {})
+    for key, value in (overlay or {}).items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            merged[key] = _merge_kilo_config(current, value)
+        elif key not in merged:
+            merged[key] = value
+    return merged
+
+
+def _stage_kilo_roster(home: Path, extra_env: dict) -> None:
+    """Stage just this round's Kilo provider profile in its isolated HOME.
+
+    The sandbox deliberately replaces ``HOME`` and the XDG roots, so a spawned
+    Kilo server cannot see the operator's provider config or auth store.  Copy
+    only the providers/models in ``CONTEST_KILO_MODELS`` and their matching
+    auth records; never copy Kilo's database or unrelated provider credentials.
+    """
+    raw_roster = extra_env.get("CONTEST_KILO_MODELS")
+    if not raw_roster:
+        return
+    try:
+        roster = json.loads(raw_roster)
+    except (TypeError, ValueError) as exc:
+        raise BlackboxIsolationError("contest Kilo model roster is invalid") from exc
+    if (not isinstance(roster, dict)
+            or any(not isinstance(provider, str) or not provider
+                   or not isinstance(models, list)
+                   or any(not isinstance(model, str) or not model for model in models)
+                   for provider, models in roster.items())):
+        raise BlackboxIsolationError("contest Kilo model roster is invalid")
+
+    host_home = Path(os.environ.get("HOME") or Path.home())
+    config_root = Path(os.environ.get("XDG_CONFIG_HOME") or host_home / ".config")
+    data_root = Path(os.environ.get("XDG_DATA_HOME") or host_home / ".local" / "share")
+    source_config = next((path for path in (
+        config_root / "kilo" / "kilo.jsonc",
+        config_root / "kilo" / "kilo.json",
+    ) if path.is_file()), None)
+    source_auth = data_root / "kilo" / "auth.json"
+
+    config: dict = {}
+    if source_config is not None:
+        try:
+            from tools.contest.backend import _jsonc_value
+            config = _jsonc_value(source_config.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise BlackboxIsolationError("cannot read the host Kilo provider config") from exc
+        if not isinstance(config, dict):
+            raise BlackboxIsolationError("host Kilo provider config is not an object")
+
+    raw_overlay = extra_env.get("KILO_CONFIG_CONTENT")
+    if raw_overlay:
+        try:
+            overlay = json.loads(raw_overlay)
+        except (TypeError, ValueError) as exc:
+            raise BlackboxIsolationError("contest Kilo config overlay is invalid") from exc
+        if not isinstance(overlay, dict):
+            raise BlackboxIsolationError("contest Kilo config overlay is not an object")
+        config = _merge_kilo_config(config, overlay)
+
+    configured = config.get("provider")
+    configured = configured if isinstance(configured, dict) else {}
+    selected = {}
+    for provider_id, model_ids in roster.items():
+        provider = configured.get(provider_id)
+        if not isinstance(provider, dict):
+            continue
+        models = provider.get("models")
+        models = models if isinstance(models, dict) else {}
+        selected_models = {model_id: models[model_id] for model_id in model_ids
+                           if model_id in models}
+        if selected_models:
+            selected_provider = dict(provider)
+            selected_provider["models"] = selected_models
+            selected[provider_id] = selected_provider
+
+    staged_config = {key: value for key, value in config.items() if key != "provider"}
+    staged_config["provider"] = selected
+    config_path = home / ".config" / "kilo" / "kilo.jsonc"
+    config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config_path.parent.chmod(0o700)
+    config_path.write_text(json.dumps(staged_config, indent=2) + "\n", encoding="utf-8")
+    config_path.chmod(0o600)
+
+    auth_path = home / ".local" / "share" / "kilo" / "auth.json"
+    if source_auth.is_file():
+        try:
+            auth = json.loads(source_auth.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise BlackboxIsolationError("cannot read the host Kilo auth store") from exc
+        if not isinstance(auth, dict):
+            raise BlackboxIsolationError("host Kilo auth store is not an object")
+        selected_auth = {provider_id: auth[provider_id] for provider_id in roster
+                         if provider_id in auth}
+        auth_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        auth_path.parent.chmod(0o700)
+        auth_path.write_text(json.dumps(selected_auth, indent=2) + "\n", encoding="utf-8")
+        auth_path.chmod(0o600)
+    else:
+        auth_path.unlink(missing_ok=True)
+
+
 def server_sandbox(binary, private_dir, workspaces, base_dir,
                   extra_env: dict | None = None) -> tuple[list[str], dict]:
     """Build the launcher prefix and env for a real ``kilo serve`` child.
@@ -1240,6 +1345,8 @@ def server_sandbox(binary, private_dir, workspaces, base_dir,
         home.chmod(0o700)
     except OSError as exc:
         raise BlackboxIsolationError(f"cannot create the isolated HOME: {exc}") from exc
+    extra = dict(extra_env or {})
+    _stage_kilo_roster(home, extra)
     binary_path = _Path(binary).resolve()
     # Narrow runtime assets: the pytest worker plugin directory and the
     # per-leg worker file's dedicated parent directory, derived from the
@@ -1268,7 +1375,6 @@ def server_sandbox(binary, private_dir, workspaces, base_dir,
                 python_dirs.append(user_site)
         except (OSError, TypeError, ValueError):
             pass
-    extra = dict(extra_env or {})
     for entry in str(extra.get("PYTHONPATH") or "").split(os.pathsep):
         if not entry:
             continue
@@ -1293,6 +1399,10 @@ def server_sandbox(binary, private_dir, workspaces, base_dir,
         hidden_dirs=(),
         env_paths=env_assets)
     updates = dict(extra_env or {})
+    # These are parent-only staging inputs. Do not expose the full config
+    # overlay or provider roster in the Kilo server's child environment.
+    updates.pop("KILO_CONFIG_CONTENT", None)
+    updates.pop("CONTEST_KILO_MODELS", None)
     if python_dirs:
         parts = [p for p in str(updates.get("PYTHONPATH") or "").split(os.pathsep) if p]
         for directory in python_dirs:
