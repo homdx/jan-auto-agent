@@ -1798,6 +1798,13 @@ def run_probe(probe, candidate_root, *, pack_dir=None, scratch_root=None,
     argv = [str(item) for item in spec["argv"]]
     if not argv:
         return _error_record(probe_id, "ERROR", "empty argv", {})
+    # A caller using the active venv's sys.executable may name a symlink
+    # under a hidden HOME. Use its exact system interpreter without mounting
+    # the venv or resolving arbitrary paths supplied by the probe.
+    if argv[0] == sys.executable and sys.prefix != sys.base_prefix:
+        interpreter = Path(sys.executable).resolve()
+        if interpreter.parent in (Path("/usr/bin"), Path("/usr/local/bin")):
+            argv[0] = str(interpreter)
     timeout = float(timeout_sec if timeout_sec is not None else spec["timeout_sec"])
     if not math.isfinite(timeout) or timeout <= 0:
         return _error_record(probe_id, "ERROR", f"invalid timeout {timeout}", {})

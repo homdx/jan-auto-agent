@@ -1292,7 +1292,10 @@ def _stage_kilo_roster(home: Path, extra_env: dict) -> None:
             selected_provider["models"] = selected_models
             selected[provider_id] = selected_provider
 
-    staged_config = {key: value for key, value in config.items() if key != "provider"}
+    # Do not export host MCP credentials, plugins or unrelated instructions
+    # to a round. Retain the host's tool and provider restrictions.
+    policy_keys = ("permission", "tools", "enabled_providers", "disabled_providers")
+    staged_config = {key: config[key] for key in policy_keys if key in config}
     staged_config["provider"] = selected
     config_path = home / ".config" / "kilo" / "kilo.jsonc"
     config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

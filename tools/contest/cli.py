@@ -2456,6 +2456,7 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
     latest = {"path": None}
     started = time.monotonic()
     budget = 600.0
+    failed = threading.Event()
 
     def observe(state_path):
         try:
@@ -2464,6 +2465,7 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
                 acceptance=acceptance, contract=contract, ticket_rel=ticket_rel,
                 roster_path=roster_path, host_config=host_config, launch=launch)
         except Exception as exc:  # noqa: BLE001 — observer never interrupts harvest
+            failed.set()
             logging.getLogger(__name__).warning(
                 "black-box observer failed (%s); contest continues", type(exc).__name__)
 
@@ -2502,7 +2504,7 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
         worker.join(timeout=budget)
         pending = worker
         final_path = latest["path"] or observed_path
-        if not worker.is_alive():
+        if not worker.is_alive() and not failed.is_set():
             try:
                 journal = bo._read_state(private)
                 if (journal and journal.stage in (bo.STAGE_AWAITING_APPROVAL,
@@ -2513,18 +2515,31 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
                     pending.start()
                     pending.join(timeout=max(0.0, deadline - time.monotonic()))
             except Exception as exc:  # noqa: BLE001 — keep entrant exports available
+                failed.set()
                 logging.getLogger(__name__).warning(
                     "black-box final reconciliation failed (%s)", type(exc).__name__)
         if pending.is_alive():
             print("black-box: observer still running after 600s; check observe status "
                   "before --resume", file=sys.stderr)
             return
+        if failed.is_set():
+            return False
         _print_direct_observer_hold(private)
+        return True
 
     return wake, finish
 
 
-def _direct_rework_pending(args, *, config, env, workspaces, state, leg_out,
+def _direct_rework_pending(args, *, private, state, **kwargs):
+    from tools.contest.runner import rework_dispatch_guard
+    with rework_dispatch_guard(private) as acquired:
+        if not acquired:
+            print("black-box: rework dispatch busy or unavailable", file=sys.stderr)
+            return False, state
+        return _dispatch_direct_rework(args, private=private, state=state, **kwargs)
+
+
+def _dispatch_direct_rework(args, *, config, env, workspaces, state, leg_out,
                            private, ticket_path, round_profile, observer_wake):
     """Consume one validated rework request through the shared runner path."""
     from tools.contest import blackbox_observer as bo, interface_check as ic, runner
@@ -2582,6 +2597,9 @@ def _direct_rework_pending(args, *, config, env, workspaces, state, leg_out,
         except Exception:  # noqa: BLE001
             return False, state
         aid = sanitized["acceptance_id"]
+        if _digest != observed.acceptance_map_sha256:
+            print("black-box: rework refused — Acceptance map changed", file=sys.stderr)
+            return False, state
         if aid not in criteria:
             print("black-box: rework refused — unknown Acceptance mapping", file=sys.stderr)
             return False, state
@@ -3203,9 +3221,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             break
         prior, leg = state, leg + 1
 
-    if observer_finish is not None:
-        observer_finish()
-    if direct_observer and direct_private is not None and observer_wake is not None:
+    # No published READY or a timed-out worker must never dispatch an
+    # old request from a previous invocation of this revision.
+    if observer_finish is not None and observer_finish():
         direct_context = None
         try:
             direct_context = dict(

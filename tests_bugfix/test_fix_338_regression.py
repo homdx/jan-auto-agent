@@ -386,6 +386,17 @@ def test_rework_dispatch_validates_approval_identity_and_claim(tmp_path):
         private, current, observer.state, request, budget=1)
     assert ok, reason
     assert pinned and safe["agent"] == "c1"
+    for mismatch in ({"leg": 2}, {"base_sha": "f" * 40},
+                     {"acceptance_map_sha256": "f" * 64}):
+        stale = dataclasses.replace(observer.state, **mismatch)
+        assert not runner_mod.validate_rework_dispatch(
+            private, current, stale, request, budget=1)[0], mismatch
+    # The first matching pack must not hide a withdrawn peer approval.
+    stale = dataclasses.replace(observer.state, packs={
+        k: dict(v) for k, v in observer.state.packs.items()})
+    list(stale.packs.values())[-1]["approval_digest"] = ""
+    assert not runner_mod.validate_rework_dispatch(
+        private, current, stale, request, budget=1)[0]
     assert "message" not in safe and "PRIVATE PROBE SOURCE" not in json.dumps(safe)
     assert not runner_mod.validate_rework_dispatch(
         private, current, observer.state, dict(request, acceptance_id=""), budget=1)[0]
@@ -445,3 +456,68 @@ def test_workflow_dispatches_each_approved_rework_attempt_for_a_new_sha(
     assert len(dispatch_calls) == 2
     assert len(observe_calls) == 5
     assert state.observer["stage"] == "COMPLETE"
+
+    # A refused reconciliation can leave the journal unchanged. Yield to
+    # the operator after the enqueue step instead of looping indefinitely.
+    stages = iter([{"stage": "REWORKING"}, {"stage": "REWORKING"}])
+    assert wf._after_dispatch(driver, state) == wf.EXIT_HOLD
+    assert len(observe_calls) == 7
+    assert len(dispatch_calls) == 2
+
+
+def test_direct_claim_excludes_concurrent_workflow_dispatch(tmp_path, monkeypatch):
+    """Stop the first owner after reading the queue, before durable CLAIMED."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from types import SimpleNamespace
+    from tools.contest import cli, workflow as wf, interface_check as ic
+
+    current = _ready_state()
+    private = tmp_path / "revision"
+    private.mkdir(mode=0o700)
+    ic._write_json_atomic(private / bo.OBSERVER_STATE_FILE, bo.ObserverState(
+        round_no=1, stage=bo.STAGE_RUNNING, rework_budget=1,
+        base_sha=current.base_sha).to_dict())
+    request = dict(agent="c1", old_sha=current.agents[0].commit,
+                   pack_digest="d", attempt=1, acceptance_id="A1")
+    runner.RunnerReworkQueue(private / "rework.json").enqueue(request, current)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def pause(*args, **kwargs):
+        calls.append(True)
+        entered.set()
+        assert release.wait(5)
+        return False, "fixture refusal", {}, ""
+
+    monkeypatch.setattr(runner, "validate_rework_dispatch", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            cli._direct_rework_pending, SimpleNamespace(ticket="1"), config=None,
+            env={}, workspaces=[], state=current, leg_out=tmp_path, private=private,
+            ticket_path=tmp_path / "ticket.md", round_profile=None, observer_wake=None)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(wf.WorkflowError, match="dispatch busy"):
+                wf._rework_pending(None, SimpleNamespace(stages={}), current, private)
+        finally:
+            release.set()
+        assert future.result() == (False, current)
+    assert len(calls) == 1
+
+
+def test_direct_observer_exception_cannot_authorize_old_rework(tmp_path, monkeypatch):
+    """A completed thread alone does not establish a successful observation."""
+    from tools.contest import cli
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("fixture failure")
+
+    monkeypatch.setattr(cli, "_direct_observer_step", fail)
+    wake, finish = cli._direct_observer_worker(
+        None, repo=tmp_path, out_dir=tmp_path, private=tmp_path,
+        acceptance=None, contract=None, ticket_rel=None, roster_path=None,
+        host_config=None, launch=None)
+    assert not finish()
+    wake(_ready_state())
+    assert finish() is False

@@ -2204,6 +2204,14 @@ def _observe_once(driver, state, out, current):
 
 
 def _rework_pending(driver, state, current, private):
+    from tools.contest.runner import rework_dispatch_guard
+    with rework_dispatch_guard(private) as acquired:
+        if not acquired:
+            raise WorkflowError("rework dispatch busy or unavailable")
+        return _dispatch_workflow_rework(driver, state, current, private)
+
+
+def _dispatch_workflow_rework(driver, state, current, private):
     """Claim only a request independently bound to an approved private pack."""
     from tools.contest import blackbox_observer as bo, interface_check as ic, runner
 
@@ -2284,6 +2292,8 @@ def _rework_pending(driver, state, current, private):
         if not ok:
             raise WorkflowError(reason)
         criteria = {item["id"]: item["text"] for item in state.model_review["acceptance_map"]}
+        if ic.sha256_bytes(ic.canonical_bytes(criteria)) != observed.acceptance_map_sha256:
+            raise WorkflowError("Acceptance map changed since approval")
         aid = sanitized["acceptance_id"]
         if aid not in criteria:
             raise WorkflowError("unapproved rework input")
@@ -2387,6 +2397,10 @@ def _after_dispatch(self, state):
                     if state.observer.get("stage") == "REWORKING":
                         # The next idempotent step enqueues the validated request.
                         state.observer = _observe_once(self, state, out, current)
+                        if state.observer.get("stage") == "REWORKING":
+                            # Reconciliation can refuse a changed relay. Return
+                            # the existing hold instead of spinning forever.
+                            break
                         continue
                     if not _rework_pending(self, state, current, _private_dir(self, state)):
                         break

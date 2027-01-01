@@ -20,6 +20,9 @@ def test_server_sandbox_stages_only_the_round_kilo_profile(tmp_path, monkeypatch
     kilo_config.parent.mkdir(parents=True)
     kilo_auth.parent.mkdir(parents=True)
     kilo_config.write_text(json.dumps({
+        "mcp": {"other": {"environment": {"TOKEN": "unrelated-secret"}}},
+        "plugin": ["unrelated-plugin"],
+        "permission": {"edit": "ask"},
         "provider": {
             "round-provider": {
                 "npm": "@ai-sdk/openai-compatible",
@@ -79,6 +82,9 @@ def test_server_sandbox_stages_only_the_round_kilo_profile(tmp_path, monkeypatch
     auth_path = isolated / ".local" / "share" / "kilo" / "auth.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
     auth = json.loads(auth_path.read_text(encoding="utf-8"))
+    assert "unrelated-secret" not in config_path.read_text(encoding="utf-8")
+    assert "plugin" not in config
+    assert config["permission"] == {"edit": "ask"}
     assert set(config["provider"]) == {"round-provider"}
     assert set(config["provider"]["round-provider"]["models"]) == {
         "round-model", "overlay-model"}

@@ -212,6 +212,7 @@ import threading
 import time
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -2089,6 +2090,31 @@ def rework_attempts_for(journal: Mapping, agent: str) -> int:
     return len(keys)
 
 
+@contextmanager
+def rework_dispatch_guard(private: Path):
+    """Serialize direct and workflow dispatch across processes.
+
+    Atomic replacement protects a single write, not the read/claim/run/done
+    transaction. Lock the revision directory inode, which survives journal
+    replacement. Never queue another owner with an already stale round.
+    """
+    import fcntl
+    try:
+        fd = os.open(private, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
 def validate_rework_dispatch(private: Path, current: "RoundState", observed,
                              request: Mapping, *, budget: int,
                              journal: Mapping | None = None,
@@ -2126,6 +2152,9 @@ def validate_rework_dispatch(private: Path, current: "RoundState", observed,
         return False, "observer has not validated rework", {}, ""
     if getattr(observed, "round_no", None) != current.round_no:
         return False, "observer round differs", {}, ""
+    if observed.leg != current.leg or observed.base_sha != current.base_sha:
+        return False, "observer leg or base differs", {}, ""
+    matched = ""
     entries = list(getattr(observed, "packs", {}).values()) or [
         {"digest": observed.pack_digest, "path": observed.pack_path,
          "approval_digest": observed.approval_digest}]
@@ -2151,6 +2180,8 @@ def validate_rework_dispatch(private: Path, current: "RoundState", observed,
                 or review.verdict != "approve" or review.findings
                 or approval.review_verdict != "approve"
                 or approval.base_sha != current.base_sha
+                or approval.acceptance_map_sha256 != observed.acceptance_map_sha256
+                or review.acceptance_map_sha256 != observed.acceptance_map_sha256
                 or approval.round_no != current.round_no):
             return False, "withdrawn or changed approval", {}, ""
         if approval.ticket_path and current.ticket and Path(approval.ticket_path).name != Path(current.ticket).name:
@@ -2159,7 +2190,10 @@ def validate_rework_dispatch(private: Path, current: "RoundState", observed,
                 and approval.target_profile_sha256 != current.profile_sha256):
             return False, "approval profile differs", {}, ""
         if entry.get("digest") == req.get("pack_digest"):
-            return True, "", req, approval.pack_content_hash
+            # A later peer approval may have been withdrawn after enqueue.
+            matched = approval.pack_content_hash
+    if matched:
+        return True, "", req, matched
     return False, "unapproved rework input", {}, ""
 
 
