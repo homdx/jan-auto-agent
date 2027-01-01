@@ -486,6 +486,21 @@ def _fingerprint(private_dir, candidate_paths, hidden_dirs=(), writable_paths=()
     return digest.hexdigest()
 
 
+def _effective_env_paths(env_paths=(), *, cwd=None, runtime_site=True) -> list[Path]:
+    """Return the exact read-only runtime paths the mount builder will expose."""
+    paths = [_resolve(path) for path in env_paths]
+    if runtime_site and cwd is not None and sys.prefix != sys.base_prefix:
+        paths.append(_resolve(sys.prefix))
+    if runtime_site and cwd is not None and site.ENABLE_USER_SITE:
+        try:
+            user_site = Path(site.getusersitepackages())
+            if user_site.is_dir():
+                paths.append(_resolve(user_site))
+        except (OSError, TypeError, ValueError):
+            pass
+    return list(dict.fromkeys(paths))
+
+
 # ── the sandbox builder ─────────────────────────────────────────────────────
 
 def _symlink_or_bind(source: Path, dest: str, writable: bool = False) -> list[str]:
@@ -528,7 +543,8 @@ def _etc_files() -> list[tuple[Path, str]]:
 def build_sandbox_argv(private_dirs, visible_paths, writable_paths, command,
                       *, hidden_dirs=(), env_paths=(), extra_args=(),
                       runtime: str = RUNTIME, unshare_net: bool = True,
-                      cwd: str | os.PathLike | None = None) -> list[str]:
+                      cwd: str | os.PathLike | None = None,
+                      runtime_site: bool = True) -> list[str]:
     """Build the bwrap command line for *command*.
 
     ``private_dirs`` / ``hidden_dirs`` are deliberately not bound.  Every
@@ -548,21 +564,11 @@ def build_sandbox_argv(private_dirs, visible_paths, writable_paths, command,
 
     # A test launched with the host virtualenv needs its interpreter and
     # installed packages. Never expose a private tree through that bind.
-    env_paths = [_resolve(path) for path in env_paths]
-    if cwd is not None and sys.prefix != sys.base_prefix:
-        env_paths.append(_resolve(sys.prefix))
-    # On a system Python, pytest and its plugins are often installed in the
-    # invoking user's site-packages rather than under sys.prefix. The sandbox
-    # keeps that path out of view unless it is explicitly mounted, so expose
-    # only this runtime package directory (read-only), never the user's home.
-    if cwd is not None and site.ENABLE_USER_SITE:
-        try:
-            user_site = Path(site.getusersitepackages())
-            if user_site.is_dir():
-                env_paths.append(_resolve(user_site))
-        except (OSError, TypeError, ValueError):
-            pass
-    env_paths = list(dict.fromkeys(env_paths))
+    # On a system Python, pytest and its plugins may be in the invoking user's
+    # site-packages. Probe callers set runtime_site=False so they never mount
+    # that host path into an approved probe.
+    env_paths = _effective_env_paths(env_paths, cwd=cwd,
+                                     runtime_site=runtime_site)
     for private in private_dirs:
         ok, _ = check_paths(private, visible_paths + writable_paths + env_paths)
         if not ok:
@@ -590,11 +596,25 @@ def build_sandbox_argv(private_dirs, visible_paths, writable_paths, command,
     # Only the /etc entries a resolver, TLS stack or user database needs.
     for src, dest in _etc_files():
         argv += ["--ro-bind", str(src), dest]
-    for path in sorted(set(visible_paths) | set(writable_paths)):
+    writable_set = set(writable_paths)
+    readonly_visible = [path for path in sorted(set(visible_paths))
+                        if path not in writable_set]
+    def _ancestors(path: Path) -> list[Path]:
+        return [*reversed(path.parents), *([path] if path.is_dir() else [])]
+
+    for path in readonly_visible:
+        # A visible input that is not explicitly writable is bound read-only:
+        # a candidate tree or approved probe copy is an input, not scratch.
+        for ancestor in _ancestors(path):
+            if str(ancestor) == "/":
+                continue
+            argv += ["--dir", str(ancestor)]
+        argv += ["--ro-bind", str(path), str(path)]
+    for path in sorted(writable_set):
         # Create the ancestor chain inside the fresh root, then bind the path
         # itself.  The private directory is never in this list, so it does not
         # exist inside the sandbox.
-        for ancestor in [path, *path.parents]:
+        for ancestor in _ancestors(path):
             if str(ancestor) == "/":
                 continue
             argv += ["--dir", str(ancestor)]
@@ -861,12 +881,14 @@ class SandboxIsolationPolicy:
 
     def build_argv(self, private_dirs, candidate_paths, writable_paths, command, *,
                   hidden_dirs=(), env_paths=(), extra_args=(),
-                  unshare_net: bool = True, cwd=None) -> list[str]:
+                  unshare_net: bool = True, cwd=None,
+                  runtime_site: bool = True) -> list[str]:
         """The single mount builder shared by proof and execution."""
         return build_sandbox_argv(
             private_dirs, candidate_paths, writable_paths, command,
             hidden_dirs=hidden_dirs, env_paths=env_paths, extra_args=extra_args,
-            runtime=self.runtime, unshare_net=unshare_net, cwd=cwd)
+            runtime=self.runtime, unshare_net=unshare_net, cwd=cwd,
+            runtime_site=runtime_site)
 
     def _run_probe(self, argv: list[str]) -> tuple[dict | None, str]:
         try:
@@ -891,7 +913,8 @@ class SandboxIsolationPolicy:
     def prove_candidate_denied(self, private_dir, candidate_paths, *,
                                hidden_dirs=(), writable_paths=(),
                                env_paths=(), verifier=None, marker: str | None = None,
-                               hidden_canary: bool = True) -> IsolationProof:
+                               hidden_canary: bool = True, cwd=None,
+                               runtime_site: bool = True) -> IsolationProof:
         """Measure the boundary with a fresh canary, in the real runtime.
 
         A random canary is created inside the private directory (and removed
@@ -924,8 +947,10 @@ class SandboxIsolationPolicy:
         if missing:
             return IsolationProof.refused(missing, runtime=self.runtime)
 
+        effective_env_paths = _effective_env_paths(
+            env_paths, cwd=cwd, runtime_site=runtime_site)
         fingerprint = _fingerprint(private, candidates, hidden, writable,
-                                   env_paths=env_paths, verifier=verifier)
+                                   env_paths=effective_env_paths, verifier=verifier)
         if not private.is_dir():
             return IsolationProof.refused(f"private directory does not exist: {private}",
                                          fingerprint=fingerprint, runtime=self.runtime)
@@ -977,7 +1002,8 @@ class SandboxIsolationPolicy:
                        symlink_arg, str(marker_path) if marker_path else "", parent_rel]
             argv = self.build_argv(
                 [private], candidates, writable, command,
-                hidden_dirs=hidden, env_paths=env_paths, unshare_net=True)
+                hidden_dirs=hidden, env_paths=env_paths, unshare_net=True, cwd=cwd,
+                runtime_site=runtime_site)
             out, error = self._run_probe(argv)
             if out is None:
                 reason = "bubblewrap is missing or unusable: " + (
@@ -993,6 +1019,11 @@ class SandboxIsolationPolicy:
                                               fingerprint=fingerprint, runtime=self.runtime)
             denied, _ = _private_denied(out)
             candidate_readable = out.get("candidate_readable") is True
+            if not candidate_readable and not out.get("candidate_marker"):
+                # An empty candidate has no marker file; a successful directory
+                # listing inside the sandbox still proves it is readable.
+                entries = out.get("candidate_entries")
+                candidate_readable = isinstance(entries, int) and entries >= 0
             symlink_denied = (out.get("symlink_escape_denied") is True
                               and out.get("symlink_stat_leak") == [])
             # The mount table must show the candidate bound and no private mount.
@@ -1082,7 +1113,7 @@ class SandboxIsolationPolicy:
 
     def verify(self, proof: IsolationProof, *, private_dir, candidate_paths,
                hidden_dirs=(), writable_paths=(), env_paths=(),
-               verifier=None) -> IsolationProof:
+               verifier=None, cwd=None, runtime_site=True) -> IsolationProof:
         """Re-check a stored proof: freshness, fingerprint and mounts.
 
         A stale proof, a changed path or a changed mount is a refusal even if
@@ -1098,8 +1129,10 @@ class SandboxIsolationPolicy:
             return IsolationProof.refused(
                 f"stale isolation proof is {age:.0f}s old (limit {self.proof_ttl:.0f}s)",
                 runtime=self.runtime, fingerprint=proof.fingerprint)
+        effective_env_paths = _effective_env_paths(
+            env_paths, cwd=cwd, runtime_site=runtime_site)
         current = _fingerprint(private_dir, candidate_paths, hidden_dirs, writable_paths,
-                               env_paths=env_paths, verifier=verifier)
+                               env_paths=effective_env_paths, verifier=verifier)
         if current != proof.fingerprint:
             return IsolationProof.refused(
                 "isolation proof fingerprint changed (paths or mounts changed)",
@@ -1120,7 +1153,8 @@ class SandboxIsolationPolicy:
 
     def prepare_prefix(self, private_dir, candidate_paths, writable_paths, *,
                        hidden_dirs=(), env_paths=(),
-                       verifier=None) -> tuple[list[str], IsolationProof]:
+                       verifier=None, cwd=None,
+                       runtime_site: bool = True) -> tuple[list[str], IsolationProof]:
         """Build a launcher prefix and a proof from one identical mount spec.
 
         The proof and the returned argv are produced from the same private,
@@ -1145,15 +1179,17 @@ class SandboxIsolationPolicy:
                                 for item in env)]
         proof = self.prove_candidate_denied(
             private, candidates, writable_paths=writable,
-            hidden_dirs=hidden, env_paths=env, verifier=verifier)
+            hidden_dirs=hidden, env_paths=env, verifier=verifier, cwd=cwd,
+            runtime_site=runtime_site)
         if not proof.ok:
             raise BlackboxIsolationError(proof.reason)
         argv = self.build_argv([private], candidates, writable, [],
-                              hidden_dirs=hidden, env_paths=env)
+                              hidden_dirs=hidden, env_paths=env, cwd=cwd,
+                              runtime_site=runtime_site)
         verified = self.verify(
             proof, private_dir=private, candidate_paths=candidates,
             hidden_dirs=hidden, writable_paths=writable, env_paths=env,
-            verifier=verifier)
+            verifier=verifier, cwd=cwd, runtime_site=runtime_site)
         if not verified.ok:
             raise BlackboxIsolationError(verified.reason)
         return argv, verified

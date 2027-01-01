@@ -456,7 +456,13 @@ def _built_in_isolation_policy():
 
 
 def _isolation_identity(policy=None) -> str:
-    """A stable, secret-free identity for the configured boundary runtime."""
+    """A stable, secret-free identity for the configured boundary runtime.
+
+    Includes the measured boundary implementation and the runner version so a
+    changed boundary or runner invalidates cached observer state and never
+    reuses an earlier PASS.  A broken digest degrades to the runtime identity
+    instead of raising into the observer.
+    """
     policy = policy or _built_in_isolation_policy()
     if isinstance(policy, RuntimeIsolation):
         raw = policy.identity()
@@ -464,7 +470,15 @@ def _isolation_identity(policy=None) -> str:
         raw = f"builtin:{getattr(policy, 'runtime', type(policy).__name__)}"
     else:
         raw = type(policy).__name__
-    return ic.sha256_bytes(ic.canonical_bytes({"isolation_runtime": raw}))
+    try:
+        boundary = getattr(ic, "_boundary_digest", lambda: "")()
+    except Exception:  # noqa: BLE001 — a broken boundary digest is not a crash
+        boundary = ""
+    return ic.sha256_bytes(ic.canonical_bytes({
+        "isolation_runtime": raw,
+        "boundary_digest": str(boundary or ""),
+        "runner_version": str(getattr(ic, "RUNNER_VERSION", "")),
+    }))
 
 
 def check_isolation(private_dir, candidate_paths, policy: Optional[IsolationPolicy] = None):
@@ -1575,6 +1589,13 @@ class BlackBoxObserver:
         self._set_stage(STAGE_DRAFTING)
         self._draft(round_state)
 
+    def _clear_stale_results(self) -> None:
+        """Drop verdicts no current run produced (never a stale PASS)."""
+        if self._state.blackbox_status:
+            self._state.blackbox_status = []
+        if self._state.result_digest:
+            self._state.result_digest = ""
+
     def _drop_stale_evidence(self, reason: str) -> None:
         """Remove PASS evidence no current run produced.
 
@@ -1582,10 +1603,7 @@ class BlackBoxObserver:
         not leave a previous PASS behind: the next reader must see NOT RUN, not
         a stale verdict.
         """
-        if self._state.blackbox_status:
-            self._state.blackbox_status = []
-        if self._state.result_digest:
-            self._state.result_digest = ""
+        self._clear_stale_results()
         self._state.isolated = False
         self._state.isolation_reason = reason
 
@@ -1753,10 +1771,12 @@ class BlackBoxObserver:
                 timeout_scale=self.inputs.timeout_scale,
                 acceptance_map=self.inputs.acceptance_map)
         except Exception as exc:  # noqa: BLE001 — infrastructure problem, not a rework
+            self._clear_stale_results()
             self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
                             reason=f"pack run refused: {exc}")
             return
         if summary.get("status") != "RUN":
+            self._clear_stale_results()
             self._set_stage(STAGE_NOT_RUN,
                             reason=summary.get("reason", "no run produced"))
             return
@@ -1766,7 +1786,11 @@ class BlackBoxObserver:
         # Look for reproducible FAILs mapped to an Acceptance ID.
         comparison = summary.get("comparison", {})
         if any(c.get("status") not in ("PASS", "FAIL") for c in comparison.get("candidates", [])):
-            self._set_stage(STAGE_NOT_RUN, reason="unavailable baseline or candidate evidence")
+            self._clear_stale_results()
+            reason = ("infrastructure: measured probe boundary failed; no verdict"
+                      if _comparison_infrastructure(comparison)
+                      else "unavailable baseline or candidate evidence")
+            self._set_stage(STAGE_NOT_RUN, reason=reason)
             return
         next_rework = self._find_rework(comparison, eligible, round_state)
         if next_rework is not None:
@@ -2852,17 +2876,23 @@ class BlackBoxObserver:
                     timeout_scale=self.inputs.timeout_scale,
                     acceptance_map=self.inputs.acceptance_map)
             except Exception as exc:  # noqa: BLE001 — infrastructure, not a rework
+                self._clear_stale_results()
                 self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
                                 reason=f"pack run refused: {exc}")
                 return self._state
             summaries[digest] = summary
             if summary.get("status") != "RUN":
+                self._clear_stale_results()
                 self._set_stage(STAGE_NOT_RUN,
                                 reason=summary.get("reason", "no run produced"))
                 return self._state
             comparison = summary.get("comparison", {})
             if any(c.get("status") not in ("PASS", "FAIL") for c in comparison.get("candidates", [])):
-                self._set_stage(STAGE_NOT_RUN, reason="unavailable baseline or candidate evidence")
+                self._clear_stale_results()
+                reason = ("infrastructure: measured probe boundary failed; no verdict"
+                          if _comparison_infrastructure(comparison)
+                          else "unavailable baseline or candidate evidence")
+                self._set_stage(STAGE_NOT_RUN, reason=reason)
                 return self._state
             self._state.result_digest = ic.sha256_bytes(
                 ic.canonical_bytes(comparison))
@@ -3204,6 +3234,19 @@ def observe_round(observer: BlackBoxObserver, **kwargs) -> ObserverState:
 # ---------------------------------------------------------------------------
 # Redacted status
 # ---------------------------------------------------------------------------
+
+def _comparison_infrastructure(comparison) -> bool:
+    """True when any comparison cell records a boundary/infrastructure failure."""
+    for candidate in (comparison or {}).get("candidates", []) or []:
+        if not isinstance(candidate, Mapping):
+            continue
+        if candidate.get("infrastructure"):
+            return True
+        for probe in candidate.get("probes", []) or []:
+            if isinstance(probe, Mapping) and probe.get("infrastructure"):
+                return True
+    return False
+
 
 def redacted_status(state: ObserverState) -> dict:
     """The secret-free status the workflow and operator may read.

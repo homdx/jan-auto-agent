@@ -9,6 +9,18 @@ import time
 
 import pytest
 
+
+def _sandbox_supported():
+    try:
+        from tools.contest.isolation import SandboxIsolationPolicy
+        return SandboxIsolationPolicy.discover().runtime_supported()
+    except Exception:  # noqa: BLE001 — no boundary means no probe execution
+        return False
+
+
+requires_sandbox = pytest.mark.skipif(
+    not _sandbox_supported(), reason="requires a working bubblewrap runtime")
+
 from tools.contest import blackbox_observer as bo
 from tools.contest import interface_check as ic
 from tools.contest import target_profile
@@ -122,7 +134,10 @@ def test_harvest_turns_target_git_spawn_failure_into_rework(tmp_path, monkeypatc
     assert result.facts["tests_run"] == "NOT RUN"
 
 
+@requires_sandbox
 def test_probe_timeout_keeps_partial_stdout_and_stderr(tmp_path):
+    candidate_root = tmp_path / "candidate"
+    candidate_root.mkdir()
     probe = {
         "id": "partial-timeout",
         "argv": [sys.executable, "-c",
@@ -134,7 +149,11 @@ def test_probe_timeout_keeps_partial_stdout_and_stderr(tmp_path):
         "checks": [{"id": "c", "expectation": "", "acceptance_ids": []}],
     }
 
-    result = ic.run_probe(probe, tmp_path, scratch_root=tmp_path / "scratch")
+    # Probe results now live outside the candidate input tree.  Keep scratch
+    # beside the candidate so the isolation boundary can mount it writable
+    # without making candidate-controlled paths writable.
+    result = ic.run_probe(
+        probe, candidate_root, scratch_root=tmp_path / "scratch")
 
     assert result["status"] == "ERROR"
     assert "stdout-before-timeout" in result["stdout"]

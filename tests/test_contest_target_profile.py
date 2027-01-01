@@ -302,6 +302,32 @@ def test_selector_rejects_escaping_symlinks(tmp_path):
     assert "tests/link.py" not in select_changed_files(wt, base, ("tests",), head=False)
 
 
+def test_selector_preserves_repo_local_single_hop_tier_links(tmp_path):
+    repo, base = _repo(tmp_path, DEFAULT)
+    wt, _ = _worktree(repo, base)
+    tier = wt / ".smoke_tests"
+    tier.mkdir()
+    (tier / "tier.py").symlink_to("../tests/test_base.py")
+    (tier / "nested.py").symlink_to("tier.py")
+    (tier / "broken.py").symlink_to("../tests/missing.py")
+    assert set(select_changed_files(wt, base, (".smoke_tests",), head=False)) == {
+        ".smoke_tests/tier.py"}
+    _git(wt, "add", ".smoke_tests/tier.py")
+    _git(wt, "commit", "-q", "-m", "tier link")
+    assert set(select_changed_files(wt, base, (".smoke_tests",), head=True)) == {
+        ".smoke_tests/tier.py"}
+    _git(wt, "add", ".smoke_tests/nested.py")
+    _git(wt, "commit", "-q", "-m", "nested link")
+    assert set(select_changed_files(wt, base, (".smoke_tests",), head=False)) == {
+        ".smoke_tests/tier.py"}
+    with pytest.raises(TargetConfigError):
+        select_changed_files(wt, base, (".smoke_tests",), head=True)
+    _git(wt, "add", ".smoke_tests/broken.py")
+    _git(wt, "commit", "-q", "-m", "broken link")
+    with pytest.raises(TargetConfigError):
+        select_changed_files(wt, base, (".smoke_tests",), head=True)
+
+
 # ── explicit command execution ──────────────────────────────────────────────
 
 

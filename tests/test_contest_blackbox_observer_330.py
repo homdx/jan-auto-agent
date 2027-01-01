@@ -29,6 +29,18 @@ from tools.contest import interface_check as ic  # noqa: E402
 import tests.test_contest_interface_check as t  # noqa: E402
 
 
+def _sandbox_supported():
+    try:
+        from tools.contest.isolation import SandboxIsolationPolicy
+        return SandboxIsolationPolicy.discover().runtime_supported()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+requires_sandbox = pytest.mark.skipif(
+    not _sandbox_supported(), reason="requires a working bubblewrap runtime")
+
+
 def _author_reply(prompt):
     return json.dumps({
         "pack_id": "obs",
@@ -649,6 +661,7 @@ def test_auto_author_host_pins_fields_and_required_policy(tmp_path):
         assert entry["status"] == "reviewed"
 
 
+@requires_sandbox
 def test_auto_flow_real_runs_both_packs_against_base_and_candidates(tmp_path):
     """End to end without a fake runner: each approved pack runs on the base
     and both exact candidate SHAs; candidates PASS, base shows the old bug."""
@@ -1310,6 +1323,7 @@ def test_review_map_and_route_mapping_aliases():
                                                  ("q", "http://q/v1", "m2")]
 
 
+@requires_sandbox
 def test_auto_flow_with_roster_and_peer_identities(tmp_path, monkeypatch):
     """With a roster, the effective routes come from it and the run accepts a
     pack whose author/reviewer are entrant routes (peer review), not the
@@ -1385,6 +1399,7 @@ def test_blackbox_wait_logs_minute_heartbeat_and_final_state(tmp_path, caplog):
     assert "IDLE elapsed" in caplog.text
 
 
+@requires_sandbox
 def test_cli_approval_preserves_routes_and_runs_all_packs(tmp_path):
     from tools.contest import cli
 
@@ -1467,6 +1482,7 @@ def test_automatic_sessions_wait_for_first_ready(tmp_path):
     assert observer.state.stage == bo.STAGE_AWAITING_APPROVAL
 
 
+@requires_sandbox
 def test_observe_models_override_replaces_static_roster(tmp_path, monkeypatch):
     from tools.contest import cli
 
@@ -1571,6 +1587,7 @@ def test_completed_handoff_never_logs_private_paths(tmp_path, caplog):
     assert "Reviewer prompt:" not in caplog.text
 
 
+@requires_sandbox
 def test_failed_isolation_clears_stale_pass_on_resume(tmp_path, monkeypatch):
     observer, target, base, _, acceptance, _, _ = _auto_inputs(tmp_path)
     observer.step()

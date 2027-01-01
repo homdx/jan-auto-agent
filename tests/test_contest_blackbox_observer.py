@@ -27,6 +27,18 @@ from tools.contest import interface_check as ic  # noqa: E402
 import tests.test_contest_interface_check as t  # noqa: E402
 
 
+def _sandbox_supported():
+    try:
+        from tools.contest.isolation import SandboxIsolationPolicy
+        return SandboxIsolationPolicy.discover().runtime_supported()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+requires_sandbox = pytest.mark.skipif(
+    not _sandbox_supported(), reason="requires a working bubblewrap runtime")
+
+
 def _prove_isolated(private_dir, candidate_paths):
     return True, ""
 
@@ -472,6 +484,7 @@ def test_two_observers_share_one_draft_and_reject_pack_drift(tmp_path):
     assert not observer._results_dir().exists()
 
 
+@requires_sandbox
 def test_verified_failures_get_individual_budgets_and_fresh_confirmation(tmp_path, monkeypatch):
     from tools.contest.runner import RunnerReworkQueue
 
@@ -506,6 +519,7 @@ def test_verified_failures_get_individual_budgets_and_fresh_confirmation(tmp_pat
         assert "black-box" not in request["message"]
 
 
+@requires_sandbox
 def test_unreproduced_failure_never_enqueues(tmp_path, monkeypatch):
     from tools.contest.runner import RunnerReworkQueue
 
@@ -533,6 +547,7 @@ def test_unreproduced_failure_never_enqueues(tmp_path, monkeypatch):
     assert not (private / "queue.json").exists()
 
 
+@requires_sandbox
 def test_cli_host_adapter_approval_and_verified_run(tmp_path, monkeypatch):
     from tools.contest import cli, draft
 

@@ -29,6 +29,18 @@ if str(ROOT) not in sys.path:
 from tools.contest import interface_check as ic  # noqa: E402
 
 
+def _sandbox_supported():
+    try:
+        from tools.contest.isolation import SandboxIsolationPolicy
+        return SandboxIsolationPolicy.discover().runtime_supported()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+requires_sandbox = pytest.mark.skipif(
+    not _sandbox_supported(), reason="requires a working bubblewrap runtime")
+
+
 PROFILE = {
     "version": 1,
     "test_roots": ["tests"],
@@ -393,6 +405,7 @@ def test_compare_cells_mappings():
 # End-to-end run, candidate kinds, resume
 # ---------------------------------------------------------------------------
 
+@requires_sandbox
 def test_run_clone_only_candidate_and_resume(tmp_path):
     target, base, bundle, approval, state, acceptance = prepared(tmp_path)
     cand = tmp_path / "c1"
@@ -431,6 +444,7 @@ def test_run_clone_only_candidate_and_resume(tmp_path):
     assert before == after
 
 
+@requires_sandbox
 def test_linked_worktree_dirty_ignored_and_nonready_skipped(tmp_path):
     target, base, bundle, approval, state, acceptance = prepared(tmp_path)
     wt, sha = worktree_candidate(target, tmp_path, "c2", FIXED, dirty=BROKEN)
@@ -702,6 +716,7 @@ def test_cli_review_requires_reviewer_identity(tmp_path):
     assert "reviewer identity is required" in result.stderr
 
 
+@requires_sandbox
 def test_cli_validate_and_run(tmp_path):
     target, base, bundle, approval, state, acceptance = prepared(tmp_path)
     env = dict(os.environ)
@@ -800,6 +815,7 @@ def test_system_report_covers_failures_and_redacts_probe_output(tmp_path):
     assert "[REDACTED]" in markdown
 
 
+@requires_sandbox
 def test_candidate_profile_edit_does_not_change_pin(tmp_path):
     target, base, bundle, approval, state, acceptance = prepared(tmp_path)
     cand, _unused = clone_candidate(tmp_path, target, "c1p", FIXED)
@@ -984,6 +1000,7 @@ def test_empty_pack_is_not_run(tmp_path):
     assert "empty required pack" in manifest["reason"]
 
 
+@requires_sandbox
 def test_resume_reconciles_candidates_even_with_cached_baseline(tmp_path, monkeypatch):
     target, base, bundle, _, state, _ = prepared(tmp_path)
     out = tmp_path / "out"
@@ -1035,6 +1052,7 @@ def test_invalid_approval_chain_runs_no_probes(tmp_path, monkeypatch, change):
         ic.run_blackbox(state, bundle, target=target, output=tmp_path / "out")
 
 
+@requires_sandbox
 def test_probe_gets_pinned_sha_and_absolute_paths(tmp_path, monkeypatch):
     target, base, bundle, _, state, _ = prepared(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -1051,6 +1069,7 @@ def test_probe_gets_pinned_sha_and_absolute_paths(tmp_path, monkeypatch):
     assert ic._common_dir(target) == str((target / ".git").resolve())
 
 
+@requires_sandbox
 def test_review_and_approval_use_host_overlay_and_committed_ticket(tmp_path, monkeypatch):
     from tools.contest import draft
 
@@ -1120,6 +1139,7 @@ def test_draft_accepts_loaded_profile_and_strict_review(tmp_path):
         assert result.verdict == "revise"
 
 
+@requires_sandbox
 def test_late_ready_and_read_only_comparison(tmp_path, monkeypatch):
     target, base, bundle, _, state, _ = prepared(tmp_path)
     out = tmp_path / "out"
@@ -1145,6 +1165,7 @@ def test_late_ready_and_read_only_comparison(tmp_path, monkeypatch):
     assert calls == [sha]
 
 
+@requires_sandbox
 def test_malformed_probe_bytes_are_persisted_as_error(tmp_path):
     target, base, bundle, _, state, _ = prepared(tmp_path)
     (bundle / "probes/check.py").write_text(

@@ -444,19 +444,65 @@ def _validate_relative_path(path: str, root: str | None = None) -> str:
     return path.replace("\\", "/")
 
 
-def _safe_regular(path: Path, root: Path) -> bool:
-    """True when *path* is a regular file and not a link that leaves *root*."""
+def _safe_regular(path: Path, root: Path, repo_root: Path | None = None) -> bool:
+    """True for a regular file or a repository-local single-hop file link.
+
+    A symlink is accepted only when it names a relative target that stays
+    inside *repo_root* (the repository when given, else *root*), is not itself
+    a symlink (nested link), exists and is a regular file.  Repository-local
+    single-hop tier links such as ``.smoke_tests/x.py -> ../tests/x.py`` are
+    preserved; broken links, escaping links, directory links, special files and
+    links reached through a symlinked directory are not test files.
+    """
+    boundary = Path(repo_root if repo_root is not None else root)
+    boundary_abs = Path(os.path.abspath(boundary))
+    root_abs = Path(os.path.abspath(root))
+
+    def _components_clean(entry: Path, stop: Path) -> bool:
+        current = Path(os.path.abspath(entry))
+        while current != stop and current != current.parent:
+            if current.is_symlink():
+                return False
+            current = current.parent
+        return current == stop
+
+    def _under(candidate: Path, base: Path) -> bool:
+        try:
+            resolved = candidate.resolve()
+        except (OSError, RuntimeError):
+            return False
+        return resolved != base and base in resolved.parents
+
     try:
-        resolved_root = root.resolve()
-        resolved = path.resolve()
+        path_abs = Path(os.path.abspath(path))
+        try:
+            path_abs.relative_to(root_abs)
+        except ValueError:
+            return False
+        if path.is_symlink():
+            link = os.readlink(path)
+            if not isinstance(link, str) or "\0" in link or not link:
+                return False
+            if os.path.isabs(link) or _DRIVE_RE.match(link):
+                return False
+            target = Path(os.path.normpath(os.path.join(str(path.parent), link)))
+            if target.is_symlink():
+                return False
+            if not target.is_file():
+                return False
+            if not _under(target, boundary.resolve()):
+                return False
+            if not _components_clean(path.parent, root_abs):
+                return False
+            if not _components_clean(target.parent, boundary_abs):
+                return False
+            return True
+        if not path.is_file():
+            return False
+        if not _under(path, root.resolve()):
+            return False
+        return _components_clean(path.parent, root_abs)
     except (OSError, RuntimeError):
-        return False
-    if resolved == resolved_root or resolved_root not in resolved.parents:
-        return False
-    try:
-        return path.is_file() and not path.is_symlink() or (
-            path.is_file() and resolved_root in resolved.parents)
-    except OSError:
         return False
 
 
@@ -555,7 +601,8 @@ def select_changed_files(repo, base: str, roots: Sequence[str], *,
                     out.append(rel)
             else:
                 # The path may belong to any root, so check it against each.
-                if any(_safe_regular(repo / rel, repo / root) for root in roots):
+                if any(_safe_regular(repo / rel, repo / root, repo_root=repo)
+                       for root in roots):
                     out.append(rel)
     return out
 
@@ -713,8 +760,37 @@ def run_profile_tests(cwd, profile: TargetProfile, *, budget_sec: float | None =
     # Keep target commands argv-based and only hand commands that are actually
     # pytest to that bridge; arbitrary profile commands stay shell-free/local.
     if sandbox is not None and private_dir is not None:
-        isolated = list(sandbox.build_argv([private_dir], [root], [root], argv,
-                                      hidden_dirs=tuple(hidden_dirs), cwd=root))
+        try:
+            if hasattr(sandbox, "prepare_prefix"):
+                prefix, proof = sandbox.prepare_prefix(
+                    private_dir, [root], [root],
+                    hidden_dirs=tuple(hidden_dirs), cwd=root)
+                if not getattr(proof, "ok", False):
+                    return CommandResult(
+                        "NOT RUN", None, "", "", list(argv), 0.0,
+                        "infrastructure: isolation proof failed: "
+                        + (getattr(proof, "reason", "") or "unknown boundary failure"))
+                isolated = list(prefix) + list(argv)
+            elif hasattr(sandbox, "prove_candidate_denied"):
+                proof = sandbox.prove_candidate_denied(
+                    private_dir, [root], writable_paths=[root],
+                    hidden_dirs=tuple(hidden_dirs), cwd=root)
+                if not getattr(proof, "ok", False):
+                    return CommandResult(
+                        "NOT RUN", None, "", "", list(argv), 0.0,
+                        "infrastructure: isolation proof failed: "
+                        + (getattr(proof, "reason", "") or "unknown boundary failure"))
+                isolated = list(sandbox.build_argv(
+                    [private_dir], [root], [root], argv,
+                    hidden_dirs=tuple(hidden_dirs), cwd=root))
+            else:
+                isolated = list(sandbox.build_argv(
+                    [private_dir], [root], [root], argv,
+                    hidden_dirs=tuple(hidden_dirs), cwd=root))
+        except Exception as exc:  # noqa: BLE001 — broken boundary never passes
+            return CommandResult(
+                "NOT RUN", None, "", "", list(argv), 0.0,
+                f"infrastructure: isolation failed: {type(exc).__name__}: {exc}")
         result = run_command(isolated, root, budget_sec=budget, timeout_sec=None)
     elif pytest_runner is not None and invokes_pytest(argv):
         result = pytest_runner(argv, cwd=cwd, budget_sec=budget)

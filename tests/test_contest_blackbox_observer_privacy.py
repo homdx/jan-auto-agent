@@ -123,3 +123,16 @@ def test_reports_reveal_only_stage_and_digest():
     assert "f" * 64 in report
     assert "secret/bundle" not in report
     assert "probe" not in report.lower()
+
+
+def test_isolation_identity_tracks_boundary_and_runner_changes(monkeypatch):
+    from tools.contest import interface_check as ic
+
+    policy = bo.IsolationPolicy()
+    monkeypatch.setattr(ic, "_boundary_digest", lambda: "1" * 64, raising=False)
+    first = bo._isolation_identity(policy)
+    monkeypatch.setattr(ic, "_boundary_digest", lambda: "2" * 64, raising=False)
+    second = bo._isolation_identity(policy)
+    assert second != first
+    monkeypatch.setattr(ic, "RUNNER_VERSION", "other-runner")
+    assert bo._isolation_identity(policy) != second

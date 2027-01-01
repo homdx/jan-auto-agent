@@ -28,7 +28,19 @@ if str(ROOT) not in sys.path:
 
 from tools.contest import interface_check as ic  # noqa: E402
 
-pytestmark = pytest.mark.xdist_group(name="port_bound_http_servers")
+def _sandbox_supported():
+    try:
+        from tools.contest.isolation import SandboxIsolationPolicy
+        return SandboxIsolationPolicy.discover().runtime_supported()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+pytestmark = [
+    pytest.mark.xdist_group(name="port_bound_http_servers"),
+    pytest.mark.skipif(not _sandbox_supported(),
+                       reason="requires a working bubblewrap runtime"),
+]
 
 PROFILE = {
     "version": 1,

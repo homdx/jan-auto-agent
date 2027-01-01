@@ -549,7 +549,7 @@ def _pack_from_dict(value):
     if not isinstance(value, Mapping):
         raise PackError("pack.json must be a JSON object")
     _require_keys(value, PACK_KEYS, "pack.json")
-    if isinstance(value["version"], bool) or value["version"] != PROTOCOL_VERSION:
+    if type(value["version"]) is not int or value["version"] != PROTOCOL_VERSION:
         raise PackError(f"pack version must be {PROTOCOL_VERSION}, got {value['version']!r}")
     pack_id = _safe_id(value["pack_id"], "pack_id")
     if not isinstance(value["required"], bool):
@@ -1164,15 +1164,20 @@ def _reject_private_test_imports(sources):
                 f"probe source {path!r} has invalid Python syntax at line "
                 f"{exc.lineno or '?'}: {exc.msg}") from exc
         for node in ast.walk(tree):
-            module = None
             if isinstance(node, ast.Import):
                 names = [item.name for item in node.names]
             elif isinstance(node, ast.ImportFrom):
                 names = [node.module or ""]
+                # ``from tests import x`` is caught through the module, but a
+                # relative/from-import that names a private submodule directly
+                # must be caught too.
+                if node.module in (None, "") and getattr(node, "level", 0):
+                    names.extend(item.name for item in node.names)
             else:
                 continue
             for name in names:
-                if name == "tests" or name.startswith("tests."):
+                root = name.split(".", 1)[0]
+                if root in ("tests", "tests_bugfix"):
                     raise PackError(
                         f"probe source {path!r} imports private test module {name!r}")
 
@@ -1723,19 +1728,56 @@ def _install_signal_handlers():
         pass
 
 
+def _candidate_marker(candidate_root, pack_copy):
+    """A readable regular file inside the candidate, for the isolation proof."""
+    try:
+        for current, dirs, files in os.walk(candidate_root, followlinks=False):
+            dirs.sort()
+            for name in sorted(files):
+                path = Path(current) / name
+                if path.is_file() and not path.is_symlink():
+                    return str(path.resolve())
+    except OSError:
+        pass
+    fallback = Path(pack_copy) / PACK_FILE
+    if fallback.is_file():
+        return str(fallback.resolve())
+    return ""
+
+
+def _infrastructure_record(probe_id, reason, *, isolation=None, stdout="", stderr=""):
+    """An ERROR cell for a boundary/infrastructure failure, never a verdict."""
+    record = _error_record(probe_id, "ERROR", reason, {},
+                           stdout=stdout, stderr=stderr)
+    record["infrastructure"] = True
+    if isolation:
+        record["isolation"] = isolation
+    return record
+
+
+def _sandbox_policy():
+    """The built-in measured boundary, imported lazily so a broken module is
+    a named refusal rather than an import-time failure."""
+    from tools.contest.isolation import SandboxIsolationPolicy
+    return SandboxIsolationPolicy.discover()
+
+
 def run_probe(probe, candidate_root, *, pack_dir=None, scratch_root=None,
               result_file=None, env=None, port=None, timeout_sec=None,
               runner_version=RUNNER_VERSION, extra_env=None,
-              allow_inherited_env=False, expected_pack_hash=None):
-    """Run one probe against *candidate_root* and return its validated record.
+              allow_inherited_env=False, expected_pack_hash=None,
+              sandbox_policy=None):
+    """Run one probe inside a measured sandbox and return its validated record.
 
-    The argv runs with ``shell=False`` in a fresh scratch copy of the pack, with
-    ``CANDIDATE_ROOT``, ``SCRATCH_DIR``, ``RESULT_FILE`` and ``CANDIDATE_SHA``
-    (and ``PORT`` when the probe needs one).  The environment is the minimal
-    allowlist by default.  The probe must exit zero and write one JSON object to
-    RESULT_FILE; anything else is ERROR with a specific reason.  Scratch is
-    removed in ``finally``.  No output file is written here; the caller persists
-    the returned record atomically.
+    The argv runs with ``shell=False`` inside the same bubblewrap mount
+    specification that the canary proof measured: a fresh scratch copy of the
+    approved pack, the disposable candidate tree (read-only), a dedicated
+    writable scratch/result location and the runtime files.  Approval files,
+    original packs, other candidates, host HOME and unrelated output are not
+    mounted at all.  ``CANDIDATE_ROOT``, ``SCRATCH_DIR``, ``RESULT_FILE``,
+    ``CANDIDATE_SHA`` and (when needed) ``PORT`` are exported.  A failed
+    boundary measurement returns an explicit infrastructure ERROR before any
+    process starts.  Scratch is removed in ``finally``.
     """
     spec = _probe_dict(probe)
     probe_id = str(spec["id"])
@@ -1749,20 +1791,59 @@ def run_probe(probe, candidate_root, *, pack_dir=None, scratch_root=None,
     if not candidate_root.is_dir():
         return _error_record(probe_id, "ERROR",
                             f"candidate root {candidate_root} is not a directory", {})
+    candidate_root = candidate_root.resolve()
     base = Path(scratch_root).resolve() if scratch_root is not None else Path(
         tempfile.mkdtemp(prefix="blackbox-probe-"))
     pack_copy = base / "pack"
     work = base / "work"
-    result_path = Path(result_file).resolve() if result_file is not None else base / "result.json"
+    result_dir = base / "result"
+    result_path_error = ""
+    if result_file is None:
+        result_path = result_dir / "result.json"
+    else:
+        result_path = Path(result_file).expanduser()
+        if not result_path.is_absolute():
+            result_path = base / result_path
+        # Do not resolve through a caller-supplied link before checking it.
+        result_path = Path(os.path.abspath(result_path))
+        try:
+            result_path.relative_to(base)
+        except ValueError:
+            result_path_error = (
+                "RESULT_FILE must be inside the dedicated probe scratch directory")
+        else:
+            current = base
+            for part in result_path.relative_to(base).parts[:-1]:
+                current = current / part
+                if current.is_symlink():
+                    result_path_error = "RESULT_FILE parent path contains a symlink"
+                    break
+            if not result_path_error and result_path.is_symlink():
+                result_path_error = "RESULT_FILE cannot be a symlink"
+        result_dir = result_path.parent
+    private_base = None
+    placeholder_stat = None
     try:
         base.mkdir(parents=True, exist_ok=True)
+        if result_path_error:
+            return _error_record(probe_id, "ERROR", result_path_error, {})
         work.mkdir(parents=True, exist_ok=True)
+        result_dir.mkdir(parents=True, exist_ok=True)
+        (work / "home").mkdir(exist_ok=True)
+        (work / "tmp").mkdir(exist_ok=True)
         if pack_dir is not None:
             _copy_pack_source(Path(pack_dir), pack_copy)
             if expected_pack_hash and pack_content_hash(pack_copy) != expected_pack_hash:
                 raise ApprovalError("probe snapshot differs from approved pack")
         env_map = _minimal_env(extra_env or env, allow_inherited_env)
         env_map.update({
+            "HOME": str(work / "home"),
+            "TMPDIR": str(work / "tmp"),
+            "TMP": str(work / "tmp"),
+            "TEMP": str(work / "tmp"),
+            "XDG_CONFIG_HOME": str(work / "home" / ".config"),
+            "XDG_CACHE_HOME": str(work / "home" / ".cache"),
+            "XDG_DATA_HOME": str(work / "home" / ".local" / "share"),
             "CANDIDATE_ROOT": str(candidate_root.resolve()),
             "SCRATCH_DIR": str(work),
             "RESULT_FILE": str(result_path),
@@ -1774,15 +1855,102 @@ def run_probe(probe, candidate_root, *, pack_dir=None, scratch_root=None,
         })
         if spec.get("needs_port"):
             env_map["PORT"] = str(port if port is not None else _allocate_port())
+
+        # A dedicated private directory outside the candidate and scratch so
+        # the proof can create its canary there without entering any mount.
+        private_base = Path(tempfile.mkdtemp(prefix="blackbox-private-"))
+        private_dir = private_base / "private"
+        private_dir.mkdir(mode=0o700)
+        env_assets = [pack_copy] if pack_copy.exists() else []
+        cwd = pack_copy if pack_copy.exists() else base
+        marker = _candidate_marker(candidate_root, pack_copy)
+        # Minimum writable result: bind the result file itself when its parent
+        # would be (or contain) the candidate or approved pack, so a writable
+        # directory can never make the candidate tree writable.
+        bind_result_file = result_file is not None or (
+            result_dir == candidate_root
+            or candidate_root.is_relative_to(result_dir)
+            or (pack_copy.exists() and (result_dir == pack_copy
+                                        or pack_copy.is_relative_to(result_dir))))
+        result_writable = result_path if bind_result_file else result_dir
+        if result_path.is_symlink() or (result_path.exists()
+                                        and not result_path.is_file()):
+            return _error_record(probe_id, "ERROR",
+                                 f"invalid RESULT_FILE {result_path}", {})
+        protected = [candidate_root, pack_copy]
+        if pack_dir is not None:
+            protected.append(Path(pack_dir).resolve())
+        for area in protected:
+            try:
+                inside = result_path == area or area in result_path.parents
+            except OSError:
+                inside = False
+            if inside:
+                return _error_record(
+                    probe_id, "ERROR",
+                    f"RESULT_FILE {result_path} is inside a protected input tree", {})
+        # Always start from an empty result file: a previous run's content (or
+        # a stale PASS in a reused scratch directory) must never be read as
+        # this execution's output when the probe writes nothing.
+        try:
+            with result_path.open("wb"):
+                pass
+            placeholder_stat = result_path.stat()
+        except OSError as exc:
+            return _error_record(probe_id, "ERROR",
+                                 f"cannot prepare RESULT_FILE: {exc}", {})
+        writable_paths = [work, result_writable]
+        try:
+            policy = sandbox_policy if sandbox_policy is not None else _sandbox_policy()
+            if not policy.runtime_supported():
+                return _infrastructure_record(
+                    probe_id,
+                    "infrastructure: isolation runtime unavailable: "
+                    + policy.unsupported_reason(),
+                    isolation={"ok": False, "reason": policy.unsupported_reason(),
+                               "runtime": getattr(policy, "runtime", "")})
+            proof = policy.prove_candidate_denied(
+                private_dir, [candidate_root],
+                writable_paths=writable_paths,
+                env_paths=env_assets, marker=marker, cwd=cwd,
+                runtime_site=False)
+            evidence = {
+                "ok": bool(proof.ok), "reason": proof.reason,
+                "runtime": getattr(proof, "runtime", ""),
+                "fingerprint": getattr(proof, "fingerprint", ""),
+            }
+            if not proof.ok:
+                return _infrastructure_record(
+                    probe_id,
+                    "infrastructure: isolation proof failed: "
+                    + (proof.reason or "unknown boundary failure"),
+                    isolation=evidence)
+            # The proof is freshly measured for this probe, with the same
+            # candidate, writable paths, runtime assets, cwd and runtime-site
+            # option used below.  Do not re-fingerprint mutable scratch-tree
+            # metadata here: the extra check can turn a valid measurement into
+            # an infrastructure failure on remote filesystems.  Cached proofs
+            # used by other callers still go through policy.verify().
+            sandbox_argv = policy.build_argv(
+                [private_dir], [candidate_root], writable_paths, argv,
+                env_paths=env_assets, cwd=cwd, runtime_site=False)
+        except Exception as exc:  # noqa: BLE001 — broken boundary is an infra refusal
+            return _infrastructure_record(
+                probe_id,
+                f"infrastructure: isolation measurement failed: "
+                f"{type(exc).__name__}: {exc}",
+                isolation={"ok": False, "reason": str(exc)})
+
         try:
             proc = subprocess.Popen(
-                argv, cwd=str(pack_copy if pack_copy.exists() else base),
+                sandbox_argv, cwd=str(cwd),
                 env=env_map, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, start_new_session=True,
             )
         except (OSError, ValueError) as exc:
-            return _error_record(probe_id, "ERROR",
-                                f"could not start {argv[0]!r}: {exc}", {})
+            return _infrastructure_record(
+                probe_id, f"infrastructure: could not start {argv[0]!r}: {exc}",
+                isolation={"ok": True})
         with _ACTIVE_LOCK:
             _ACTIVE.add(proc)
         out = err = None
@@ -1799,13 +1967,32 @@ def run_probe(probe, candidate_root, *, pack_dir=None, scratch_root=None,
             combined = _decode(err) + _decode(out)
             reason = f"probe exited {proc.returncode}"
             if _bind_race(combined):
-                reason = "infrastructure: bind race — " + _one_line(combined)
+                record = _error_record(
+                    probe_id, "ERROR", "infrastructure: bind race — " + _one_line(combined),
+                    {}, stdout=_decode(out), stderr=_decode(err))
+                record["infrastructure"] = True
+                return record
+            if _decode(err).lstrip().startswith("bwrap:"):
+                return _infrastructure_record(
+                    probe_id, "infrastructure: sandbox launcher failed: "
+                    + _one_line(_decode(err)), stdout=_decode(out), stderr=_decode(err))
             return _error_record(probe_id, "ERROR", reason, {},
                                 stdout=_decode(out), stderr=_decode(err))
         if result_path.is_symlink() or not result_path.is_file():
             return _error_record(probe_id, "ERROR",
                                 f"missing RESULT_FILE {result_path}", {},
                                 stdout=_decode(out), stderr=_decode(err))
+        if placeholder_stat is not None:
+            try:
+                current = result_path.stat()
+            except OSError:
+                current = None
+            if (current is not None and current.st_size == placeholder_stat.st_size
+                    and current.st_ino == placeholder_stat.st_ino
+                    and current.st_mtime_ns == placeholder_stat.st_mtime_ns):
+                return _error_record(probe_id, "ERROR",
+                                    f"missing RESULT_FILE {result_path}", {},
+                                    stdout=_decode(out), stderr=_decode(err))
         try:
             with result_path.open("rb") as stream:
                 raw = stream.read(_MAX_RESULT_BYTES + 1)
@@ -1837,6 +2024,8 @@ def run_probe(probe, candidate_root, *, pack_dir=None, scratch_root=None,
         }
     finally:
         shutil.rmtree(base, ignore_errors=True)
+        if private_base is not None:
+            shutil.rmtree(private_base, ignore_errors=True)
 
 
 def _copy_pack_source(source, destination):
@@ -2181,35 +2370,108 @@ def eligible_candidates(state, target):
 # Materialization and comparison
 # ---------------------------------------------------------------------------
 
-def _safe_extract(archive, destination):
-    destination = destination.resolve()
+def _archive_rel(name, what):
+    """Normalize one archive member path, refusing anything outside the root."""
+    if not isinstance(name, str) or "\0" in name:
+        raise PackError(f"unsafe archive entry {what}: NUL or non-string path")
+    if name.startswith("/") or PurePosixPath(name).is_absolute() or re.match(r"^[A-Za-z]:", name):
+        raise PackError(f"unsafe archive entry {what}: absolute path")
+    parts = PurePosixPath(name).parts
+    if any(part in ("", ".", "..") for part in parts):
+        raise PackError(f"unsafe archive entry {what}: dot or escaping path")
+    return PurePosixPath(*parts)
+
+
+def _validate_archive(archive, destination):
+    """Reject every unsafe member before a single byte is written.
+
+    Allowed: directories, regular files and repository-local single-hop
+    symlinks whose target is another regular file or directory in the same
+    archive.  Absolute paths, traversal, out-of-root links, nested links,
+    hardlinks, special entries and duplicate names are refused.
+    """
+    members = {}
+    symlinks = {}
     for member in archive.getmembers():
-        name = member.name
-        if "\0" in name:
+        rel = _archive_rel(member.name, member.name)
+        key = rel.as_posix()
+        if key in members:
+            raise PackError(f"unsafe archive entry {key}: duplicate member")
+        members[key] = member
+        if member.isdir():
             continue
-        target = (destination / name).resolve()
-        try:
-            target.relative_to(destination)
-        except ValueError:
+        if member.isreg():
             continue
+        if member.issym():
+            link = member.linkname
+            if not isinstance(link, str) or "\0" in link:
+                raise PackError(f"unsafe archive entry {key}: invalid symlink target")
+            if link.startswith("/") or PurePosixPath(link).is_absolute() or re.match(r"^[A-Za-z]:", link):
+                raise PackError(f"unsafe archive entry {key}: absolute symlink target")
+            target = PurePosixPath(
+                os.path.normpath((PurePosixPath(key).parent / link).as_posix()))
+            target_text = target.as_posix()
+            if target_text == ".." or target_text.startswith("../") or target.is_absolute():
+                raise PackError(f"unsafe archive entry {key}: out-of-root symlink target")
+            symlinks[key] = (link, target_text)
+            continue
+        if member.islnk():
+            raise PackError(f"unsafe archive entry {key}: hardlink")
+        raise PackError(f"unsafe archive entry {key}: unsupported special entry")
+    # Validate links against the complete member set (archive order independent).
+    for key, (link, target_text) in symlinks.items():
+        target = members.get(target_text)
+        if target is None:
+            raise PackError(f"unsafe archive entry {key}: broken symlink target")
+        if target.issym() or target.islnk():
+            raise PackError(f"unsafe archive entry {key}: nested symlink target")
+        if not (target.isreg() or target.isdir()):
+            raise PackError(f"unsafe archive entry {key}: symlink target is special")
+    # No member (link target or regular entry) may live under a symlink.
+    for key in members:
+        parent = PurePosixPath(key).parent
+        while parent != PurePosixPath("."):
+            if parent.as_posix() in symlinks:
+                raise PackError(f"unsafe archive entry {key}: nested symlink path")
+            parent = parent.parent
+    return members, symlinks
+
+
+def _safe_extract(archive, destination):
+    destination = Path(destination).resolve()
+    members, symlinks = _validate_archive(archive, destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    link_names = set(symlinks)
+    for key, member in members.items():
+        target = destination / key
+        parent = target.parent
+        # Refuse to write through a pre-existing symlink in the destination.
+        current = destination
+        for part in PurePosixPath(key).parent.parts:
+            if part == ".":
+                continue
+            current = current / part
+            if current.is_symlink():
+                raise PackError(f"unsafe archive entry {key}: destination symlink path")
         if member.isdir():
             target.mkdir(parents=True, exist_ok=True)
-        elif member.isfile():
-            target.parent.mkdir(parents=True, exist_ok=True)
+            continue
+        if member.isreg():
+            if key in link_names or target.is_symlink():
+                raise PackError(f"unsafe archive entry {key}: refusing to overwrite a link")
+            parent.mkdir(parents=True, exist_ok=True)
             extracted = archive.extractfile(member)
             if extracted is None:
-                continue
+                raise PackError(f"unsafe archive entry {key}: unreadable regular file")
             with target.open("wb") as stream:
                 shutil.copyfileobj(extracted, stream)
-        elif member.issym():
-            link = member.linkname
-            if PurePosixPath(link).is_absolute():
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                target.symlink_to(link)
-            except OSError:
-                pass
+            continue
+        if member.issym():
+            link, _target_text = symlinks[key]
+            if target.exists() or target.is_symlink():
+                raise PackError(f"unsafe archive entry {key}: refusing to overwrite")
+            parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(link)
 
 
 def materialize_commit(repo, commit, destination):
@@ -2244,15 +2506,44 @@ def materialize_commit(repo, commit, destination):
     return destination
 
 
+def _boundary_digest():
+    """Stable identity of the measured boundary implementation.
+
+    A changed isolation runtime or boundary source invalidates cached cells,
+    so a previously passing cell cannot be reused across a boundary change.
+    """
+    try:
+        from tools.contest import isolation
+        source = Path(isolation.__file__).read_bytes()
+        policy = isolation.SandboxIsolationPolicy.discover()
+        runtime = str(getattr(policy, "runtime", getattr(isolation, "RUNTIME", "")))
+        builder = getattr(isolation, "build_sandbox_argv", None)
+        builder_code = getattr(getattr(builder, "__code__", None), "co_code", b"")
+        return sha256_bytes(canonical_bytes({
+            "runtime": runtime,
+            "module_runtime": str(getattr(isolation, "RUNTIME", "")),
+            "available": bool(getattr(policy, "available", False)),
+            "source": sha256_bytes(source),
+            "builder": sha256_bytes(builder_code),
+        }))
+    except Exception:  # noqa: BLE001 — a broken boundary is a refusal, not a crash
+        return sha256_bytes(canonical_bytes({"runtime": "unavailable"}))
+
+
 def _cell_input_digest(*, round_no, leg, target, ticket_sha, approval_digest, pack_hash,
                       profile_sha, runner_version, timeout_policy, base_sha,
-                      candidate_sha, protocol=PROTOCOL_VERSION):
+                      candidate_sha, protocol=PROTOCOL_VERSION, boundary_digest="",
+                      isolation_identity=""):
     body = {
         "round": round_no, "leg": leg, "target": target, "ticket_sha": ticket_sha,
         "approval": approval_digest, "pack_content_hash": pack_hash,
         "profile_sha256": profile_sha, "runner_version": runner_version,
         "timeout_env_policy": timeout_policy, "base_sha": base_sha,
         "candidate_sha": candidate_sha, "protocol_version": protocol,
+        # ``isolation_identity`` is kept as a source-compatible alias for
+        # callers and persisted state produced before the boundary terminology
+        # was standardized.
+        "boundary_digest": boundary_digest or isolation_identity or _boundary_digest(),
     }
     return sha256_bytes(canonical_bytes(body))
 
@@ -2594,12 +2885,17 @@ def build_comparison(round_no, leg, target, base_sha, pack, pack_hash,
         counts = {"improvement": 0, "regression": 0, "baseline difference": 0,
                   "unchanged pass": 0, "blocked": 0}
         candidate_status = "PASS"
+        infrastructure = False
         for probe in pack.probes:
             cand_probe = result.get("probes", {}).get(probe.id, {})
             base_probe = base_results.get(f"base::{probe.id}", {})
+            probe_infrastructure = bool(cand_probe.get("infrastructure")
+                                        or base_probe.get("infrastructure"))
+            infrastructure = infrastructure or probe_infrastructure
             mapped = compare_cells(base_probe, cand_probe)
-            per_probe.append({"probe_id": probe.id, **mapped})
-            if cand_probe.get("status") == "ERROR":
+            per_probe.append({"probe_id": probe.id,
+                              "infrastructure": probe_infrastructure, **mapped})
+            if probe_infrastructure or cand_probe.get("status") == "ERROR":
                 candidate_status = "ERROR"
             elif cand_probe.get("status") == "NOT RUN" and candidate_status == "PASS":
                 candidate_status = "NOT RUN"
@@ -2622,6 +2918,7 @@ def build_comparison(round_no, leg, target, base_sha, pack, pack_hash,
                     "base": base_status,
                     "candidate": cand_status,
                     "mapping": mapped["mappings"].get(check.id, "blocked"),
+                    "infrastructure": probe_infrastructure,
                 })
             for mapping in mapped["mappings"].values():
                 counts[mapping] = counts.get(mapping, 0) + 1
@@ -2629,6 +2926,7 @@ def build_comparison(round_no, leg, target, base_sha, pack, pack_hash,
             "name": name,
             "commit": entry["commit"],
             "status": candidate_status,
+            "infrastructure": infrastructure,
             "improvements": counts["improvement"],
             "regressions": counts["regression"],
             "baseline_differences": counts["baseline difference"],
@@ -2672,7 +2970,7 @@ def _write_result_atomic(output, artifact_id, record):
 
 
 def _blocked_record(artifact_id, digest, reason, baseline_reason, name, commit, probe_id):
-    return {
+    record = {
         "version": PROTOCOL_VERSION,
         "artifact_id": artifact_id,
         "input_digest": digest,
@@ -2685,6 +2983,9 @@ def _blocked_record(artifact_id, digest, reason, baseline_reason, name, commit, 
         "output": None,
         "output_sha256": "",
     }
+    if str(baseline_reason).startswith("infrastructure:"):
+        record["infrastructure"] = True
+    return record
 
 
 def _write_not_run(output, pack, pack_hash, state, reason, *, review=None,
@@ -2818,7 +3119,8 @@ def _terminal_handler(signum):
 
 def run_blackbox(state, pack, *, target, output=None, approval_path=None,
                  review_path=None, roster=None, runner_version=RUNNER_VERSION,
-                 timeout_scale=1.0, acceptance_map=None, only_candidate=None):
+                 timeout_scale=1.0, acceptance_map=None, only_candidate=None,
+                 sandbox_policy=None):
     """Run one pack against the base and every eligible candidate.
 
     Validates the state/profile identity, the approval pins and the entrant set
@@ -2840,7 +3142,8 @@ def run_blackbox(state, pack, *, target, output=None, approval_path=None,
                                  approval_path=approval_path, review_path=review_path,
                                  roster=roster, runner_version=runner_version,
                                  timeout_scale=timeout_scale,
-                                 acceptance_map=acceptance_map, only_candidate=only_candidate)
+                                 acceptance_map=acceptance_map, only_candidate=only_candidate,
+                                 sandbox_policy=sandbox_policy)
     finally:
         for sig, handler in old_handlers.items():
             try:
@@ -2850,7 +3153,8 @@ def run_blackbox(state, pack, *, target, output=None, approval_path=None,
 
 
 def verify_blackbox_evidence(state, pack, *, target, output, acceptance_map,
-                             roster=None, timeout_scale=1.0) -> dict:
+                             roster=None, timeout_scale=1.0,
+                             sandbox_policy=None) -> dict:
     """Read approved evidence without running probes, repairing or publishing files.
 
     Raises ApprovalError on missing or stale cells. The caller must handle
@@ -2858,12 +3162,14 @@ def verify_blackbox_evidence(state, pack, *, target, output, acceptance_map,
     """
     return _run_blackbox_impl(state, pack, target=target, output=output,
                               acceptance_map=acceptance_map, roster=roster,
-                              timeout_scale=timeout_scale, verify_only=True)
+                              timeout_scale=timeout_scale, verify_only=True,
+                              sandbox_policy=sandbox_policy)
 
 
 def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                  review_path=None, roster=None, runner_version=RUNNER_VERSION,
-                 timeout_scale=1.0, acceptance_map=None, only_candidate=None, verify_only=False):
+                 timeout_scale=1.0, acceptance_map=None, only_candidate=None,
+                 verify_only=False, sandbox_policy=None):
     state_obj, state_path = _resolve_state_file(state)
     if isinstance(pack, BlackBoxPack):
         raise ApprovalError("execution requires a bundle with verified probe sources")
@@ -2900,6 +3206,9 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                 return {"status": "NOT RUN", "reason": "empty required pack: no probes",
                         "eligible": [], "skipped": [], "output": str(output_path)}
         pack_obj = load_pack(bundle)
+        # Revalidate previously reviewed sources on every run/resume: a
+        # syntactic import of private tests is refused before any cell reuse.
+        _reject_private_test_imports(probe_sources(bundle))
         pack_hash = pack_content_hash(bundle)
     target_path = Path(target).resolve()
     if output is None:
@@ -3084,6 +3393,7 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
     base_results = {}
     candidate_results = {}
     timeout_policy = f"runner={runner_version};protocol={PROTOCOL_VERSION};scale={timeout_scale}"
+    boundary_digest = _boundary_digest()
     started = time.time()
 
     def existing(cell_id, digest, probe, name, sha):
@@ -3122,7 +3432,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
             ticket_sha=pack_obj.ticket_sha, approval_digest=approval.pinned_digest(),
             pack_hash=pack_hash, profile_sha=profile.sha256 or "",
             runner_version=runner_version, timeout_policy=timeout_policy,
-            base_sha=state_obj.base_sha, candidate_sha=state_obj.base_sha)
+            base_sha=state_obj.base_sha, candidate_sha=state_obj.base_sha,
+            boundary_digest=boundary_digest)
         base_id = f"bb:{pack_obj.pack_id}:{probe.id}:base:{state_obj.base_sha}"
         # Reusing a baseline must never skip newly READY or incomplete candidate cells.
         record = existing(base_id, base_digest, probe, "base", state_obj.base_sha)
@@ -3134,7 +3445,9 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
             record = run_probe(probe, base_tree, pack_dir=bundle, expected_pack_hash=pack_hash,
                               scratch_root=scratch_root / "base-scratch",
                               timeout_sec=probe.timeout_sec * timeout_scale,
-                              extra_env={"CANDIDATE_SHA": state_obj.base_sha})
+                              runner_version=runner_version,
+                              extra_env={"CANDIDATE_SHA": state_obj.base_sha},
+                              sandbox_policy=sandbox_policy)
             record.update({
                 "artifact_id": base_id, "input_digest": base_digest, "candidate": "base",
                 "candidate_sha": state_obj.base_sha, "pack_id": pack_obj.pack_id,
@@ -3154,7 +3467,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                     ticket_sha=pack_obj.ticket_sha, approval_digest=approval.pinned_digest(),
                     pack_hash=pack_hash, profile_sha=profile.sha256 or "",
                     runner_version=runner_version, timeout_policy=timeout_policy,
-                    base_sha=state_obj.base_sha, candidate_sha=entry["commit"])
+                    base_sha=state_obj.base_sha, candidate_sha=entry["commit"],
+                    boundary_digest=boundary_digest)
                 cand_id = f"bb:{pack_obj.pack_id}:{probe.id}:{name}:{entry['commit']}"
                 blocked = _blocked_record(cand_id, cand_digest, "baseline unavailable",
                                          record.get("reason", ""), name, entry["commit"], probe.id)
@@ -3170,7 +3484,8 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                 ticket_sha=pack_obj.ticket_sha, approval_digest=approval.pinned_digest(),
                 pack_hash=pack_hash, profile_sha=profile.sha256 or "",
                 runner_version=runner_version, timeout_policy=timeout_policy,
-                base_sha=state_obj.base_sha, candidate_sha=entry["commit"])
+                base_sha=state_obj.base_sha, candidate_sha=entry["commit"],
+                boundary_digest=boundary_digest)
             cand_id = f"bb:{pack_obj.pack_id}:{probe.id}:{name}:{entry['commit']}"
             cached = existing(cand_id, cand_digest, probe, name, entry["commit"])
             if cached is not None:
@@ -3190,7 +3505,9 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
             record = run_probe(probe, candidate_tree, pack_dir=bundle, expected_pack_hash=pack_hash,
                               scratch_root=scratch_root / f"scratch-{name}",
                               timeout_sec=probe.timeout_sec * timeout_scale,
-                              extra_env={"CANDIDATE_SHA": entry["commit"]})
+                              runner_version=runner_version,
+                              extra_env={"CANDIDATE_SHA": entry["commit"]},
+                              sandbox_policy=sandbox_policy)
             record.update({
                 "artifact_id": cand_id, "input_digest": cand_digest,
                 "candidate": name, "candidate_sha": entry["commit"],
@@ -3429,6 +3746,7 @@ def cmd_blackbox_validate(args):
     target = _require_target(args)
     bundle = _bundle(args)
     pack = load_pack(bundle)
+    _reject_private_test_imports(probe_sources(bundle))
     ids, _acceptance_digest = load_acceptance_map(args.acceptance_map)
     require_acceptance_ids(pack, ids)
     rel = _ticket_rel_for(target, args.base, args.ticket)
@@ -3508,6 +3826,7 @@ def cmd_blackbox_approve(args):
     target = _require_target(args)
     bundle = _bundle(args)
     pack = load_pack(bundle)
+    _reject_private_test_imports(probe_sources(bundle))
     ids, acceptance_digest = load_acceptance_map(args.acceptance_map)
     require_acceptance_ids(pack, ids)
     rel = _ticket_rel_for(target, args.base, args.ticket)
@@ -3626,6 +3945,7 @@ def cmd_blackbox_review(args):
     target = _require_target(args)
     bundle = _bundle(args)
     pack = load_pack(bundle)
+    _reject_private_test_imports(probe_sources(bundle))
     ids, _acceptance_digest = load_acceptance_map(args.acceptance_map)
     require_acceptance_ids(pack, ids)
     rel = _ticket_rel_for(target, args.base, args.ticket)
@@ -3827,6 +4147,7 @@ def approve_pack(bundle, approver, *, review=None, pins=None, author=None,
     """
     bundle = Path(bundle)
     pack = load_pack(bundle)
+    _reject_private_test_imports(probe_sources(bundle))
     content_hash = pack_content_hash(bundle)
     if review is None:
         review_file = bundle / REVIEW_FILE
