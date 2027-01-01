@@ -3072,7 +3072,7 @@ def test_the_start_worker_file_and_the_env_the_rounds_server_gets(sandbox, monke
         "PYTEST_PLUGINS": "contest_pytest_workers",
         "PYTHONPATH": f"{plugin_dir}{os.pathsep}{inherited}",
         "PYTEST_XDIST_AUTO_NUM_WORKERS": "2",
-        "CONTEST_PYTEST_WORKERS_FILE": str(out / "pytest-workers"),
+        "CONTEST_PYTEST_WORKERS_FILE": str(out / ".runtime" / "pytest-workers"),
     }
     entries = calls[-1]["PYTHONPATH"].split(os.pathsep)
     assert entries[0] == plugin_dir
@@ -3080,7 +3080,7 @@ def test_the_start_worker_file_and_the_env_the_rounds_server_gets(sandbox, monke
                             f"{sandbox.tmp}/inherited-a", f"{sandbox.tmp}/inherited-b"}
     assert str(cli.PYTEST_WORKERS_PLUGIN_DIR.parents[2]) not in entries, (
         "only the plugin's dir, not the runner's repo root")
-    assert (out / "pytest-workers").read_text(encoding="utf-8") == "2\n"
+    assert (out / ".runtime" / "pytest-workers").read_text(encoding="utf-8") == "2\n"
     plan = _plan(captured.out)
     assert plan["workers"] == "2 each (auto, min 2)"
     assert plan["tmpdir"] == "-"
@@ -3095,7 +3095,7 @@ def test_the_plan_names_the_suite_slots_the_count_is_split_by(sandbox, monkeypat
                                  argv=("--max-parallel", "6"))
     captured = capsys.readouterr()
     assert code == 0
-    assert (out / "pytest-workers").read_text(encoding="utf-8") == "4\n"
+    assert (out / ".runtime" / "pytest-workers").read_text(encoding="utf-8") == "4\n"
     assert calls[-1]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "4"
     assert _plan(captured.out)["workers"] == "4 each (auto, 2 suite slots)"
 
@@ -3109,7 +3109,7 @@ def test_the_worker_count_is_the_agents_not_the_pool(sandbox, monkeypatch):
                                  agents=("agent-a", "agent-b"),
                                  argv=("--max-parallel", "5"))
     assert code == 0
-    assert (out / "pytest-workers").read_text(encoding="utf-8") == "4\n"
+    assert (out / ".runtime" / "pytest-workers").read_text(encoding="utf-8") == "4\n"
     assert calls[-1]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "4"
 
 
@@ -3120,13 +3120,13 @@ def test_the_worker_count_is_never_below_one_nor_above_the_cores(sandbox, monkey
     monkeypatch.setattr(os, "cpu_count", lambda: 1)
     code, calls, out = _kc65_run(sandbox, monkeypatch, argv=("--max-parallel", "16"))
     assert code == 0
-    assert (out / "pytest-workers").read_text(encoding="utf-8") == "1\n"
+    assert (out / ".runtime" / "pytest-workers").read_text(encoding="utf-8") == "1\n"
 
     monkeypatch.setattr(os, "cpu_count", lambda: 8)
     code, calls, out = _kc65_run(sandbox, monkeypatch, extra={"pytest_workers_min": 1},
                                  argv=("--max-parallel", "16"))
     assert code == 0
-    assert (out / "pytest-workers").read_text(encoding="utf-8") == "1\n"
+    assert (out / ".runtime" / "pytest-workers").read_text(encoding="utf-8") == "1\n"
 
 
 def test_a_fixed_worker_count_is_the_count_and_the_plan_says_so(sandbox, monkeypatch, capsys):
@@ -3139,7 +3139,7 @@ def test_a_fixed_worker_count_is_the_count_and_the_plan_says_so(sandbox, monkeyp
                                  argv=("--max-parallel", "6"))
     captured = capsys.readouterr()
     assert code == 0
-    assert (out / "pytest-workers").read_text(encoding="utf-8") == "3\n"
+    assert (out / ".runtime" / "pytest-workers").read_text(encoding="utf-8") == "3\n"
     assert calls[-1]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "3"
     assert _plan(captured.out)["workers"] == "3 each (fixed 3)"
 
@@ -3156,7 +3156,7 @@ def test_resume_counts_the_rounds_agents_not_the_command_line(sandbox, monkeypat
                                  agents=("agent-a", "agent-b"),
                                  argv=("--resume", "--max-parallel", "8"))
     assert code == 0
-    assert (out / "pytest-workers").read_text(encoding="utf-8") == "2\n"
+    assert (out / ".runtime" / "pytest-workers").read_text(encoding="utf-8") == "2\n"
     assert calls[-1]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "2"
 
 
@@ -3172,7 +3172,7 @@ def test_resume_counts_the_live_agents_not_the_rounds(sandbox, monkeypatch):
     code, calls, out = _kc65_run(sandbox, monkeypatch, agents=agents,
                                  argv=("--resume", "--max-parallel", "8"))
     assert code == 0
-    assert (out / "pytest-workers").read_text(encoding="utf-8") == "4\n"
+    assert (out / ".runtime" / "pytest-workers").read_text(encoding="utf-8") == "4\n"
     assert calls[-1]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "4"
 
 
@@ -3201,7 +3201,7 @@ def test_an_unwritable_worker_file_is_a_warn_line_and_a_round_without_it(
     assert code == 0
     warns = [line for line in captured.err.splitlines() if line.startswith("warn:")]
     assert len(warns) == 1 and str(out / "pytest-workers") in warns[0]
-    assert not (out / "pytest-workers").exists()
+    assert not (out / ".runtime" / "pytest-workers").exists()
     assert "CONTEST_PYTEST_WORKERS_FILE" not in calls[-1]
     assert calls[-1]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "2", "the fallback still has a count"
     assert set(calls[-1]) == KC65_ENV_KEYS - {"CONTEST_PYTEST_WORKERS_FILE"}
@@ -3647,6 +3647,7 @@ def test_failed_isolated_server_never_exports_launch_spec(sandbox, tmp_path, mon
         pytest.skip("bubblewrap unavailable")
     private = tmp_path / "observer"
     private.mkdir()
+    private.chmod(0o700)
     monkeypatch.setenv("CONTEST_ISOLATION_PRIVATE_DIR", str(private))
     monkeypatch.delenv("CONTEST_ISOLATION_SANDBOX", raising=False)
     seen = []

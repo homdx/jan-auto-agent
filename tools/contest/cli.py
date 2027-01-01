@@ -109,6 +109,7 @@ from tools.contest.target_profile import (  # noqa: E402 — the target-owned co
 
 from tools.contest.runner import (
     WORKERS_FILE,
+    RUNTIME_WORKERS_FILE,
     _age,
     _context_limit_fallback,
     RELAY_STATES,
@@ -1887,8 +1888,7 @@ def _start_server(config: ContestConfig, out_dir: Path, env: dict | None = None)
     unisolated entrant server.  The operator sets `server = spawn` (or runs the
     server in a verified runtime) to get the built-in boundary.
     """
-    if config.server != "spawn" and ((env or {}).get("CONTEST_ISOLATION_SANDBOX")
-                                     or os.environ.get("CONTEST_ISOLATION_SANDBOX")):
+    if config.server != "spawn" and (env or {}).get("CONTEST_ISOLATION_SANDBOX"):
         raise KiloServerError(
             "isolation refusal: an attached kilo serve cannot be verified in the "
             "contestant boundary; set server = spawn so the real server is launched "
@@ -2292,16 +2292,25 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def _direct_observer_dir(args, repo, ticket, base):
-    value = (getattr(args, "observer_dir", None)
-             or os.environ.get("CONTEST_OBSERVER_DIR")
-             or getattr(args, "isolation_private_dir", None)
-             or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR"))
-    if value:
-        return Path(value).expanduser().resolve()
+    candidates = {
+        "observer-dir": getattr(args, "observer_dir", None),
+        "CONTEST_OBSERVER_DIR": os.environ.get("CONTEST_OBSERVER_DIR"),
+        "isolation_private_dir": getattr(args, "isolation_private_dir", None),
+        "CONTEST_ISOLATION_PRIVATE_DIR": os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR"),
+    }
+    resolved = {}
+    for label, value in candidates.items():
+        if value:
+            resolved[label] = Path(os.path.abspath(Path(value).expanduser()))
+    if len(set(resolved.values())) > 1:
+        detail = ", ".join(f"{label}={path}" for label, path in sorted(resolved.items()))
+        raise ValueError(f"observer and isolation private directories differ: {detail}")
+    if resolved:
+        return next(iter(resolved.values()))
     from types import SimpleNamespace
     from tools.contest import blackbox_observer as bo
     state = SimpleNamespace(round_no=int(ticket), leg=None, base_sha=str(base or ""))
-    return bo.default_observer_dir(state, repo).resolve()
+    return bo.default_observer_dir(state, repo).absolute()
 
 
 def _isolation_preflight_writable_paths(repo, out_dir):
@@ -2324,7 +2333,8 @@ def _direct_observer_prepare(private, repo, base, ticket_rel, ticket_path):
     contract_text = bo.contract_from_acceptance(items)
     if not contract_text:
         raise ValueError("pinned ticket has no public contract")
-    contract.write_text(contract_text, encoding="utf-8")
+    from tools.contest.isolation import write_private_text
+    write_private_text(contract, contract_text)
     return acceptance, contract, ticket_rel
 
 
@@ -2378,6 +2388,10 @@ def _print_direct_observer_hold(private):
                          f"digest={entry.get('digest', '')} "
                          f"path={entry.get('path', '')}")
         handoff.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        try:
+            os.chmod(handoff, 0o600)
+        except OSError:
+            pass
         handoff_path = handoff
     except OSError:
         handoff_path = private
@@ -2574,6 +2588,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         intake(repo, tasks_dir, args.ticket, args.base, config,
                argv=getattr(args, "argv", None), dry_run=True)
         return EXIT_FAILED
+    from tools.contest.isolation import linked_worktree_reason
+    linked_reason = linked_worktree_reason(repo)
+    if linked_reason:
+        print(f"intake: isolation refusal before provider calls: {linked_reason}",
+              file=sys.stderr)
+        return EXIT_FAILED
     try:
         # WORKFLOW-3: the host is the running checkout when --target names one,
         # so an isolated checkout that is both host and target uses
@@ -2614,8 +2634,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if _profile_message:
             print(_profile_message, file=sys.stderr)
         elif _enabled_profile:
-            direct_private = _direct_observer_dir(args, repo, args.ticket, pinned_base)
             try:
+                direct_private = _direct_observer_dir(args, repo, args.ticket, pinned_base)
                 if getattr(args, "isolation_check", None):
                     _policy = _bo.isolation_from_check(
                         args.isolation_check, repo, out_dir / "state.json")
@@ -2638,7 +2658,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                             _ok, _reason = _bo.auto_isolation_preflight(
                                 Path(scratch), [repo], _policy)
                     else:
-                        direct_private.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        from tools.contest.isolation import ensure_private_dir
+                        ensure_private_dir(direct_private)
                         _ok, _reason = _bo.auto_isolation_preflight(
                             direct_private, [repo], _policy)
             except Exception as exc:  # noqa: BLE001 — broken override is a refusal
@@ -2647,6 +2668,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 print("black-box: isolation preflight "
                       + ("PASS" if _ok else "FAIL")
                       + (f" — {_reason}" if not _ok else ""), file=sys.stderr)
+                if not _ok:
+                    print("black-box: prerequisite: a working host isolation runtime "
+                          "(bubblewrap with unprivileged user namespaces, or a trusted "
+                          "--isolation-check executable that answers ISOLATED); recovery: "
+                          "install/enable bubblewrap or pass --isolation-check, then rerun",
+                          file=sys.stderr)
+                    return EXIT_FAILED
             elif not _ok:
                 print(f"black-box: isolation preflight refused: {_reason}",
                       file=sys.stderr)
@@ -2697,9 +2725,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     or resume.ticket != ticket_name))):
             print("intake: --resume: round, base or profile identity mismatch", file=sys.stderr)
             return EXIT_FAILED
-        if round_profile:
-            for run in resume.agents:
-                ws = run.workspace
+        for run in resume.agents:
+            ws = run.workspace
+            linked_reason = linked_worktree_reason(ws.path)
+            if linked_reason:
+                print(f"intake: --resume: isolation refusal before provider calls: "
+                      f"{linked_reason}", file=sys.stderr)
+                return EXIT_FAILED
+            if round_profile:
                 ok, reasons = verify_workspace(run.agent.name, ws.path, ws.kind,
                                                 pinned_base, run.commit if run.terminal else None, repo)
                 if not ok or ws.agent != run.agent.name or ws.base_sha != pinned_base:
@@ -2711,15 +2744,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     isolation_private = (getattr(args, "isolation_private_dir", None)
                          or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR")
                          or (str(direct_private) if direct_private else None) or None)
-    if isolation_private and not getattr(args, "dry_run", False):
+    if isolation_private:
         from tools.contest.isolation import (BlackboxIsolationError,
                                             SandboxIsolationPolicy, check_paths)
         if config.backend != "kilo" or config.server != "spawn" or config.workspace_kind != "clone":
             print("intake: isolated rounds require backend = kilo, server = spawn "
                   "and workspace_kind = clone", file=sys.stderr)
             return EXIT_FAILED
+        dry_run = bool(getattr(args, "dry_run", False))
         try:
-            isolation_private = Path(isolation_private).expanduser().resolve()
+            isolation_private = Path(os.path.abspath(Path(isolation_private).expanduser()))
             planned = [repo, out_dir]
             if resume:
                 planned.extend(Path(run.workspace.path) for run in resume.agents)
@@ -2728,12 +2762,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 print("intake: isolation refusal: overlapping paths "
                       + reasons, file=sys.stderr)
                 return EXIT_FAILED
+            from tools.contest import blackbox_observer as _bo
             if getattr(args, "isolation_check", None):
-                from tools.contest import blackbox_observer as _bo
                 policy = _bo.isolation_from_check(
                     args.isolation_check, repo, out_dir / "state.json")
-                ok, reason = _bo.auto_isolation_preflight(
-                    isolation_private, [repo], policy)
+                if dry_run and not isolation_private.exists():
+                    with tempfile.TemporaryDirectory(prefix="contest-preflight-") as scratch:
+                        proof_dir = Path(scratch) / "private"
+                        candidate_dir = Path(scratch) / "candidate"
+                        proof_dir.mkdir(mode=0o700)
+                        candidate_dir.mkdir(mode=0o700)
+                        (candidate_dir / "visible.txt").write_text("candidate", encoding="utf-8")
+                        ok, reason = _bo.auto_isolation_preflight(
+                            proof_dir, [candidate_dir], policy)
+                else:
+                    from tools.contest.isolation import ensure_private_dir
+                    ensure_private_dir(isolation_private)
+                    ok, reason = _bo.auto_isolation_preflight(
+                        isolation_private, [repo], policy)
                 if not ok:
                     print(f"intake: isolation refusal before intake: {reason}",
                           file=sys.stderr)
@@ -2743,11 +2789,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 if not policy.runtime_supported():
                     print(f"intake: {policy.unsupported_reason()}", file=sys.stderr)
                     return EXIT_FAILED
-                with tempfile.TemporaryDirectory(prefix="contest-preflight-") as scratch:
-                    (Path(scratch) / "visible.txt").write_text("candidate", encoding="utf-8")
-                    proof = policy.prove_candidate_denied(
-                        isolation_private, [scratch],
-                        writable_paths=_isolation_preflight_writable_paths(repo, out_dir))
+                if dry_run and not isolation_private.exists():
+                    with tempfile.TemporaryDirectory(prefix="contest-preflight-") as scratch:
+                        private_probe = Path(scratch) / "private"
+                        candidate_probe = Path(scratch) / "candidate"
+                        private_probe.mkdir(mode=0o700)
+                        candidate_probe.mkdir(mode=0o700)
+                        (candidate_probe / "visible.txt").write_text("candidate", encoding="utf-8")
+                        proof = policy.prove_candidate_denied(
+                            private_probe, [candidate_probe],
+                            writable_paths=_isolation_preflight_writable_paths(repo, out_dir))
+                else:
+                    from tools.contest.isolation import ensure_private_dir
+                    ensure_private_dir(isolation_private)
+                    with tempfile.TemporaryDirectory(prefix="contest-preflight-") as scratch:
+                        candidate_probe = Path(scratch) / "candidate"
+                        candidate_probe.mkdir(mode=0o700)
+                        (candidate_probe / "visible.txt").write_text("candidate", encoding="utf-8")
+                        proof = policy.prove_candidate_denied(
+                            isolation_private, [candidate_probe],
+                            writable_paths=_isolation_preflight_writable_paths(repo, out_dir))
                 if not proof.ok:
                     print(f"intake: isolation refusal before intake: {proof.reason}",
                           file=sys.stderr)
@@ -2758,7 +2819,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001 — a broken preflight is a refusal
             print(f"intake: isolation preflight failed: {type(exc).__name__}",
                   file=sys.stderr)
-            return EXIT_FAILED
             return EXIT_FAILED
     result = intake(repo, tasks_dir, args.ticket, args.base, config,
                     argv=getattr(args, "argv", None),
@@ -2857,10 +2917,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
             })
         # Worker count file is written before the server spawns; a failed write falls back to xdist (KC-65).
         workers_file = leg_out / WORKERS_FILE
+        runtime_workers_file = leg_out / RUNTIME_WORKERS_FILE
         try:
             write_pytest_workers(workers_file, workers)
-            env["CONTEST_PYTEST_WORKERS_FILE"] = str(workers_file)
+            env["CONTEST_PYTEST_WORKERS_FILE"] = str(runtime_workers_file)
         except OSError as exc:
+            if isolation_private:
+                print(f"intake: isolated pytest worker limit could not be published: {exc}",
+                      file=sys.stderr)
+                return EXIT_FAILED
             print(f"warn: cannot write {workers_file}: {exc} — the agents' pytest "
                   "falls back to xdist's own worker count", file=sys.stderr)
         if agent_tmp is not None:

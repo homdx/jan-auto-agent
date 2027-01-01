@@ -579,6 +579,19 @@ model = p/m
         return answer
 
     monkeypatch.setattr(draft, "llm_call_for", model)
+    from tools.contest import isolation as _isolation
+
+    class _BuiltIn:
+        def prove_candidate_denied(self, private_dir, candidate_paths, **kwargs):
+            fp = _isolation._fingerprint(
+                private_dir, candidate_paths, kwargs.get("hidden_dirs", ()),
+                kwargs.get("writable_paths", ()),
+                env_paths=kwargs.get("env_paths", ()),
+                verifier=kwargs.get("verifier"))
+            return _isolation.IsolationProof(ok=True, reason="ok", runtime="bwrap",
+                                             fingerprint=fp)
+
+    monkeypatch.setattr(bo, "_built_in_isolation_policy", lambda: _BuiltIn())
     contract = host / "contract"
     contract.write_text("fixture contract")
     common = ["--target", str(target), "--state", str(state), "--observer-dir", str(private),

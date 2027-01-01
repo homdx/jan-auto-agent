@@ -346,10 +346,12 @@ def _lock_path(state_dir):
 def _state_lock(state_dir, *, worker=False):
     """A cross-process lock for the atomic state write (never a round lock)."""
     state_dir = Path(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    from tools.contest.isolation import ensure_private_dir, ensure_private_file
+    ensure_private_dir(state_dir)
     lock = state_dir / "worker.lock" if worker else _lock_path(state_dir)
     fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
     try:
+        ensure_private_file(lock)
         import fcntl
         fcntl.flock(fd, fcntl.LOCK_EX)
     except ImportError:  # pragma: no cover - non-POSIX fallback
@@ -367,8 +369,12 @@ def _state_lock(state_dir, *, worker=False):
 
 def _write_state(state_dir, state: ObserverState):
     state_dir = Path(state_dir)
+    from tools.contest.isolation import ensure_private_dir, ensure_private_file
+    ensure_private_dir(state_dir)
     with _state_lock(state_dir):
-        ic._write_json_atomic(_state_path(state_dir), state.to_dict())
+        path = _state_path(state_dir)
+        ic._write_json_atomic(path, state.to_dict())
+        ensure_private_file(path)
 
 
 def _read_state(state_dir) -> Optional[ObserverState]:
@@ -408,6 +414,7 @@ class RuntimeIsolation(IsolationPolicy):
     def __init__(self, prove: Callable[[Path, Iterable[Path]], tuple[bool, str]],
                  identity: str = ""):
         self._prove = prove
+        self._identity_fn = None
         if identity:
             self._identity = str(identity)
         else:
@@ -416,6 +423,14 @@ class RuntimeIsolation(IsolationPolicy):
                 f"{code.co_filename}:{code.co_firstlineno}:"
                 f"{getattr(prove, '__qualname__', '')}" if code is not None
                 else type(prove).__name__)
+
+    def identity(self) -> str:
+        if self._identity_fn is not None:
+            try:
+                return str(self._identity_fn())
+            except Exception:  # noqa: BLE001 — a broken identity is not a claim
+                return self._identity
+        return self._identity
 
     def prove_candidate_denied(self, private_dir, candidate_paths) -> tuple[bool, str]:
         try:
@@ -444,7 +459,7 @@ def _isolation_identity(policy=None) -> str:
     """A stable, secret-free identity for the configured boundary runtime."""
     policy = policy or _built_in_isolation_policy()
     if isinstance(policy, RuntimeIsolation):
-        raw = policy._identity
+        raw = policy.identity()
     elif hasattr(policy, "runtime"):
         raw = f"builtin:{getattr(policy, 'runtime', type(policy).__name__)}"
     else:
@@ -868,7 +883,8 @@ def contract_from_acceptance(items) -> str:
 def write_acceptance_map(private_dir, items) -> Path:
     """Persist the derived Acceptance map inside the private observer store."""
     private_dir = Path(private_dir)
-    private_dir.mkdir(parents=True, exist_ok=True)
+    from tools.contest.isolation import ensure_private_dir, ensure_private_file
+    ensure_private_dir(private_dir)
     path = private_dir / "acceptance.json"
     mapping = {}
     for item in items or ():
@@ -878,6 +894,7 @@ def write_acceptance_map(private_dir, items) -> Path:
             if identifier:
                 mapping[identifier] = text
     ic._write_json_atomic(path, mapping)
+    ensure_private_file(path)
     return path
 
 
@@ -3321,10 +3338,22 @@ def add_observer_command(sub):
 
 
 def isolation_from_check(verifier_path, target, state_path):
-    """Build the explicit ``--isolation-check`` runtime override adapter."""
+    """Build the explicit ``--isolation-check`` runtime *additional* verifier.
+
+    The verifier confirms an existing boundary; it never creates one.  The
+    built-in measured bubblewrap boundary is always required first, so an
+    ISOLATED answer alone cannot authorize a host without a working runtime.
+    The identity includes the verifier content, so replacing it at the same
+    path invalidates cached proofs.
+    """
     target = Path(target).resolve()
     state_path = Path(state_path)
     verifier = Path(verifier_path).resolve(strict=True)
+    # Bind this policy to the verifier that was reviewed at construction time.
+    # A later replacement at the same path must not silently become the proof
+    # for the existing observer run.
+    from tools.contest.isolation import verifier_identity
+    configured_verifier_identity = verifier_identity(verifier)
 
     def verify(private, candidates):
         # The host provides this adapter. Never discover it in a target,
@@ -3342,7 +3371,39 @@ def isolation_from_check(verifier_path, target, state_path):
             return False, "host runtime cannot prove isolation"
         return True, ""
 
-    return RuntimeIsolation(verify, identity=f"check:{verifier}")
+    check_policy = RuntimeIsolation(verify)
+
+    def verify_with_builtin(private, candidates):
+        from tools.contest.isolation import IsolationProof, verifier_identity
+        if verifier_identity(verifier) != configured_verifier_identity:
+            return False, "host isolation verifier changed after configuration"
+        builtin = _built_in_isolation_policy()
+        try:
+            result = builtin.prove_candidate_denied(
+                private, candidates, verifier=verifier)
+        except Exception as exc:  # noqa: BLE001 — a broken proof is a refusal
+            return False, f"built-in isolation proof raised: {exc}"
+        if isinstance(result, IsolationProof):
+            ok, reason = result.ok, result.reason
+        elif isinstance(result, tuple):
+            ok, reason = result
+        else:
+            return False, "built-in isolation policy did not answer with a proof"
+        if not ok:
+            return False, reason or "built-in isolation runtime is unavailable"
+        return check_policy.prove_candidate_denied(private, candidates)
+
+    def identity():
+        try:
+            from tools.contest.isolation import verifier_identity
+            content = verifier_identity(verifier)
+        except Exception:  # noqa: BLE001 — a broken verifier is still an identity
+            content = "unreadable"
+        return f"check:{verifier}:{content}"
+
+    policy = RuntimeIsolation(verify_with_builtin, identity=identity())
+    policy._identity_fn = identity
+    return policy
 
 
 def _observer_dir_from_arg(value):

@@ -1429,6 +1429,41 @@ def test_spawn_without_env_passes_nothing_extra(tmp_path, monkeypatch):
     assert pairs.get("KILO_CONFIG_CONTENT") == os.environ.get("KILO_CONFIG_CONTENT")
 
 
+def test_a_stale_process_sandbox_spec_does_not_select_or_leak_into_a_child(
+        tmp_path, monkeypatch):
+    """FIX-335: contestant launch data is explicit and local.
+
+    A stale CONTEST_ISOLATION_SANDBOX in the operator environment must not
+    select a boundary for an unrelated Kilo spawn, and must not be inherited by
+    the child (or later REPL sessions).  Only an explicit ``env`` overlay can
+    request the measured boundary.
+    """
+    from tools.contest import isolation
+
+    binary = _write_executable(tmp_path / "kilo", STUB_KILO_ENV)
+    dump = tmp_path / "child-env"
+    stale = json.dumps({"private": str(tmp_path / "private"),
+                        "workspaces": [str(tmp_path)],
+                        "base_dir": str(tmp_path)})
+    monkeypatch.setenv("CONTEST_ISOLATION_SANDBOX", stale)
+    monkeypatch.setenv("CONTEST_ISOLATION_PRIVATE_DIR", str(tmp_path / "private"))
+    monkeypatch.setenv("KC35_ENV_DUMP", str(dump))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("stale process environment selected the sandbox")
+
+    monkeypatch.setattr(isolation, "server_sandbox", forbidden)
+    server = KiloServer.spawn(str(binary), log_path=str(tmp_path / "serve.log"),
+                              health_timeout=60.0)
+    try:
+        text = dump.read_text(encoding="utf-8")
+    finally:
+        server.close()
+
+    assert "CONTEST_ISOLATION_SANDBOX=" not in text
+    assert "CONTEST_ISOLATION_PRIVATE_DIR=" not in text
+
+
 def test_attach_checks_health_once_and_close_leaves_the_process_alone(tmp_path):
     """close() on a server we only attached to must not kill anything: the fake
     is still answering after the close."""

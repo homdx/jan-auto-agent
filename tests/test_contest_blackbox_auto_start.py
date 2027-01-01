@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -276,8 +277,8 @@ def _prompt_texts(fake):
 
 def _run(tmp_path, monkeypatch, *, enabled="true", profile=True, collect="fresh",
          models=("agent-a", "agent-b"), extra=(), agent_b_ready=True,
-         observer_dir=None, scenario_hook=None, same_model=False, hold_timeout=3.0,
-         real_isolation=False):
+         observer_dir=None, explicit_root=True, scenario_hook=None, same_model=False,
+         hold_timeout=3.0, real_isolation=False):
     host = _host(tmp_path)
     roster = _roster(host, enabled=enabled, models=models, same_model=same_model)
     target, base = _target(tmp_path, profile=profile, collect=collect)
@@ -293,10 +294,14 @@ def _run(tmp_path, monkeypatch, *, enabled="true", profile=True, collect="fresh"
     _spawn(monkeypatch, holder)
     with FakeKiloServer(scenario) as fake:
         _setup_env(monkeypatch, tmp_path, host, fake)
+        if not explicit_root and observer_dir is None:
+            private = bo.default_observer_dir(
+                SimpleNamespace(round_no=1, leg=None, base_sha=base), target).resolve()
         holder.append(fake)
         argv = ["run", "--ticket", "1", "--target", str(target),
-                "--roster", str(roster), "--no-gate", "--no-tests",
-                "--observer-dir", str(private), *extra]
+                "--roster", str(roster), "--no-gate", "--no-tests", *extra]
+        if explicit_root:
+            argv += ["--observer-dir", str(private)]
         # Keep the sibling WAITING only long enough for the observer to start;
         # a variant that must not author still finishes promptly.
         timer = threading.Timer(hold_timeout, probe.agent_b_hold.set)
@@ -523,3 +528,93 @@ def test_direct_refuses_conflicting_private_roots(tmp_path, monkeypatch, capsys)
     assert "private directories differ" in capsys.readouterr().err
     assert not private.exists()
     assert not _sessions(fake)
+
+
+def test_direct_default_root_dry_run_succeeds_and_leaves_nothing(
+        tmp_path, monkeypatch, capsys):
+    code, fake, probe, target, base, out, private = _run(
+        tmp_path, monkeypatch, explicit_root=False, extra=("--dry-run",))
+    assert code == 0, capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "black-box: isolation preflight PASS" in err
+    assert private == bo.default_observer_dir(
+        SimpleNamespace(round_no=1, leg=None, base_sha=base), target).resolve()
+    assert not private.exists()
+    assert not out.exists()
+    assert _sessions(fake) == []
+
+
+def test_direct_enabled_profile_unavailable_runtime_refuses_dry_run(
+        tmp_path, monkeypatch, capsys):
+    broken = isolation.SandboxIsolationPolicy()
+    broken._bwrap = None
+    monkeypatch.setattr(isolation.SandboxIsolationPolicy, "discover",
+                        classmethod(lambda cls: broken))
+    code, fake, probe, target, base, out, private = _run(
+        tmp_path, monkeypatch, real_isolation=True, extra=("--dry-run",))
+    assert code != 0
+    err = capsys.readouterr().err
+    assert "bubblewrap" in err or "isolation" in err
+    assert not private.exists()
+    assert not out.exists()
+    assert _sessions(fake) == []
+
+
+def test_direct_enabled_profile_unavailable_runtime_live_refuses(
+        tmp_path, monkeypatch, capsys):
+    broken = isolation.SandboxIsolationPolicy()
+    broken._bwrap = None
+    monkeypatch.setattr(isolation.SandboxIsolationPolicy, "discover",
+                        classmethod(lambda cls: broken))
+    code, fake, probe, target, base, out, private = _run(
+        tmp_path, monkeypatch, real_isolation=True)
+    assert code != 0
+    err = capsys.readouterr().err
+    assert "bubblewrap" in err or "isolation" in err
+    assert private.is_dir()
+    assert private.stat().st_mode & 0o777 == 0o700
+    assert not out.exists()
+    assert _sessions(fake) == []
+
+
+@pytest.mark.skipif(not os.environ.get("CONTEST_LIVE_KILO_SMOKE"),
+                    reason="opt-in live Kilo smoke; set CONTEST_LIVE_KILO_SMOKE=1")
+def test_opt_in_live_kilo_smoke(tmp_path, monkeypatch):
+    """Live recipe: real kilo serve in the measured prefix, no credentials."""
+    from tools.contest.kilo_client import KiloServer, find_kilo_binary
+
+    policy = isolation.SandboxIsolationPolicy.discover()
+    if not policy.runtime_supported():
+        pytest.fail("live Kilo smoke needs a working bubblewrap runtime")
+    try:
+        binary = find_kilo_binary(os.environ.get("KILO_BIN") or None)
+    except Exception as exc:  # noqa: BLE001 — opt-in recipe reports the prerequisite
+        pytest.fail(f"live Kilo smoke needs a local kilo binary: {exc}")
+    private = tmp_path / "private-observer"
+    private.mkdir()
+    workspace = tmp_path / "workspace with spaces"
+    workspace.mkdir()
+    (workspace / "test_ok.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "KILO_CONFIG_CONTENT": json.dumps({"provider": {}}),
+        "CONTEST_ISOLATION_SANDBOX": json.dumps({
+            "private": str(private),
+            "workspaces": [str(workspace)],
+            "base_dir": str(out),
+        }),
+    }
+    server = KiloServer.spawn(binary, log_path=str(out / "kilo-serve.log"),
+                              health_timeout=60.0, env=env)
+    try:
+        assert server.base_url.startswith("http://")
+    finally:
+        server.close()

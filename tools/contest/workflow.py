@@ -1765,11 +1765,31 @@ def _invoke_runner(self: "WorkflowDriver", argv: list[str], *, rework=None, stat
         namespace._workflow_run = True
         namespace._workflow_launch = getattr(self, "_capture_launch", None)
         namespace._workflow_rework = rework
-        if (state and self.observer_dir and not self.observer_runner
+        # WORKFLOW-5/FIX-335: resolve the same private revision before any
+        # live intake for required workflow runs, resumes and targeted rework,
+        # with and without --observer-dir.  The observer and the contestant
+        # boundary must name the exact same directory.
+        if (state and not self.observer_runner
                 and state.model_review.get("public_behavior") == "required"):
             private = _private_dir(self, state)
-            private.mkdir(mode=0o700, parents=True, exist_ok=True)
+            env_private = os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR")
+            if env_private and Path(env_private).expanduser().resolve() != private:
+                raise WorkflowError("conflicting observer and isolation private directories")
+            # A dry-run may carry the intended path into the CLI so it can
+            # validate the plan, but it must not create output or private
+            # directories. The CLI measures an absent root in a disposable
+            # temporary directory and creates the real revision only for a
+            # live run.
+            if not namespace.dry_run:
+                try:
+                    from tools.contest.isolation import ensure_private_tree
+                    ensure_private_tree(private, root=_observer_root(self, state))
+                except Exception as exc:  # noqa: BLE001 — provisioning must fail closed
+                    raise WorkflowError(
+                        f"cannot provision private observer revision: {type(exc).__name__}") from exc
             namespace.isolation_private_dir = private
+        if self.isolation_check:
+            namespace.isolation_check = self.isolation_check
         namespace._draft_profile_sha256 = _profile_for(self, self.target, namespace.base).sha256
         previous = os.getcwd()
         # The host checkout owns agents.ini and the executor config.
@@ -2070,8 +2090,13 @@ def _checked_round(driver, state, out):
 
 
 def _observer_root(driver, state):
+    env_root = os.environ.get("CONTEST_OBSERVER_DIR")
     if driver.observer_dir:
+        if env_root and Path(env_root).expanduser().resolve() != driver.observer_dir:
+            raise WorkflowError("conflicting observer and isolation private directories")
         return driver.observer_dir
+    if env_root:
+        return Path(env_root).expanduser().resolve()
     root = (Path.home() / ".kilo-contest" / "blackbox-observer"
             / "workflows").resolve()
     return root
@@ -2081,8 +2106,14 @@ def _private_dir(driver, state):
     root = _observer_root(driver, state)
     revision = sum(item.get("kind") == "pack" for item in state.revisions)
     private = (root / state.workflow_id / str(revision)).resolve()
-    if not private.is_relative_to(root) or private.is_relative_to(Path(driver.target).resolve()):
-        raise WorkflowError("observer needs a private host directory outside the target")
+    contest = getattr(state, "contest", None) or {}
+    out = Path(contest.get("output") or (
+        driver.target / OUT_DIRNAME / str(getattr(state, "ticket_number", 0)))).resolve()
+    if (not private.is_relative_to(root)
+            or private.is_relative_to(Path(driver.target).resolve())
+            or private.is_relative_to(out) or out.is_relative_to(private)):
+        raise WorkflowError(
+            "observer private directory overlaps the target or output, or is outside its root")
     return private
 
 
@@ -2091,8 +2122,10 @@ def _observe_once(driver, state, out, current):
     from tools.contest import blackbox_observer as bo, cli
 
     private = _private_dir(driver, state)
+    from tools.contest.isolation import ensure_private_tree, write_private_text
+    ensure_private_tree(private, root=_observer_root(driver, state))
     # WORKFLOW-5: the built-in boundary is used when no custom verifier is
-    # supplied; --isolation-check remains an explicit override of the runtime.
+    # supplied; --isolation-check remains an explicit additional verifier.
     for run in current.agents:
         if run.workspace and private.is_relative_to(Path(run.workspace.path).resolve()):
             raise WorkflowError("observer overlaps candidate")
@@ -2104,12 +2137,13 @@ def _observe_once(driver, state, out, current):
         _atomic_write_json(acceptance, criteria)
     elif json.loads(acceptance.read_text()) != criteria:
         raise WorkflowError("Acceptance map changed")
+    from tools.contest.isolation import ensure_private_file
+    ensure_private_file(acceptance)
     contract = driver.contract
     if not contract:
         from tools.contest import blackbox_observer as _bo
         contract_path = private / "contract.txt"
-        contract_path.parent.mkdir(parents=True, exist_ok=True)
-        contract_path.write_text(_bo.contract_from_acceptance(criteria), encoding="utf-8")
+        write_private_text(contract_path, _bo.contract_from_acceptance(criteria))
         contract = str(contract_path)
     args = cli._parser().parse_args([
         "observe", "resume", "--target", str(driver.target),

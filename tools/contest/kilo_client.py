@@ -556,8 +556,12 @@ class KiloServer:
         # canary probe.  A failed measurement refuses the round instead of
         # starting an unisolated server.
         env = dict(env or {})
-        spec = env.pop("CONTEST_ISOLATION_SANDBOX", None) or os.environ.get(
-            "CONTEST_ISOLATION_SANDBOX")
+        # FIX-335: contestant launch data is explicit and local.  A stale
+        # process-environment sandbox specification must never select a
+        # boundary for an unrelated Kilo, observer or later REPL session.
+        spec = env.pop("CONTEST_ISOLATION_SANDBOX", None)
+        env.pop("CONTEST_ISOLATION_PRIVATE_DIR", None)
+        child_env = {**os.environ, **env}
         if spec:
             try:
                 data = json.loads(spec)
@@ -572,11 +576,9 @@ class KiloServer:
                     f"isolation refusal before starting kilo serve: {exc}") from exc
             command[0] = os.path.realpath(binary)
             command = prefix + command
-            child_env = {**os.environ, **updates}
-            for key in ("CONTEST_ISOLATION_SANDBOX", "CONTEST_ISOLATION_PRIVATE_DIR"):
-                child_env.pop(key, None)
-        elif env:
-            child_env = {**os.environ, **env}
+            child_env.update(updates)
+        for key in ("CONTEST_ISOLATION_SANDBOX", "CONTEST_ISOLATION_PRIVATE_DIR"):
+            child_env.pop(key, None)
         try:
             log_file.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} kilo serve --port {port}\n")
             log_file.flush()

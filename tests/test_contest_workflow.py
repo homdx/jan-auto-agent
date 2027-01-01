@@ -10,6 +10,7 @@ WorkflowDriver and the workflow-mode draft/acceptance logic do not exist yet.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -715,6 +716,83 @@ def test_reviewer_rejection_restamps_queued_draft_and_refreshes_acceptance(tmp_p
     assert prompts[1].count("a fresh regression test passes") >= 2
     assert "a new case is covered" not in prompts[1]
     assert state.workflow_id in (repo / state.ticket_path).read_text()
+
+
+def test_workflow_resolves_one_private_revision_for_run_resume_and_rework(
+        tmp_path, monkeypatch):
+    """FIX-335: with and without --observer-dir the workflow sets the same
+    owner-only private revision before every live run, resume and rework."""
+    from tools.contest import cli, workflow as wf
+
+    repo, base = make_target(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    explicit_root = tmp_path / "operator observer root"
+    explicit_root.mkdir(mode=0o755)
+    os.chmod(explicit_root, 0o755)
+    for observer_dir in (None, explicit_root):
+        driver = wf.WorkflowDriver(target=repo, observer_dir=observer_dir)
+        state = wf.WorkflowState(
+            workflow_id="w", target=str(repo), ticket_number=1,
+            ticket_commit_sha=base,
+            model_review={"public_behavior": "required"})
+        seen = []
+        monkeypatch.setattr(cli, "cmd_run", lambda args: seen.append(args) or 0)
+        old = os.umask(0o022)
+        try:
+            for resume in (False, True):
+                driver._invoke_runner(driver._run_argv(state, resume=resume),
+                                      state=state)
+            driver._invoke_runner(driver._run_argv(state, resume=True),
+                                  state=state, rework=({"agent": "c1"}, "approved"))
+        finally:
+            os.umask(old)
+        private = wf._private_dir(driver, state)
+        assert len(seen) == 3
+        assert all(Path(ns.isolation_private_dir) == private for ns in seen)
+        assert private.is_dir()
+        assert private.stat().st_mode & 0o777 == 0o700
+        if observer_dir is not None:
+            assert observer_dir.stat().st_mode & 0o777 == 0o755, (
+                "an operator-supplied root must not be chmodded")
+
+
+def test_workflow_refuses_conflicting_or_overlapping_roots_before_writing(
+        tmp_path, monkeypatch):
+    from tools.contest import cli, workflow as wf
+
+    repo, base = make_target(tmp_path)
+    state = wf.WorkflowState(
+        workflow_id="w", target=str(repo), ticket_number=1,
+        ticket_commit_sha=base,
+        model_review={"public_behavior": "required"})
+    monkeypatch.setattr(cli, "cmd_run",
+                        lambda args: pytest.fail("runner must not be invoked"))
+
+    # A private revision inside the target is refused before it is created.
+    inside = wf.WorkflowDriver(target=repo, observer_dir=repo)
+    with pytest.raises(wf.WorkflowError):
+        inside._invoke_runner(inside._run_argv(state, resume=False), state=state)
+    assert not (repo / "w").exists()
+
+    # A private revision under the round output is refused before writing.
+    output_root = repo / "contest-out" / "1"
+    under_out = wf.WorkflowDriver(target=repo, observer_dir=output_root)
+    with pytest.raises(wf.WorkflowError):
+        under_out._invoke_runner(under_out._run_argv(state, resume=False), state=state)
+    assert not (output_root / "w").exists()
+
+    # Conflicting environment roots are refused before any directory appears.
+    observer = tmp_path / "observer"
+    driver = wf.WorkflowDriver(target=repo, observer_dir=observer)
+    monkeypatch.setenv("CONTEST_OBSERVER_DIR", str(tmp_path / "other"))
+    with pytest.raises(wf.WorkflowError):
+        driver._invoke_runner(driver._run_argv(state, resume=False), state=state)
+    assert not observer.exists()
+    monkeypatch.delenv("CONTEST_OBSERVER_DIR")
+    monkeypatch.setenv("CONTEST_ISOLATION_PRIVATE_DIR", str(tmp_path / "other-private"))
+    with pytest.raises(wf.WorkflowError):
+        driver._invoke_runner(driver._run_argv(state, resume=False), state=state)
+    assert not observer.exists()
 
 
 def test_review_binding_changes_with_real_profile_and_hides_credentials():

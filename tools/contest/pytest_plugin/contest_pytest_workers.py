@@ -32,6 +32,10 @@ def _read_workers():
     below 1 is refused too: one worker runs the whole suite for over half an
     hour, and that is what an agent's own ``--timeout`` then fires on.
 
+    The file is opened read-only and a symlink is refused: this module is the
+    reader half only and must never mutate or be redirected away from the
+    authoritative worker count the runner wrote.
+
     Never raises. A pytest must never fail because the runner stopped writing a
     file it was only being asked to read.
     """
@@ -39,7 +43,12 @@ def _read_workers():
     if not path:
         return None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
             raw = handle.read().strip()
     except (OSError, ValueError):
         return None

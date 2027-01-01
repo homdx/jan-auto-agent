@@ -50,6 +50,12 @@ __all__ = [
     "SandboxIsolationPolicy",
     "build_sandbox_argv",
     "default_policy",
+    "ensure_private_dir",
+    "ensure_private_file",
+    "ensure_private_tree",
+    "linked_worktree_reason",
+    "write_private_text",
+    "verifier_identity",
 ]
 
 #: How long a proof stays usable without re-measurement.  A proof older than
@@ -124,6 +130,184 @@ class IsolationProof:
 
 # ── path and overlap helpers ────────────────────────────────────────────────
 
+def _chmod_owner_only(path: Path, mode: int) -> None:
+    """Tighten one contest-owned path and verify the resulting mode."""
+    if path.is_symlink():
+        raise PermissionError(f"refusing symlink in private state: {path}")
+    info = path.stat(follow_symlinks=False)
+    if info.st_uid != os.getuid():
+        raise PermissionError(f"private state is not owned by the current user: {path}")
+    os.chmod(path, mode, follow_symlinks=False)
+    final = path.stat(follow_symlinks=False)
+    if final.st_mode & 0o077:
+        raise PermissionError(f"could not make private state owner-only: {path}")
+
+
+def ensure_private_dir(path, *, root=None) -> Path:
+    """Create a private directory without changing an operator-owned root.
+
+    With ``root``, only strict descendants are tightened; the supplied root is
+    never chmodded. Without ``root``, a missing leaf is created as 0700, while
+    an existing directory must already be owner-only. This avoids changing the
+    mode of an arbitrary directory supplied by the operator. Provisioning and
+    permission failures are fatal because a private boundary cannot be claimed
+    when mode enforcement failed.
+    """
+    raw_target = Path(os.path.abspath(Path(path).expanduser()))
+    if raw_target.is_symlink():
+        raise PermissionError(f"refusing symlink as private directory: {raw_target}")
+    if root is None:
+        target = raw_target
+        missing = []
+        current = target
+        while not current.exists():
+            missing.append(current)
+            current = current.parent
+        if current.is_symlink() or not current.is_dir():
+            raise PermissionError(f"private parent is not a real directory: {current}")
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o700)
+        if target.is_symlink() or not target.is_dir():
+            raise PermissionError(f"private path is not a directory: {target}")
+        info = target.stat(follow_symlinks=False)
+        if info.st_uid != os.getuid():
+            raise PermissionError(f"private directory is not owned by the current user: {target}")
+        if not missing and info.st_mode & 0o077:
+            raise PermissionError(
+                f"existing private directory is not owner-only; refusing to chmod operator path: {target}")
+        return target
+
+    raw_root = Path(os.path.abspath(Path(root).expanduser()))
+    if raw_root.is_symlink():
+        raise PermissionError(f"refusing symlink as observer root: {raw_root}")
+    root_path = raw_root
+    target = raw_target
+    if not target.is_relative_to(root_path):
+        raise ValueError("private directory must live below its observer root")
+    root_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root_path.is_symlink() or not root_path.is_dir():
+        raise PermissionError(f"observer root is not a real directory: {root_path}")
+    if target == root_path:
+        if not target.is_dir():
+            raise ValueError(f"observer root is not a directory: {target}")
+        return target
+    current = root_path
+    for part in target.relative_to(root_path).parts:
+        current = current / part
+        if current.is_symlink():
+            raise PermissionError(f"refusing symlink in private revision path: {current}")
+        current.mkdir(mode=0o700, exist_ok=True)
+        _chmod_owner_only(current, 0o700)
+    return target
+
+
+def ensure_private_file(path) -> Path:
+    """Enforce owner-only access for one existing regular private file."""
+    target = Path(os.path.abspath(Path(path).expanduser()))
+    ensure_private_dir(target.parent)
+    if target.is_symlink():
+        raise PermissionError(f"refusing symlink as private file: {target}")
+    if not target.exists():
+        raise FileNotFoundError(target)
+    info = target.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise PermissionError(f"private file is not a regular file: {target}")
+    _chmod_owner_only(target, 0o600)
+    return target
+
+
+def ensure_private_tree(path, *, root=None) -> Path:
+    """Provision one generated revision and harden every existing descendant.
+
+    ``root`` is an operator-supplied container and is never chmodded.  The
+    workflow/revision child is app-owned, so its directories and regular files
+    can be tightened before resume or rework.  Symlinks and special files fail
+    closed rather than letting a private path escape its revision.
+    """
+    target = ensure_private_dir(path, root=root)
+
+    def walk_error(exc):
+        raise exc
+
+    for current, directories, files in os.walk(target, followlinks=False,
+                                                onerror=walk_error):
+        current_path = Path(current)
+        for name in directories:
+            child = current_path / name
+            if child.is_symlink():
+                raise PermissionError(f"refusing symlink in private revision: {child}")
+            _chmod_owner_only(child, 0o700)
+        for name in files:
+            ensure_private_file(current_path / name)
+    return target
+
+
+def write_private_text(path, text: str) -> Path:
+    """Atomically write owner-only UTF-8 text in an already-private directory."""
+    target = Path(os.path.abspath(Path(path).expanduser()))
+    ensure_private_dir(target.parent)
+    if target.is_symlink():
+        raise PermissionError(f"refusing symlink as private file: {target}")
+    if not target.parent.is_dir():
+        raise FileNotFoundError(f"private parent directory does not exist: {target.parent}")
+    fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp",
+                                     dir=str(target.parent))
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+        ensure_private_file(target)
+        return target
+    finally:
+        try:
+            temp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def linked_worktree_reason(repo) -> str | None:
+    """Return a refusal when *repo* is a linked Git worktree.
+
+    A linked worktree's ``.git`` file points into the common repository's
+    ``worktrees`` directory and has a ``commondir`` marker. Standalone clones
+    keep ``.git`` as a directory; ordinary submodules are not misclassified.
+    """
+    repo_path = Path(repo).expanduser().resolve()
+    marker = None
+    for candidate in (repo_path, *repo_path.parents):
+        git_marker = candidate / ".git"
+        if git_marker.exists():
+            marker = git_marker
+            break
+    if marker is None or not marker.is_file():
+        return None
+    try:
+        first = marker.read_text(encoding="utf-8").splitlines()[0].strip()
+        prefix = "gitdir:"
+        if not first.lower().startswith(prefix):
+            return None
+        git_dir = Path(first[len(prefix):].strip())
+        if not git_dir.is_absolute():
+            git_dir = marker.parent / git_dir
+        git_dir = git_dir.resolve()
+        commondir = git_dir / "commondir"
+        if commondir.is_file():
+            common_text = commondir.read_text(encoding="utf-8").strip()
+            common = Path(common_text)
+            if not common.is_absolute():
+                common = git_dir / common
+            common = common.resolve()
+        else:
+            common = None
+        if common is not None and git_dir.parent == common / "worktrees":
+            return f"target or candidate is a linked Git worktree: {Path(repo).resolve()}"
+    except (OSError, UnicodeError, IndexError, RuntimeError, ValueError):
+        return "cannot verify Git metadata for isolated target"
+    return None
+
 def _resolve(path) -> Path:
     return Path(path).expanduser().resolve()
 
@@ -190,16 +374,85 @@ def _mount_source(path: Path) -> tuple[str, str] | None:
     return best
 
 
-def _fingerprint(private_dir, candidate_paths, hidden_dirs=(), writable_paths=()) -> str:
-    """Identity of the paths and the host mounts the boundary relies on.
+def _file_content_digest(digest, path: Path) -> None:
+    """Hash a file's bytes so a same-size rewrite invalidates a proof too."""
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError:
+        digest.update(b"unreadable")
 
-    Covers device/inode/mtime/size of every directory and file that will be
-    visible or hidden, plus the mount table entries for those paths.  A stale
-    proof or a changed mount therefore cannot be reused.
+
+def _runtime_tree_identity(digest, root: Path) -> None:
+    """Hash the complete effective bind tree without silently truncating it."""
+    root = _resolve(root)
+    if root.is_file():
+        _file_content_digest(digest, root)
+        return
+    if not root.is_dir():
+        digest.update(b"missing-runtime-path")
+        return
+    def walk_error(exc):
+        raise exc
+
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=walk_error):
+        dirs.sort()
+        files.sort()
+        current_path = Path(current)
+        for name in [*dirs, *files]:
+            entry = current_path / name
+            relative = entry.relative_to(root).as_posix()
+            try:
+                info = entry.lstat()
+            except OSError as exc:
+                raise OSError(f"cannot fingerprint runtime asset {entry}: {exc}") from exc
+            digest.update(relative.encode("utf-8", "surrogateescape"))
+            digest.update(
+                f"{stat.S_IFMT(info.st_mode)}:{stat.S_IMODE(info.st_mode)}:"
+                f"{info.st_uid}:{info.st_gid}:{info.st_dev}:{info.st_ino}:"
+                f"{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_size}".encode())
+            if stat.S_ISLNK(info.st_mode):
+                digest.update(os.readlink(entry).encode("utf-8", "surrogateescape"))
+            elif stat.S_ISREG(info.st_mode):
+                _file_content_digest(digest, entry)
+
+
+def verifier_identity(verifier) -> str:
+    """Stable identity of a host verifier including its content.
+
+    The verifier path alone is not enough: replacing the executable at the
+    same path must invalidate a proof or cached identity that trusted it.
+    """
+    if verifier is None:
+        return ""
+    path = _resolve(verifier)
+    digest = hashlib.sha256()
+    digest.update(str(path).encode())
+    try:
+        st = path.stat()
+        digest.update(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}".encode())
+        _file_content_digest(digest, path)
+    except OSError:
+        digest.update(b"missing")
+    return digest.hexdigest()
+
+
+def _fingerprint(private_dir, candidate_paths, hidden_dirs=(), writable_paths=(),
+                 env_paths=(), verifier=None) -> str:
+    """Identity of the paths, bind files and host mounts the boundary relies on.
+
+    Covers device/inode/mtime/size and content of every directory and file that
+    will be visible, hidden or bound as a runtime asset, plus the verifier
+    content and the mount table entries for those paths.  A stale proof or a
+    changed mount therefore cannot be reused.
     """
     digest = hashlib.sha256()
+    env = [_resolve(p) for p in env_paths]
+    env_set = set(env)
     paths = [_resolve(private_dir), *[_resolve(p) for p in candidate_paths],
-             *[_resolve(p) for p in hidden_dirs], *[_resolve(p) for p in writable_paths]]
+             *[_resolve(p) for p in hidden_dirs], *[_resolve(p) for p in writable_paths],
+             *env]
     for path in paths:
         digest.update(str(path).encode())
         try:
@@ -210,7 +463,9 @@ def _fingerprint(private_dir, candidate_paths, hidden_dirs=(), writable_paths=()
         mount = _mount_source(path)
         digest.update(repr(mount).encode())
     for path in paths:
-        if path.is_dir():
+        if path in env_set:
+            _runtime_tree_identity(digest, path)
+        elif path.is_dir():
             try:
                 for root, dirs, files in os.walk(path):
                     dirs[:] = sorted(d for d in dirs if not d.startswith(".git"))
@@ -224,8 +479,10 @@ def _fingerprint(private_dir, candidate_paths, hidden_dirs=(), writable_paths=()
                             digest.update(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}".encode())
                         except OSError:
                             digest.update(b"missing")
+                            continue
             except OSError:
                 pass
+    digest.update(verifier_identity(verifier).encode())
     return digest.hexdigest()
 
 
@@ -351,6 +608,11 @@ def build_sandbox_argv(private_dirs, visible_paths, writable_paths, command,
             argv += ["--dir", str(ancestor)]
         argv += ["--tmpfs", str(path)]
     for path in env_paths:
+        ordered = [*reversed(path.parents), *([path] if path.is_dir() else [])]
+        for ancestor in ordered:
+            if str(ancestor) == "/":
+                continue
+            argv += ["--dir", str(ancestor)]
         argv += ["--ro-bind", str(path), str(path)]
     argv += list(extra_args)
     if cwd is not None:
@@ -628,7 +890,7 @@ class SandboxIsolationPolicy:
 
     def prove_candidate_denied(self, private_dir, candidate_paths, *,
                                hidden_dirs=(), writable_paths=(),
-                               env_paths=(), marker: str | None = None,
+                               env_paths=(), verifier=None, marker: str | None = None,
                                hidden_canary: bool = True) -> IsolationProof:
         """Measure the boundary with a fresh canary, in the real runtime.
 
@@ -662,7 +924,8 @@ class SandboxIsolationPolicy:
         if missing:
             return IsolationProof.refused(missing, runtime=self.runtime)
 
-        fingerprint = _fingerprint(private, candidates, hidden, writable)
+        fingerprint = _fingerprint(private, candidates, hidden, writable,
+                                   env_paths=env_paths, verifier=verifier)
         if not private.is_dir():
             return IsolationProof.refused(f"private directory does not exist: {private}",
                                          fingerprint=fingerprint, runtime=self.runtime)
@@ -717,7 +980,8 @@ class SandboxIsolationPolicy:
                 hidden_dirs=hidden, env_paths=env_paths, unshare_net=True)
             out, error = self._run_probe(argv)
             if out is None:
-                reason = error or "isolation probe failed"
+                reason = "bubblewrap is missing or unusable: " + (
+                    error or "isolation probe failed")
                 if "namespace" in reason.lower() or "unshare" in reason.lower():
                     reason += (" — enable unprivileged user namespaces "
                                "(sysctl kernel.unprivileged_userns_clone=1 where "
@@ -817,7 +1081,8 @@ class SandboxIsolationPolicy:
     # ── reuse and attestation ────────────────────────────────────────────
 
     def verify(self, proof: IsolationProof, *, private_dir, candidate_paths,
-               hidden_dirs=(), writable_paths=()) -> IsolationProof:
+               hidden_dirs=(), writable_paths=(), env_paths=(),
+               verifier=None) -> IsolationProof:
         """Re-check a stored proof: freshness, fingerprint and mounts.
 
         A stale proof, a changed path or a changed mount is a refusal even if
@@ -833,7 +1098,8 @@ class SandboxIsolationPolicy:
             return IsolationProof.refused(
                 f"stale isolation proof is {age:.0f}s old (limit {self.proof_ttl:.0f}s)",
                 runtime=self.runtime, fingerprint=proof.fingerprint)
-        current = _fingerprint(private_dir, candidate_paths, hidden_dirs, writable_paths)
+        current = _fingerprint(private_dir, candidate_paths, hidden_dirs, writable_paths,
+                               env_paths=env_paths, verifier=verifier)
         if current != proof.fingerprint:
             return IsolationProof.refused(
                 "isolation proof fingerprint changed (paths or mounts changed)",
@@ -853,7 +1119,8 @@ class SandboxIsolationPolicy:
         return proof
 
     def prepare_prefix(self, private_dir, candidate_paths, writable_paths, *,
-                       hidden_dirs=(), env_paths=()) -> tuple[list[str], IsolationProof]:
+                       hidden_dirs=(), env_paths=(),
+                       verifier=None) -> tuple[list[str], IsolationProof]:
         """Build a launcher prefix and a proof from one identical mount spec.
 
         The proof and the returned argv are produced from the same private,
@@ -878,14 +1145,15 @@ class SandboxIsolationPolicy:
                                 for item in env)]
         proof = self.prove_candidate_denied(
             private, candidates, writable_paths=writable,
-            hidden_dirs=hidden, env_paths=env)
+            hidden_dirs=hidden, env_paths=env, verifier=verifier)
         if not proof.ok:
             raise BlackboxIsolationError(proof.reason)
         argv = self.build_argv([private], candidates, writable, [],
                               hidden_dirs=hidden, env_paths=env)
         verified = self.verify(
             proof, private_dir=private, candidate_paths=candidates,
-            hidden_dirs=hidden, writable_paths=writable)
+            hidden_dirs=hidden, writable_paths=writable, env_paths=env,
+            verifier=verifier)
         if not verified.ok:
             raise BlackboxIsolationError(verified.reason)
         return argv, verified
@@ -937,16 +1205,64 @@ def server_sandbox(binary, private_dir, workspaces, base_dir,
     except OSError as exc:
         raise BlackboxIsolationError(f"cannot create the isolated HOME: {exc}") from exc
     binary_path = _Path(binary).resolve()
+    # Narrow runtime assets: the pytest worker plugin directory and the
+    # per-leg worker file's dedicated parent directory, derived from the
+    # explicit production environment.  Never bind the host checkout, the
+    # private tree or the general output tree into the entrant sandbox.
+    assets = [binary_path]
+    python_dirs = []
+    # The interpreter runtime the agents' pytest needs: a virtualenv prefix or
+    # the invoking user's site-packages directory, exactly as the candidate
+    # test builder mounts them.  These are runtime assets, never the host
+    # checkout, the private tree or the general output tree.
+    if sys.prefix != sys.base_prefix:
+        try:
+            for entry in site.getsitepackages():
+                directory = _Path(entry).resolve()
+                if directory.is_dir() and not directory.is_relative_to("/usr"):
+                    assets.append(directory)
+                    python_dirs.append(directory)
+        except (OSError, TypeError, ValueError):
+            pass
+    if site.ENABLE_USER_SITE:
+        try:
+            user_site = _Path(site.getusersitepackages()).resolve()
+            if user_site.is_dir():
+                assets.append(user_site)
+                python_dirs.append(user_site)
+        except (OSError, TypeError, ValueError):
+            pass
+    extra = dict(extra_env or {})
+    for entry in str(extra.get("PYTHONPATH") or "").split(os.pathsep):
+        if not entry:
+            continue
+        candidate = _Path(entry).resolve()
+        if candidate.is_dir() and (candidate / "contest_pytest_workers.py").is_file():
+            assets.append(candidate)
+    workers = extra.get("CONTEST_PYTEST_WORKERS_FILE")
+    if workers:
+        worker_path = _Path(str(workers)).resolve()
+        parent = worker_path.parent
+        # Only the dedicated runtime parent, never the general output tree.
+        if parent.name == ".runtime" and parent.is_dir():
+            assets.append(parent)
+    env_assets = list(dict.fromkeys(assets))
     # The proof and the launcher prefix are built from one mount specification:
     # the private tree is not bound at all, the workspaces and the isolated HOME
-    # are writable, and the binary is bound read-only through env_paths.  The
-    # proof is re-verified before it is returned, so a mount/path change between
-    # the measurement and the launch is a refusal, not a silent upgrade.
+    # are writable, and the runtime assets are bound read-only through env_paths.
+    # The proof is re-verified before it is returned, so a mount/path change
+    # between the measurement and the launch is a refusal, not a silent upgrade.
     argv, _proof = policy.prepare_prefix(
         private, workspaces, workspaces + [home, binary_path],
         hidden_dirs=(),
-        env_paths=[binary_path])
+        env_paths=env_assets)
     updates = dict(extra_env or {})
+    if python_dirs:
+        parts = [p for p in str(updates.get("PYTHONPATH") or "").split(os.pathsep) if p]
+        for directory in python_dirs:
+            if str(directory) not in parts:
+                parts.append(str(directory))
+        updates["PYTHONPATH"] = os.pathsep.join(parts)
     updates.update({
         "HOME": str(home),
         "XDG_DATA_HOME": str(home / ".local" / "share"),

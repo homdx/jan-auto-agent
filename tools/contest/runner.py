@@ -22,8 +22,9 @@ Per agent, `run_agent` walks the states in order:
 
 After every transition `on_transition(run)` fires — `run_round` writes
 `state.json` there — and one line per turn goes to `out_dir/<agent>/turns.jsonl`.
-Every artifact write is fail-open: a log line or a state file that cannot be
-written is a warning, never an exception into a round.
+Most non-security artifact writes are fail-open; isolated pytest worker-limit
+publication is deliberately fail-closed because the sandbox must not silently
+fall back to an uncontrolled xdist worker count.
 
 Stall detection: KC-12 (round 51) gives `wait_idle` an `idle_event_timeout=`,
 so this module only passes the round's `idle_event_timeout_sec` (KC-2's
@@ -209,6 +210,7 @@ import statistics
 import subprocess
 import threading
 import time
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
@@ -268,6 +270,7 @@ __all__ = [
     "run_leg",
     "run_round",
     "WORKERS_FILE",
+    "RUNTIME_WORKERS_FILE",
     "agent_pytest_workers",
     "agent_tmp_path",
     "core_count",
@@ -402,6 +405,10 @@ _REAPED_LOCK = threading.Lock()
 
 #: File holding the pytest-xdist worker count; the runner writes it and the plugin reads it (KC-65).
 WORKERS_FILE = "pytest-workers"
+#: The narrow runtime copy mounted read-only into the entrant sandbox.  The
+#: directory holds only this file so an atomic update is visible without
+#: exposing the general round output tree.
+RUNTIME_WORKERS_FILE = ".runtime/pytest-workers"
 
 #: Last lines of every prompt, with the current worker count; kept last so older prompt tests still pass (KC-65, KC-22).
 _WORKERS_NOTE = (
@@ -498,11 +505,32 @@ def write_pytest_workers(path, value: int) -> None:
     a number. `os.replace` means the reader sees the old value or the new one,
     never a half of either.
     """
+    def write_atomic(target: Path) -> None:
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp",
+                                    dir=str(target.parent))
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(f"{value}\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, target)
+        finally:
+            try:
+                temp.unlink()
+            except FileNotFoundError:
+                pass
+
     target = Path(path)
-    temp = target.with_name(target.name + ".tmp")
-    with temp.open("w", encoding="utf-8") as handle:
-        handle.write(f"{value}\n")
-    os.replace(temp, target)
+    if target.parent.name == ".runtime":
+        from tools.contest.isolation import ensure_private_dir
+        ensure_private_dir(target.parent)
+    write_atomic(target)
+    if target.parent.name != ".runtime":
+        runtime = target.parent / RUNTIME_WORKERS_FILE
+        from tools.contest.isolation import ensure_private_dir
+        ensure_private_dir(runtime.parent)
+        write_atomic(runtime)
 
 
 def refresh_pytest_workers(out_dir, config: ContestConfig, state: "RoundState",
@@ -6756,7 +6784,15 @@ def _isolation_preflight(config, private_dir, isolation_policy, workspaces,
     if private is None:
         return None, None, ()
     from tools.contest.isolation import (BlackboxIsolationError,
-                                        SandboxIsolationPolicy)
+                                        SandboxIsolationPolicy,
+                                        linked_worktree_reason)
+    for workspace in workspaces:
+        if getattr(workspace, "kind", None) == "worktree":
+            raise BlackboxIsolationError(
+                f"linked worktree cannot be used as an isolated candidate: {workspace.path}")
+        linked_reason = linked_worktree_reason(workspace.path)
+        if linked_reason:
+            raise BlackboxIsolationError(linked_reason)
     policy = isolation_policy
     if policy is None:
         policy = getattr(config, "isolation_policy", None) \

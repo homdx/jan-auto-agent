@@ -150,6 +150,20 @@ def _xdist_auto() -> int:
             os.environ["PYTEST_XDIST_AUTO_NUM_WORKERS"] = saved
 
 
+def test_a_symlinked_worker_file_is_not_followed(nested):
+    """FIX-335: the plugin reads only the authoritative regular file; a symlink
+    cannot redirect the worker count elsewhere."""
+    real = nested / "real-workers"
+    real.write_text("3\n", encoding="utf-8")
+    link = nested / "pytest-workers"
+    link.symlink_to(real)
+
+    proc = _run(nested, _env(workers_file=str(link), fallback="2"), [])
+
+    assert proc.returncode == 0, _combine(proc)
+    assert _workers(proc) == 2, "the fallback wins when the path is a symlink"
+
+
 # No xdist at all
 
 def test_the_plugin_needs_no_xdist_to_load(nested):

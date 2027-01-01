@@ -146,7 +146,8 @@ def test_server_sandbox_proof_and_launch_share_one_mount_spec(tmp_path, monkeypa
         seen["prove"] = (private_dir, list(candidate_paths), dict(kwargs))
         fingerprint = isolation._fingerprint(
             private_dir, candidate_paths, kwargs.get("hidden_dirs", ()),
-            kwargs.get("writable_paths", ()))
+            kwargs.get("writable_paths", ()),
+            env_paths=kwargs.get("env_paths", ()))
         return isolation.IsolationProof(ok=True, reason="ok", runtime="bwrap",
                                        fingerprint=fingerprint)
 
@@ -263,7 +264,8 @@ def test_attached_server_refused_when_isolation_required(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.KiloServer, "attach", staticmethod(forbidden))
     config = SimpleNamespace(server="http://127.0.0.1:1")
     with pytest.raises(KiloServerError, match="attached kilo serve"):
-        cli._start_server(config, tmp_path)
+        cli._start_server(config, tmp_path,
+                          env={"CONTEST_ISOLATION_SANDBOX": "{}"})
 
 
 # Refusal cases from the ticket: overlap, missing runtime, ineffective
@@ -428,6 +430,7 @@ def _isolated_cli(tmp_path, monkeypatch):
     monkeypatch.chdir(host)
     private = tmp_path / "observer"
     private.mkdir()
+    private.chmod(0o700)
     monkeypatch.setenv("CONTEST_ISOLATION_PRIVATE_DIR", str(private))
     monkeypatch.delenv("CONTEST_ISOLATION_SANDBOX", raising=False)
     monkeypatch.setenv("CONTEST_GATE_API_KEY", "offline")
@@ -536,6 +539,45 @@ def test_incomplete_measurement_is_never_an_isolation_proof(tmp_path, monkeypatc
         "candidate_readable": True,
     }, ""))
     assert not policy.prove_candidate_denied(private, [candidate]).ok
+
+
+def test_verify_rejects_changed_verifier_and_runtime_bind_content(tmp_path):
+    """FIX-335: a changed verifier at the same path or a changed env_paths file
+    invalidates a proof measured before the change."""
+    import time
+    from tools.contest import isolation
+
+    private, candidate = _refusal_fixtures(tmp_path)
+    verifier = tmp_path / "verify"
+    verifier.write_text("#!/bin/sh\necho ISOLATED\n", encoding="utf-8")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    asset = runtime / "pytest-workers"
+    asset.write_text("2\n", encoding="utf-8")
+    policy = isolation.SandboxIsolationPolicy(proof_ttl=600)
+    fingerprint = isolation._fingerprint(
+        private, [candidate], env_paths=[runtime], verifier=verifier)
+    proof = isolation.IsolationProof(
+        ok=True, reason="measured", fingerprint=fingerprint,
+        checked_at=time.time())
+    assert policy.verify(
+        proof, private_dir=private, candidate_paths=[candidate],
+        env_paths=[runtime], verifier=verifier).ok
+
+    asset.write_text("4\n", encoding="utf-8")
+    changed_env = policy.verify(
+        proof, private_dir=private, candidate_paths=[candidate],
+        env_paths=[runtime], verifier=verifier)
+    assert not changed_env.ok
+    assert "fingerprint changed" in changed_env.reason
+
+    asset.write_text("2\n", encoding="utf-8")
+    verifier.write_text("#!/bin/sh\necho OTHER\n", encoding="utf-8")
+    changed_verifier = policy.verify(
+        proof, private_dir=private, candidate_paths=[candidate],
+        env_paths=[runtime], verifier=verifier)
+    assert not changed_verifier.ok
+    assert "fingerprint changed" in changed_verifier.reason
 
 
 def test_isolated_home_overlap_refused_before_directory_creation(tmp_path, monkeypatch):
