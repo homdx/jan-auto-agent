@@ -33,7 +33,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 # Keep .pyc files out of the checkout: bytecode goes to the temp dir (per repo folder), for this process and its subprocesses.
-_PYCACHE_PREFIX = str(Path(tempfile.gettempdir()) / ROOT.name)
+# Different users can have checkouts with the same basename in a shared temp directory.
+_PYCACHE_OWNER = (str(os.getuid()) if hasattr(os, "getuid") else
+                  os.environ.get("USERNAME") or os.environ.get("USER") or "unknown")
+_PYCACHE_PREFIX = str(Path(tempfile.gettempdir()) / f"{ROOT.name}-pycache-{_PYCACHE_OWNER}")
 sys.pycache_prefix = _PYCACHE_PREFIX
 os.environ.setdefault("PYTHONPYCACHEPREFIX", _PYCACHE_PREFIX)
 # TEST-SPEED-1: under PYTHONDONTWRITEBYTECODE (or `-B`; Claude Code sets the variable for every

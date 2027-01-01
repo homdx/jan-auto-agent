@@ -2658,9 +2658,20 @@ def _deadline_commit(ws: Workspace, *, reason: str, ticket=None) -> str | None:
         subject += f": {name}"
     body = _deadline_body(reason, who, name)
     try:
+        # `.collect/` is operator-supplied navigation context, never model work.
+        # Clear any staged copy first and exclude the directory on add so a
+        # provider/session error cannot turn the snapshot into a fake patch.
         # runs/ is added with the rest and removed from the index after, since git add fails on ignored paths (round 48).
         # 333-F1: bounded — a timeout is a "did not run" refusal (None), like any other failure below.
-        add = run_git(["git", "add", "-A"], cwd=ws.path, timeout=GIT_TIMEOUT_S)
+        unstage_collect = run_git(["git", "reset", "-q", "--", ".collect"],
+                                  cwd=ws.path, timeout=GIT_TIMEOUT_S)
+        if unstage_collect.returncode != 0:
+            _log.warning("%s: could not keep .collect/ out of the deadline commit (exit %d): %s",
+                         who, unstage_collect.returncode,
+                         _brief(unstage_collect.stderr or unstage_collect.stdout))
+            return None
+        add = run_git(["git", "add", "-A", "--", ":!.collect"],
+                      cwd=ws.path, timeout=GIT_TIMEOUT_S)
         if add.returncode != 0:
             _log.warning("%s: git add for the deadline commit exited %d: %s",
                          who, add.returncode, _brief(add.stderr or add.stdout))
