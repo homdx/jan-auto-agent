@@ -2070,6 +2070,99 @@ def validate_blackbox_rework(request: Mapping, state: "RoundState", budget: int 
     return True, ""
 
 
+def rework_request_fields(request: Mapping) -> dict:
+    """Only the public, sanitized rework fields; never private evidence."""
+    return {key: request.get(key) for key in (
+        "round", "leg", "agent", "old_sha", "pack_digest", "attempt",
+        "acceptance_id")}
+
+
+def rework_attempts_for(journal: Mapping, agent: str) -> int:
+    """Count unique claimed/completed attempts for one agent in a journal."""
+    keys = set()
+    for key, entry in (journal or {}).items():
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("agent") == agent and entry.get("status") in (
+                "CLAIMED", "DONE", "FAILED"):
+            keys.add(key)
+    return len(keys)
+
+
+def validate_rework_dispatch(private: Path, current: "RoundState", observed,
+                             request: Mapping, *, budget: int,
+                             journal: Mapping | None = None,
+                             expected_digest: str = "") -> tuple[bool, str, dict, str]:
+    """Verify digest, review, approval, round, leg, agent and old SHA.
+
+    Returns ``(ok, reason, sanitized_request, pinned_approval_digest)``.
+    """
+    from tools.contest import blackbox_observer as bo, interface_check as ic
+    if not isinstance(request, Mapping):
+        return False, "malformed rework request", {}, ""
+    req = rework_request_fields(request)
+    ok, reason = validate_blackbox_rework(req, current, budget,
+                                          expected_digest=expected_digest)
+    if not ok:
+        return False, reason, {}, ""
+    agent = req.get("agent")
+    if not req.get("acceptance_id"):
+        return False, "rework request has no Acceptance mapping", {}, ""
+    if req.get("round") != current.round_no or req.get("leg") != current.leg:
+        return False, "rework request belongs to a different round or leg", {}, ""
+    if journal is not None:
+        for entry in journal.values():
+            if not isinstance(entry, Mapping):
+                continue
+            if entry.get("agent") != agent:
+                continue
+            if entry.get("status") == "CLAIMED":
+                return False, "unreconciled rework claim", {}, ""
+            if entry.get("status") == "FAILED":
+                return False, "failed targeted rework remains unreconciled", {}, ""
+        if rework_attempts_for(journal, agent) >= budget:
+            return False, "agent rework budget exhausted", {}, ""
+    if not observed or getattr(observed, "stage", "") != bo.STAGE_RUNNING:
+        return False, "observer has not validated rework", {}, ""
+    if getattr(observed, "round_no", None) != current.round_no:
+        return False, "observer round differs", {}, ""
+    entries = list(getattr(observed, "packs", {}).values()) or [
+        {"digest": observed.pack_digest, "path": observed.pack_path,
+         "approval_digest": observed.approval_digest}]
+    for entry in entries:
+        bundle = Path(entry.get("path") or "").resolve()
+        try:
+            inside = bundle.is_relative_to(Path(private).resolve())
+        except OSError:
+            inside = False
+        if not inside:
+            return False, "pack outside revision", {}, ""
+        try:
+            approval = ic.read_approval(bundle / ic.APPROVAL_FILE)
+            review = ic.read_review(bundle / ic.REVIEW_FILE)
+            content_hash = ic.pack_content_hash(bundle)
+        except Exception as exc:  # noqa: BLE001 — broken artifact refuses dispatch
+            return False, f"invalid approval or review: {type(exc).__name__}", {}, ""
+        if (content_hash != entry.get("digest")
+                or approval.pack_content_hash != entry.get("digest")
+                or approval.pinned_digest() != entry.get("approval_digest")
+                or review.review_digest != approval.review_digest
+                or review.pack_content_hash != content_hash
+                or review.verdict != "approve" or review.findings
+                or approval.review_verdict != "approve"
+                or approval.base_sha != current.base_sha
+                or approval.round_no != current.round_no):
+            return False, "withdrawn or changed approval", {}, ""
+        if approval.ticket_path and current.ticket and Path(approval.ticket_path).name != Path(current.ticket).name:
+            return False, "approval ticket differs", {}, ""
+        if (approval.target_profile_sha256 and current.profile_sha256
+                and approval.target_profile_sha256 != current.profile_sha256):
+            return False, "approval profile differs", {}, ""
+        if entry.get("digest") == req.get("pack_digest"):
+            return True, "", req, approval.pack_content_hash
+    return False, "unapproved rework input", {}, ""
+
+
 class RunnerReworkQueue:
     """The observer's idempotent, digest-bound rework queue.
 
@@ -6770,11 +6863,12 @@ def _plan_leg(config: ContestConfig, workspaces: list, ticket_path: Path,
     return runs
 
 
-def _targeted_rework(state, request, digest, target):
+def _targeted_rework(state, request, digest, target, budget: int = 1):
     """Reopen only a verified READY worker. Normal resume never calls this."""
     from tools.contest.interface_check import eligible_candidates
 
-    valid, reason = validate_blackbox_rework(request, state, expected_digest=digest)
+    valid, reason = validate_blackbox_rework(
+        request, state, max(0, int(budget)), expected_digest=digest)
     if not valid or not digest:
         raise ValueError(reason or "missing approval digest")
     if any(not a.terminal or a.resumable for a in state.agents):
@@ -6909,7 +7003,9 @@ def run_leg(config: ContestConfig, round_no: int, ticket_path: Path, workspaces:
     if workflow_rework is not None:
         if not workflow_run or not resume or carry:
             raise ValueError("targeted rework requires the workflow's saved round")
-        runs = _targeted_rework(resume, *workflow_rework, resume.target_path)
+        parts = tuple(workflow_rework)
+        budget = int(parts[2]) if len(parts) >= 3 else 1
+        runs = _targeted_rework(resume, parts[0], parts[1], resume.target_path, budget)
     elif carry is not None:
         runs = _plan_leg(config, workspaces, ticket_path, carry, records or {}, int(leg or 2))
     else:

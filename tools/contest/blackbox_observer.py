@@ -217,6 +217,8 @@ class ObserverState:
     contract_sha256: str = ""
     isolation_digest: str = ""
     entrant_identities: list = field(default_factory=list)
+    #: Candidate lineage reconciled from the first observed leg.
+    candidate_lineage: list = field(default_factory=list)
     #: Redacted per-candidate aggregate across all approved packs, written
     #: after each run. A candidate is PASS only when every pack passes.
     blackbox_status: list = field(default_factory=list)
@@ -270,6 +272,7 @@ class ObserverState:
             "contract_sha256": self.contract_sha256,
             "isolation_digest": self.isolation_digest,
             "entrant_identities": self.entrant_identities,
+            "candidate_lineage": self.candidate_lineage,
             "blackbox_status": self.blackbox_status,
             "reason": self.reason,
             "updated_at": self.updated_at,
@@ -307,12 +310,17 @@ class ObserverState:
         known["contract_sha256"] = data.get("contract_sha256", "")
         known["isolation_digest"] = data.get("isolation_digest", "")
         known["entrant_identities"] = list(data.get("entrant_identities") or [])
+        known["candidate_lineage"] = list(data.get("candidate_lineage") or [])
         known["blackbox_status"] = list(data.get("blackbox_status") or [])
         known["round_no"] = int(known.get("round_no") or 0)
         leg = known.get("leg")
         known["leg"] = int(leg) if leg not in (None, "") else None
         known["rework_attempt"] = int(known.get("rework_attempt") or 0)
-        known["rework_budget"] = int(known.get("rework_budget") or 0)
+        raw_budget = data.get("rework_budget", 1)
+        try:
+            known["rework_budget"] = max(0, int(raw_budget))
+        except (TypeError, ValueError):
+            known["rework_budget"] = 1
         known["updated_at"] = float(known.get("updated_at") or 0.0)
         known["isolated"] = bool(known.get("isolated"))
         return cls(**known)
@@ -1656,6 +1664,118 @@ class BlackBoxObserver:
             return reply
         return ask
 
+    @staticmethod
+    def _round_lineage(state) -> list:
+        """The candidate lineage: agent, state, commit and workspace identity."""
+        rows = []
+        for run in getattr(state, "agents", ()) or ():
+            workspace = getattr(run, "workspace", None)
+            rows.append({
+                "name": getattr(getattr(run, "agent", None), "name", ""),
+                "state": getattr(getattr(run, "state", None), "value", ""),
+                "commit": getattr(run, "commit", "") or "",
+                "workspace": str(getattr(workspace, "path", "") or ""),
+                "base_sha": getattr(workspace, "base_sha", "") or "",
+                "kind": getattr(workspace, "kind", "") or "",
+            })
+        return sorted(rows, key=lambda item: item["name"])
+
+    def _validate_leg_reconciliation(self, round_state):
+        """Validate a final relay leg against the journaled round before any write."""
+        from tools.contest.runner import RoundState
+        state = self._state
+        if state.pending_model or state.stage == STAGE_PACK_REVIEW_REQUIRED:
+            return False, "blocked journal requires reconciliation"
+        if not isinstance(round_state, RoundState):
+            round_state = RoundState.from_dict(dict(round_state))
+        if getattr(round_state, "leg", None) is None:
+            return False, "relay leg is missing"
+        try:
+            advanced = int(round_state.leg) > int(state.leg)
+        except (TypeError, ValueError):
+            advanced = False
+        if not advanced:
+            return False, "relay leg did not advance"
+        if round_state.round_no != state.round_no:
+            return False, "round changed"
+        if round_state.base_sha != state.base_sha:
+            return False, "base changed"
+        target = self.inputs.target.resolve()
+        if state.target and str(target) != state.target:
+            return False, "target changed"
+        if state.acceptance_map_sha256:
+            try:
+                acceptance_digest = self._acceptance_digest()
+            except Exception:  # noqa: BLE001 — broken map refuses reconciliation
+                return False, "acceptance map unavailable"
+            if acceptance_digest != state.acceptance_map_sha256:
+                return False, "acceptance map changed"
+        profile, problems = ic.verify_identity(target, round_state.base_sha, round_state)
+        if problems:
+            return False, "invalid or unverified round profile"
+        if state.profile_sha256 and profile.sha256 != state.profile_sha256:
+            return False, "profile changed"
+        ticket_rel = ic._expected_ticket_rel(round_state, target)
+        ticket_blob = ic._expected_ticket_blob(round_state, target)
+        if self.inputs.ticket_path and self.inputs.ticket_path != ticket_rel:
+            return False, "ticket changed"
+        if not ticket_blob or ticket_rel != state.ticket_path:
+            return False, "ticket changed"
+        if state.ticket_blob_sha256 and ticket_blob != state.ticket_blob_sha256:
+            return False, "ticket changed"
+        if self.inputs.roster is None:
+            if state.roster_digest:
+                return False, "missing pinned roster"
+        else:
+            config = self.inputs.roster
+            if not isinstance(config, ContestConfig):
+                try:
+                    config = load_roster(config)
+                except Exception:  # noqa: BLE001 — an unreadable roster refuses reconciliation
+                    return False, "roster unavailable"
+            if self._auto_enabled():
+                digest = ic.sha256_bytes(ic.canonical_bytes(_configured_model_keys(config)))
+            else:
+                digest = _roster_digest(config)
+            if state.roster_digest and digest != state.roster_digest:
+                return False, "review or entrant identity changed"
+            if _state_model_keys(round_state) != _configured_model_keys(config):
+                return False, "state entrants differ from roster"
+            if self._auto_enabled():
+                try:
+                    entrants = [item.to_dict() for item in ic._entrants_from_roster(config)]
+                except ic.IdentityError:
+                    return False, "contestant endpoints unresolved"
+                if state.entrant_identities and state.entrant_identities != entrants:
+                    return False, "contestant endpoints changed"
+            try:
+                routes = self._auto_routes()
+                reviewer_routes = _dedupe_routes(self._reviewer_routes() or ())
+                routes_digest = ic.sha256_bytes(ic.canonical_bytes({
+                    "authors": [_route_digest_item(route) for route in routes],
+                    "reviewers": [_route_digest_item(route) for route in reviewer_routes],
+                }))
+            except Exception:  # noqa: BLE001 — unreadable routes refuse reconciliation
+                return False, "entrant routes unavailable"
+            if state.routes_digest and state.routes_digest != routes_digest:
+                return False, "entrant routes changed"
+        previous = {row["name"]: row for row in state.candidate_lineage}
+        current = {row["name"]: row for row in self._round_lineage(round_state)}
+        if previous:
+            if set(previous) != set(current):
+                return False, "candidate lineage changed"
+            for name, before in previous.items():
+                after = current[name]
+                if (before.get("workspace") != after.get("workspace")
+                        or before.get("base_sha") != after.get("base_sha")
+                        or before.get("kind") != after.get("kind")):
+                    return False, "candidate workspace lineage changed"
+                if before.get("state") == "READY" and (
+                        after.get("state") != "READY"
+                        or before.get("commit") != after.get("commit")):
+                    return False, "candidate READY lineage changed"
+        return True, ""
+
     def _pin_round(self, state):
         from tools.contest.runner import RoundState
         if not isinstance(state, RoundState):
@@ -1713,6 +1833,8 @@ class BlackBoxObserver:
             profile_sha256=state.profile_sha256 or "",
             acceptance_map_sha256=self._acceptance_digest(),
         )
+        if not self._state.candidate_lineage:
+            self._state.candidate_lineage = self._round_lineage(state)
         self._save()
 
     def _acceptance_digest(self) -> str:
@@ -1737,6 +1859,19 @@ class BlackBoxObserver:
                 raise ic.IdentityError("private directory overlaps a candidate")
             with _state_lock(self.state_dir, worker=True):
                 self._state = _read_state(self.state_dir) or self._state
+                if (self._state.leg is not None and snapshot.leg != self._state.leg):
+                    try:
+                        ok, _reason = self._validate_leg_reconciliation(snapshot)
+                    except Exception:  # noqa: BLE001 — malformed inputs refuse reconciliation
+                        ok = False
+                    if not ok:
+                        # A blocked or non-reconcilable journal is preserved byte-for-byte.
+                        return self._state
+                    self._state.leg = int(snapshot.leg)
+                    self._state.state_path = str(self.inputs.state_path)
+                    self._state.candidate_lineage = self._round_lineage(snapshot)
+                    self._state.updated_at = time.time()
+                    self._save()
                 try:
                     return self._advance(snapshot)
                 except _RetryableModelOutage as exc:
@@ -2123,6 +2258,15 @@ class BlackBoxObserver:
         self._state.blackbox_status = [
             {"candidate": item["name"], "sha": item["commit"], "status": item["status"]}
             for item in comparison.get("candidates", [])]
+        # A queued rework for this exact SHA has not produced a new durable SHA
+        # yet; a duplicate notification must not publish COMPLETE in the meantime.
+        for candidate in comparison.get("candidates", []):
+            if candidate.get("status") != "FAIL":
+                continue
+            previous = self._state.attempts.get(candidate["name"], {})
+            if previous.get("sha") == candidate.get("commit"):
+                self._set_stage(STAGE_RUNNING)
+                return
         # A candidate READY after the last run is checked as soon as approval
         # completes; cells are reused by input digest, so only missing work runs.
         if self._pending_candidates(comparison, eligible):
@@ -3355,6 +3499,11 @@ class BlackBoxObserver:
                 if candidate.get("status") != "FAIL":
                     continue
                 previous = self._state.attempts.get(candidate["name"], {})
+                if previous.get("sha") == candidate.get("commit"):
+                    # This exact READY SHA is already the subject of a queued
+                    # attempt (a duplicate notification); wait for its new SHA.
+                    self._set_stage(STAGE_RUNNING)
+                    return self._state
                 if previous.get("count", 0) >= self._state.rework_budget:
                     continue
                 self._set_stage(
@@ -3728,7 +3877,7 @@ def add_observer_command(sub):
         p.add_argument("--profile", default=None, metavar="FILE")
         p.add_argument("--log", default=None, metavar="contest.log",
                        help="the human-readable contest log to tail for wakeups")
-        p.add_argument("--rework-budget", type=int, default=1)
+        p.add_argument("--rework-budget", type=int, default=None)
         p.add_argument("--idle-poll", type=float, default=5.0)
         p.add_argument("--max-steps", type=int, default=None)
         # WORKFLOW-2C: the automatic flow's launch/collect inputs.
@@ -3864,6 +4013,17 @@ def _observer_dir_from_arg(value):
     return path
 
 
+def _effective_rework_budget(args, roster) -> int:
+    """The explicit flag, else the roster setting, else the default 1."""
+    raw = getattr(args, "rework_budget", None)
+    if raw is None:
+        raw = getattr(roster, "blackbox_rework_budget", 1) if roster else 1
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _observer_from_args(args, *, require_author=True):
     target = Path(args.target).resolve()
     state_path = Path(args.state)
@@ -3906,7 +4066,7 @@ def _observer_from_args(args, *, require_author=True):
         blackbox_author_deadline_sec=(
             max(1.0, float(getattr(roster, "blackbox_author_deadline_sec", 1500.0)))
             if roster else 1500.0),
-        rework_budget=args.rework_budget,
+        rework_budget=_effective_rework_budget(args, roster),
     )
     if (roster and (roster.blackbox_observer_enabled
                     or getattr(args, "enabled", False))):
@@ -4045,8 +4205,20 @@ def cmd_observer_start(args):
         if config is not None:
             _wire_models(observer.inputs, config)
     from tools.contest.runner import RunnerReworkQueue
+    # One per-agent budget, persisted in the journal and forwarded to the queue.
+    # A resume keeps the journal's budget instead of widening it from a flag.
+    try:
+        configured_budget = max(0, int(observer.inputs.rework_budget))
+    except (TypeError, ValueError):
+        configured_budget = 1
+    if (observer.state_dir / OBSERVER_STATE_FILE).is_file():
+        effective_budget = max(0, int(getattr(observer.state, "rework_budget", 1)))
+    else:
+        effective_budget = configured_budget
+        observer.state.rework_budget = effective_budget
+    observer.inputs.rework_budget = effective_budget
     observer.inputs.runner_queue = RunnerReworkQueue(
-        observer.state_dir / "rework.json", budget=observer.inputs.rework_budget)
+        observer.state_dir / "rework.json", budget=effective_budget)
     try:
         state = observer.run(max_steps=args.max_steps,
                              idle_poll=args.idle_poll)

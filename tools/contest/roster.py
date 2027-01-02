@@ -164,6 +164,7 @@ CONTEST_KEYS = (
     "blackbox_reviewer_models",
     "blackbox_author_max_attempts",
     "blackbox_author_deadline_sec",
+    "blackbox_rework_budget",
     "draft_map_budget",
     "draft_review_rounds",
 )
@@ -518,6 +519,8 @@ class ContestConfig:
     blackbox_author_max_attempts: int = 3
     #: WORKFLOW-2C: wall-clock budget for author/reviewer/revision per pack.
     blackbox_author_deadline_sec: float = 1500.0
+    #: FIX-338: one per-agent rework budget, persisted in the observer journal.
+    blackbox_rework_budget: int = 1
     # Workflow-only runtime binding. Never read credentials from round state.
     workflow_endpoints: dict | None = None
     #: Character budget for each collect map in the draft prompt; an operator setting (KC-79).
@@ -972,6 +975,12 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
     blackbox_author_deadline_sec = seconds("blackbox_author_deadline_sec", 1500.0)
     if blackbox_author_deadline_sec <= 0:
         blackbox_author_deadline_sec = 1500.0
+    #: 0 is a real value (no rework); a malformed or negative count keeps the
+    #: default so a typo never raises into a round.
+    blackbox_rework_budget = safe_getint(
+        parser, "contest", "blackbox_rework_budget", fallback=1)
+    if blackbox_rework_budget < 0:
+        blackbox_rework_budget = 1
 
     return ContestConfig(
         kilo_bin=scalar("kilo_bin", "auto"),
@@ -1062,6 +1071,7 @@ def _build(parser: configparser.ConfigParser, backend: str | None = None) -> Con
         blackbox_observer_enabled=blackbox_observer_enabled,
         blackbox_author_max_attempts=blackbox_author_max_attempts,
         blackbox_author_deadline_sec=blackbox_author_deadline_sec,
+        blackbox_rework_budget=blackbox_rework_budget,
     )
 
 

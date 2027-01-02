@@ -2453,7 +2453,9 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
     lock = threading.Lock()
     worker = None
     observed_path = None
+    latest = {"path": None}
     started = time.monotonic()
+    budget = 600.0
 
     def observe(state_path):
         try:
@@ -2468,6 +2470,10 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
     def wake(state):
         nonlocal worker, started, observed_path
         with lock:
+            # Every durable publication names the latest leg. A relay's final
+            # leg must reconcile even when the observer started on leg 1.
+            path = _leg_out_dir(out_dir, state.leg) / "state.json"
+            latest["path"] = path
             if worker is not None:
                 return
             if not any(run.state.value == "READY" for run in state.agents):
@@ -2479,7 +2485,6 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
                 return
             # The notification is just a hint. The observer reads identities,
             # commits and eligibility from this leg's durable state.
-            path = _leg_out_dir(out_dir, state.leg) / "state.json"
             thread = threading.Thread(target=observe, args=(path,),
                                       name="direct-blackbox-observer", daemon=True)
             thread.start()
@@ -2493,16 +2498,17 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
         # Authoring may have started while another entrant was still
         # working. Refresh pending reports with the final durable candidates,
         # without reopening a NOT RUN or retrying failed provider work.
-        deadline = time.monotonic() + 600.0
-        worker.join(timeout=600.0)
+        deadline = time.monotonic() + budget
+        worker.join(timeout=budget)
         pending = worker
+        final_path = latest["path"] or observed_path
         if not worker.is_alive():
             try:
                 journal = bo._read_state(private)
                 if (journal and journal.stage in (bo.STAGE_AWAITING_APPROVAL,
-                                                 bo.STAGE_RUNNING, bo.STAGE_COMPLETE)
-                        and journal.state_path == str(observed_path)):
-                    pending = threading.Thread(target=observe, args=(observed_path,),
+                                                 bo.STAGE_RUNNING, bo.STAGE_REWORKING,
+                                                 bo.STAGE_COMPLETE)):
+                    pending = threading.Thread(target=observe, args=(final_path,),
                                                name="direct-blackbox-observer", daemon=True)
                     pending.start()
                     pending.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -2516,6 +2522,130 @@ def _direct_observer_worker(args, *, repo, out_dir, private, acceptance,
         _print_direct_observer_hold(private)
 
     return wake, finish
+
+
+def _direct_rework_pending(args, *, config, env, workspaces, state, leg_out,
+                           private, ticket_path, round_profile, observer_wake):
+    """Consume one validated rework request through the shared runner path."""
+    from tools.contest import blackbox_observer as bo, interface_check as ic, runner
+    try:
+        observed = bo._read_state(private)
+    except Exception:  # noqa: BLE001 — broken observer state never raises into a run
+        return False, state
+    if not observed or observed.stage != bo.STAGE_RUNNING:
+        return False, state
+    if any(not getattr(run, "terminal", False) for run in state.agents):
+        return False, state
+    try:
+        budget = max(0, int(getattr(observed, "rework_budget", 0)))
+    except (TypeError, ValueError):
+        return False, state
+    journal_path = private / "rework-dispatch.json"
+    try:
+        data = (json.loads(journal_path.read_text(encoding="utf-8"))
+                if journal_path.is_file() else {"budget": budget, "requests": {}})
+        if not isinstance(data, dict) or int(data.get("budget", budget)) != budget:
+            print("black-box: rework dispatch refused — budget changed", file=sys.stderr)
+            return False, state
+        entries = data.get("requests")
+        if not isinstance(entries, dict):
+            return False, state
+    except Exception:  # noqa: BLE001 — a broken journal refuses dispatch, never raises
+        print("black-box: rework dispatch refused — unreadable journal", file=sys.stderr)
+        return False, state
+    queue = runner.RunnerReworkQueue(private / "rework.json", budget=budget)
+    try:
+        requests = queue.drain(state)
+    except Exception:  # noqa: BLE001
+        return False, state
+    for request in requests:
+        key = ic.sha256_bytes(ic.canonical_bytes(runner._rework_key(request)))
+        if key in entries:
+            status = entries[key].get("status")
+            if status == "CLAIMED":
+                print(f"black-box: rework claim for {entries[key].get('agent', '?')} "
+                      "requires reconciliation", file=sys.stderr)
+                return False, state
+            if status == "FAILED":
+                print(f"black-box: rework for {entries[key].get('agent', '?')} failed; "
+                      "reconciliation required", file=sys.stderr)
+                return False, state
+            continue
+        ok, reason, sanitized, pinned = runner.validate_rework_dispatch(
+            private, state, observed, request, budget=budget, journal=entries,
+            expected_digest=request.get("pack_digest", ""))
+        if not ok:
+            print(f"black-box: rework refused — {reason}", file=sys.stderr)
+            return False, state
+        try:
+            criteria, _digest = ic.load_acceptance_map(private / "acceptance.json")
+        except Exception:  # noqa: BLE001
+            return False, state
+        aid = sanitized["acceptance_id"]
+        if aid not in criteria:
+            print("black-box: rework refused — unknown Acceptance mapping", file=sys.stderr)
+            return False, state
+        sanitized = dict(sanitized,
+                         message=bo.rework_message(aid, criteria[aid]))
+        entries[key] = {"status": "CLAIMED", "agent": sanitized["agent"],
+                        "old_sha": sanitized["old_sha"],
+                        "pack_digest": sanitized["pack_digest"],
+                        "attempt": sanitized["attempt"]}
+        try:
+            ic._write_json_atomic(journal_path, {"budget": budget, "requests": entries})
+        except Exception:  # noqa: BLE001
+            return False, state
+        try:
+            server, make_backend = _make_backends(
+                config, leg_out, env=env or None, workspaces=workspaces)
+        except Exception as exc:  # noqa: BLE001 — no dispatch when no backend
+            entries[key]["status"] = "FAILED"
+            try:
+                ic._write_json_atomic(journal_path, {"budget": budget, "requests": entries})
+            except Exception:  # noqa: BLE001
+                pass
+            print(f"black-box: rework for {sanitized['agent']} failed — no backend "
+                  f"({type(exc).__name__})", file=sys.stderr)
+            return False, state
+        try:
+            updated = run_leg(
+                config, args.ticket, ticket_path, workspaces,
+                make_backend=make_backend, out_dir=leg_out, resume=state,
+                leg=state.leg, legs=state.legs, legs_from=state.legs_from,
+                server_pid=server.pid if server else None, workflow_run=True,
+                workflow_rework=(sanitized, pinned, budget),
+                target_profile=round_profile, private_dir=str(private),
+                **({"on_state_change": observer_wake}
+                   if observer_wake is not None else {}))
+        except Exception as exc:  # noqa: BLE001 — a failed rework stays visible
+            entries[key]["status"] = "FAILED"
+            try:
+                ic._write_json_atomic(journal_path, {"budget": budget, "requests": entries})
+            except Exception:  # noqa: BLE001
+                pass
+            print(f"black-box: rework for {sanitized['agent']} failed "
+                  f"({type(exc).__name__})", file=sys.stderr)
+            return False, state
+        finally:
+            if server is not None:
+                server.close()
+        changed = next((run for run in updated.agents
+                        if run.agent.name == sanitized["agent"]), None)
+        new_sha = getattr(changed, "commit", None) if changed is not None else None
+        new_state = getattr(getattr(changed, "state", None), "value", "")
+        done = (changed is not None and new_state == "READY"
+                and bool(new_sha) and new_sha != sanitized["old_sha"])
+        entries[key].update(status="DONE" if done else "FAILED",
+                            sha=new_sha, verdict=new_state)
+        try:
+            ic._write_json_atomic(journal_path, {"budget": budget, "requests": entries})
+        except Exception:  # noqa: BLE001
+            pass
+        if not done:
+            print(f"black-box: rework for {sanitized['agent']} did not produce a new "
+                  f"READY SHA (verdict {new_state or 'unknown'})", file=sys.stderr)
+        return done, updated
+    return False, state
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -3075,6 +3205,63 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     if observer_finish is not None:
         observer_finish()
+    if direct_observer and direct_private is not None and observer_wake is not None:
+        direct_context = None
+        try:
+            direct_context = dict(
+                acceptance=acceptance, contract=contract, ticket_rel=ticket_rel,
+                roster_path=_roster_ini_path, host_config=_config_path_for(args),
+                launch=launch)
+        except NameError:
+            direct_context = None
+        if direct_context is not None:
+            from tools.contest import blackbox_observer as _bo
+            dispatched_any = False
+            # Bounded per-agent budget: each approved request needs one observe
+            # step to enqueue and one targeted run, plus a final recheck.
+            for _attempt in range(16):
+                try:
+                    observed = _bo._read_state(direct_private)
+                except Exception:  # noqa: BLE001 — broken state never dispatches
+                    observed = None
+                if observed is not None and observed.stage == _bo.STAGE_REWORKING:
+                    try:
+                        _direct_observer_step(
+                            args, repo=repo, state_path=final_out / "state.json",
+                            private=direct_private,
+                            acceptance=direct_context["acceptance"],
+                            contract=direct_context["contract"],
+                            ticket_rel=direct_context["ticket_rel"],
+                            roster_path=direct_context["roster_path"],
+                            host_config=direct_context["host_config"],
+                            launch=direct_context["launch"])
+                    except Exception as exc:  # noqa: BLE001
+                        logging.getLogger(__name__).warning(
+                            "black-box rework enqueue failed (%s)", type(exc).__name__)
+                        break
+                dispatched, state = _direct_rework_pending(
+                    args, config=config, env=env, workspaces=workspaces,
+                    state=state, leg_out=final_out, private=direct_private,
+                    ticket_path=result.ticket_path, round_profile=round_profile,
+                    observer_wake=observer_wake)
+                if not dispatched:
+                    break
+                dispatched_any = True
+                try:
+                    _direct_observer_step(
+                        args, repo=repo, state_path=final_out / "state.json",
+                        private=direct_private, acceptance=direct_context["acceptance"],
+                        contract=direct_context["contract"],
+                        ticket_rel=direct_context["ticket_rel"],
+                        roster_path=direct_context["roster_path"],
+                        host_config=direct_context["host_config"],
+                        launch=direct_context["launch"])
+                except Exception as exc:  # noqa: BLE001
+                    logging.getLogger(__name__).warning(
+                        "black-box rework recheck failed (%s)", type(exc).__name__)
+                    break
+            if dispatched_any:
+                _print_direct_observer_hold(direct_private)
     patches = export_patches(state, workspaces, final_out)
     # Writes the two files that make the output folder the input of contest-bench (KC-7).
     exports_written: list = []

@@ -2207,55 +2207,112 @@ def _rework_pending(driver, state, current, private):
     """Claim only a request independently bound to an approved private pack."""
     from tools.contest import blackbox_observer as bo, interface_check as ic, runner
 
-    queue = runner.RunnerReworkQueue(private / "rework.json")
-    journal = state.stages.setdefault("rework", {})
-    for request in queue.drain(current):
+    observed = bo._read_state(private)
+    if not observed or observed.stage != bo.STAGE_RUNNING:
+        raise WorkflowError("observer has not validated rework")
+    try:
+        budget = max(0, int(getattr(observed, "rework_budget", 0)))
+    except (TypeError, ValueError):
+        raise WorkflowError("invalid rework budget")
+    persisted = state.stages.get("rework_budget")
+    if persisted is None:
+        state.stages["rework_budget"] = budget
+    else:
+        try:
+            persisted_budget = int(persisted)
+        except (TypeError, ValueError):
+            raise WorkflowError("invalid persisted rework budget")
+        if persisted_budget != budget:
+            raise WorkflowError("rework budget changed since dispatch")
+    shared_path = Path(private) / "rework-dispatch.json"
+    try:
+        if shared_path.is_file():
+            data = json.loads(shared_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or int(data.get("budget", budget)) != budget:
+                raise WorkflowError("rework budget changed in dispatch journal")
+            entries = data.get("requests")
+            if not isinstance(entries, dict):
+                raise WorkflowError("invalid rework dispatch journal")
+        else:
+            entries = {}
+    except WorkflowError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — broken journal refuses dispatch
+        raise WorkflowError(
+            f"unreadable rework dispatch journal ({type(exc).__name__})") from exc
+    state_entries = state.stages.get("rework")
+    if state_entries:
+        if not isinstance(state_entries, dict):
+            raise WorkflowError("invalid persisted rework journal")
+        for key, entry in state_entries.items():
+            if key not in entries:
+                entries[key] = entry
+            elif entries[key] != entry:
+                raise WorkflowError("rework dispatch journal mismatch")
+    journal = entries
+    state.stages["rework"] = journal
+
+    def persist():
+        try:
+            ic._write_json_atomic(
+                shared_path, {"budget": budget, "requests": journal})
+        except Exception as exc:  # noqa: BLE001 — a claim must be durable
+            raise WorkflowError(
+                f"cannot persist rework dispatch journal ({type(exc).__name__})") from exc
+        state.stages["rework"] = journal
+        driver._save(state)
+
+    queue = runner.RunnerReworkQueue(private / "rework.json", budget=budget)
+    try:
+        requests = queue.drain(current)
+    except Exception as exc:  # noqa: BLE001 — broken queue refuses dispatch
+        raise WorkflowError(
+            f"unreadable rework queue ({type(exc).__name__})") from exc
+    for request in requests:
         key = sha256_text(ic.canonical_json(runner._rework_key(request)))
         if key in journal:
             # An unchanged SHA cannot trigger another dispatch. A crash after
             # claim is ambiguous and requires reconciliation by the operator.
             if journal[key]["status"] == "CLAIMED":
-                raise WorkflowError("interrupted targeted rework")
+                raise WorkflowError("interrupted targeted rework requires reconciliation")
+            if journal[key]["status"] == "FAILED":
+                raise WorkflowError("failed targeted rework remains unreconciled")
             continue
-        observed = bo._read_state(private)
-        if not observed or observed.stage != bo.STAGE_RUNNING:
-            raise WorkflowError("observer has not validated rework")
-        entries = list(observed.packs.values()) or [
-            {"digest": observed.pack_digest, "path": observed.pack_path,
-             "approval_digest": observed.approval_digest}]
-        pinned = None
-        for entry in entries:
-            bundle = Path(entry["path"]).resolve()
-            if not bundle.is_relative_to(private):
-                raise WorkflowError("pack outside revision")
-            approval = ic.read_approval(bundle / ic.APPROVAL_FILE)
-            review = ic.read_review(bundle / ic.REVIEW_FILE)
-            if (ic.pack_content_hash(bundle) != entry["digest"]
-                    or approval.pinned_digest() != entry["approval_digest"]
-                    or review.review_digest != approval.review_digest
-                    or approval.pack_content_hash != entry["digest"]
-                    or approval.base_sha != current.base_sha):
-                raise WorkflowError("withdrawn or changed approval")
-            if entry["digest"] == request["pack_digest"]:
-                pinned = approval.pack_content_hash
+        ok, reason, sanitized, pinned = runner.validate_rework_dispatch(
+            private, current, observed, request, budget=budget, journal=journal,
+            expected_digest=request.get("pack_digest", ""))
+        if not ok:
+            raise WorkflowError(reason)
         criteria = {item["id"]: item["text"] for item in state.model_review["acceptance_map"]}
-        aid = request["acceptance_id"]
-        if not pinned or aid not in criteria:
+        aid = sanitized["acceptance_id"]
+        if aid not in criteria:
             raise WorkflowError("unapproved rework input")
-        if any(e["agent"] == request["agent"] for e in journal.values()):
-            raise WorkflowError("agent rework budget exhausted")
-        request = dict(request, message=bo.rework_message(aid, criteria[aid]))
-        journal[key] = {"status": "CLAIMED", "agent": request["agent"],
-                        "old_sha": request["old_sha"], "at": now_utc()}
-        driver._save(state)
+        sanitized = dict(sanitized, message=bo.rework_message(aid, criteria[aid]))
+        journal[key] = {"status": "CLAIMED", "agent": sanitized["agent"],
+                        "old_sha": sanitized["old_sha"],
+                        "pack_digest": sanitized["pack_digest"],
+                        "attempt": sanitized["attempt"], "at": now_utc()}
+        persist()
         code = driver._invoke_runner(driver._run_argv(state, resume=True),
-                                     rework=(request, pinned), state=state)
+                                     rework=(sanitized, pinned, budget), state=state)
         updated = _checked_round(driver, state, Path(state.contest["output"]))
         if code or not updated:
+            journal[key]["status"] = "FAILED"
+            persist()
             raise WorkflowError("targeted rework could not be reconciled")
-        changed = next(a for a in updated.agents if a.agent.name == request["agent"])
-        journal[key].update(status="DONE", sha=changed.commit, verdict=changed.state.value)
-        driver._save(state)
+        changed = next((a for a in updated.agents if a.agent.name == sanitized["agent"]), None)
+        if changed is None:
+            journal[key]["status"] = "FAILED"
+            persist()
+            raise WorkflowError("targeted rework agent missing")
+        new_state = getattr(getattr(changed, "state", None), "value", "")
+        new_sha = changed.commit
+        if new_state != "READY" or not new_sha or new_sha == sanitized["old_sha"]:
+            journal[key].update(status="FAILED", sha=new_sha, verdict=new_state)
+            persist()
+            raise WorkflowError("targeted rework did not produce a new READY SHA")
+        journal[key].update(status="DONE", sha=new_sha, verdict=new_state)
+        persist()
         return True
     return False
 
@@ -2326,12 +2383,22 @@ def _after_dispatch(self, state):
                                                          "packs", "blackbox_status") if k in result}
             else:
                 state.observer = _observe_once(self, state, out, current)
-                if state.observer.get("stage") == "RUNNING":
-                    _rework_pending(self, state, current, _private_dir(self, state))
+                while state.observer.get("stage") in ("REWORKING", "RUNNING"):
+                    if state.observer.get("stage") == "REWORKING":
+                        # The next idempotent step enqueues the validated request.
+                        state.observer = _observe_once(self, state, out, current)
+                        continue
+                    if not _rework_pending(self, state, current, _private_dir(self, state)):
+                        break
+                    current = _checked_round(self, state, out)
+                    if current is None:
+                        break
+                    state.observer = _observe_once(self, state, out, current)
         except Exception as exc:
-            state.observer = {"stage": "NOT RUN", "reason": type(exc).__name__}
-            print("workflow: observer unavailable, check host configuration and private state",
-                  file=sys.stderr)
+            detail = str(exc).strip()
+            reason = f"{type(exc).__name__}: {detail[:200]}" if detail else type(exc).__name__
+            state.observer = {"stage": "NOT RUN", "reason": reason}
+            print(f"workflow: observer unavailable: {reason}", file=sys.stderr)
         stage = state.observer.get("stage", state.observer.get("status"))
         if stage == "AWAITING_APPROVAL":
             state.phase = PHASE_PACK_READY
