@@ -2566,7 +2566,8 @@ def _tree_entries(data, id_bytes):
             raise PackError("malformed tree object") from exc
         mode, name = data[offset:space], data[space + 1:nul]
         offset = nul + 1 + id_bytes
-        if offset > len(data) or mode not in (b"40000", b"100644", b"100755", b"120000", b"160000"):
+        if offset > len(data) or mode not in (
+                b"40000", b"100644", b"100664", b"100755", b"120000", b"160000"):
             raise PackError("invalid tree entry")
         if name in (b"", b".", b"..") or b"/" in name or name.lower() == b".git":
             raise PackError(f"unsafe tree entry name {name!r}")

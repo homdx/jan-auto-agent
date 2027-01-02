@@ -441,6 +441,10 @@ def _validate_snapshot(payload, plan_path: Path) -> "list[str]":
                 problems.append(
                     f"task #{idx} ({tid}): cited location is not an object")
                 continue
+            symbol = loc.get("symbol")
+            if symbol is not None and not isinstance(symbol, str):
+                problems.append(
+                    f"task #{idx} ({tid}): cited symbol must be a string")
             rel = loc.get("file", "")
             if rel is not None and not isinstance(rel, str):
                 problems.append(
