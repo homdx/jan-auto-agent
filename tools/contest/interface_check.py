@@ -3025,9 +3025,16 @@ def _effective_base_url(config, provider_id: str) -> str:
     """Resolve the entrant endpoint independently of the gate model."""
     pinned = getattr(config, "workflow_endpoints", None)
     if pinned is not None:
-        if not pinned.get(provider_id):
+        raw = pinned.get(provider_id)
+        if not raw:
+            norm = _norm_id(provider_id)
+            for key, value in pinned.items():
+                if _norm_id(key) == norm and value:
+                    raw = value
+                    break
+        if not raw:
             raise IdentityError("unresolved workflow provider")
-        return pinned[provider_id]
+        return _normalize_base_url(raw)
     if config.backend == "openrouter" and config.openrouter_settings is not None:
         url = config.openrouter_settings.base_url
     else:
@@ -3063,7 +3070,15 @@ def _kilo_provider_base_url(provider_id: str) -> Optional[str]:
         except OSError:
             continue
         providers = data.get("provider") if isinstance(data, Mapping) else None
-        provider = providers.get(provider_id) if isinstance(providers, Mapping) else None
+        provider = None
+        if isinstance(providers, Mapping):
+            provider = providers.get(provider_id)
+            if provider is None:
+                norm = _norm_id(provider_id)
+                for key, value in providers.items():
+                    if _norm_id(key) == norm:
+                        provider = value
+                        break
         options = provider.get("options") if isinstance(provider, Mapping) else None
         candidate = options.get("baseURL") if isinstance(options, Mapping) else None
         if isinstance(candidate, str) and candidate.strip():
@@ -3076,7 +3091,15 @@ def _kilo_provider_base_url(provider_id: str) -> Optional[str]:
         except ValueError as exc:
             raise IdentityError("KILO_CONFIG_CONTENT is not valid JSON") from exc
         providers = data.get("provider") if isinstance(data, Mapping) else None
-        provider = providers.get(provider_id) if isinstance(providers, Mapping) else None
+        provider = None
+        if isinstance(providers, Mapping):
+            provider = providers.get(provider_id)
+            if provider is None:
+                norm = _norm_id(provider_id)
+                for key, value in providers.items():
+                    if _norm_id(key) == norm:
+                        provider = value
+                        break
         options = provider.get("options") if isinstance(provider, Mapping) else None
         candidate = options.get("baseURL") if isinstance(options, Mapping) else None
         if isinstance(candidate, str) and candidate.strip():

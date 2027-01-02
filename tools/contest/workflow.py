@@ -2157,7 +2157,13 @@ def _observe_once(driver, state, out, current):
     if "launch" in state.extra:
         args._workflow_launch = state.extra["launch"]
         if not args._workflow_launch["endpoints"]:
-            raise WorkflowError("unresolved launch endpoints")
+            unresolved = args._workflow_launch.get("unresolved") or []
+            names = ", ".join(
+                f"{item.get('role', 'route')}:"
+                f"{item.get('provider_id', '')}/{item.get('model_id', '')}"
+                for item in unresolved if isinstance(item, dict))
+            raise WorkflowError(
+                "unresolved launch endpoints" + (": " + names if names else ""))
     code = bo.cmd_observer_start(args)
     observed = bo._read_state(private)
     # A failed preflight may not safely write into the private directory.

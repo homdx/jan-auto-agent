@@ -197,6 +197,13 @@ class ObserverState:
     attempts: dict = field(default_factory=dict)
     roster_digest: str = ""
     pending_model: str = ""
+    #: Durable retry/reconciliation state for the single in-flight model call.
+    #: ``pending_status`` is ``in_flight`` while a paid call may be running,
+    #: ``retryable`` after a proven transport failure, and empty when idle.
+    pending_attempt: int = 0
+    pending_deadline_at: float = 0.0
+    pending_status: str = ""
+    pending_pack: str = ""
     rework_attempt: int = 0
     rework_budget: int = 0
     isolated: bool = False
@@ -249,6 +256,10 @@ class ObserverState:
             "attempts": self.attempts,
             "roster_digest": self.roster_digest,
             "pending_model": self.pending_model,
+            "pending_attempt": self.pending_attempt,
+            "pending_deadline_at": self.pending_deadline_at,
+            "pending_status": self.pending_status,
+            "pending_pack": self.pending_pack,
             "rework_attempt": self.rework_attempt,
             "rework_budget": self.rework_budget,
             "isolated": self.isolated,
@@ -286,6 +297,10 @@ class ObserverState:
         known["attempts"] = dict(data.get("attempts", {}))
         known["roster_digest"] = data.get("roster_digest", "")
         known["pending_model"] = data.get("pending_model", "")
+        known["pending_attempt"] = int(data.get("pending_attempt") or 0)
+        known["pending_deadline_at"] = float(data.get("pending_deadline_at") or 0.0)
+        known["pending_status"] = str(data.get("pending_status") or "")
+        known["pending_pack"] = str(data.get("pending_pack") or "")
         known["packs"] = dict(data.get("packs") or {})
         known["routes_digest"] = data.get("routes_digest", "")
         known["collect_sha256"] = data.get("collect_sha256", "")
@@ -643,6 +658,77 @@ class CollectError(Exception):
     """
 
 
+class _RetryableModelOutage(Exception):
+    """A proven retryable provider transport failure during an author/review call.
+
+    It is distinct from an interrupted in-flight operation (which may have been
+    paid for and needs reconciliation), invalid content, an exhausted deadline,
+    a verdict or a human hold: an explicit resume may continue within the
+    persisted attempt and deadline limits.
+    """
+
+
+class _InvalidModelReply(ic.PackError):
+    """A model reply was received but failed the host's content validation."""
+
+
+_RETRYABLE_MODEL_RE = re.compile(
+    r"(?<!\w)(?:429|502|503|504)(?!\w)|\boverloaded\b|\brate limit\b"
+    r"|\btimeout\b|\btimed out\b|\binterrupted the response\b"
+    r"|\bupstream unavailable\b|\btemporarily unavailable\b",
+    re.IGNORECASE,
+)
+
+
+def _is_retryable_model_failure(exc) -> bool:
+    """True only for recognized transport failures, never for verdicts/content."""
+    # PackError covers invalid replies, exhausted deadlines and verification
+    # refusals: none of them is a transport outage, even when the validation
+    # text happens to name a field such as ``timeout_sec``.
+    if isinstance(exc, ic.PackError):
+        return False
+    try:
+        import http.client
+        import urllib.error
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code == 429 or 500 <= int(exc.code) < 600
+        if isinstance(exc, (ConnectionError, TimeoutError,
+                            http.client.HTTPException, urllib.error.URLError)):
+            return True
+    except Exception:  # noqa: BLE001 — classification is fail-open
+        pass
+    if getattr(exc, "retryable", False) is True or getattr(exc, "isRetryable", False) is True:
+        return True
+    text = f"{type(exc).__name__}: {exc}"
+    return bool(_RETRYABLE_MODEL_RE.search(text))
+
+
+def _is_retryable_error_payload(error) -> bool:
+    """Classify a backend idle error payload without trusting provider text."""
+    if isinstance(error, Mapping):
+        data = error.get("data")
+        if isinstance(data, Mapping):
+            if data.get("isRetryable") is True:
+                return True
+            metadata = data.get("metadata")
+            if isinstance(metadata, Mapping) and metadata.get("code") in {
+                    "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE",
+                    "UND_ERR_SOCKET"}:
+                return True
+            message = data.get("message")
+        else:
+            message = error.get("message")
+        text = message if isinstance(message, str) else ""
+        name = error.get("name")
+        if isinstance(name, str) and name in {"ProviderUnavailable", "ProviderQuota"}:
+            return name == "ProviderUnavailable"
+    elif isinstance(error, str):
+        text = error
+    else:
+        return False
+    return bool(_RETRYABLE_MODEL_RE.search(text))
+
+
 @dataclass(frozen=True)
 class ModelRoute:
     """One effective entrant route: provider, normalized endpoint, model and
@@ -658,12 +744,20 @@ class ModelRoute:
 
     @property
     def key(self) -> tuple:
-        return (self.provider_id, ic._normalize_base_url(self.base_url),
-                self.model_id, self.variant)
+        # The established Identity rules: trim and case-fold the two IDs and
+        # normalize the endpoint.  The raw spelling stays on the route for
+        # transport; only identity comparisons use the canonical key.  The
+        # variant remains part of the key so different reasoning variants are
+        # distinct author routes of one family.
+        return (ic._norm_id(self.provider_id),
+                ic._normalize_base_url(self.base_url),
+                ic._norm_id(self.model_id), self.variant)
 
     @property
     def family(self) -> tuple:
-        return (self.provider_id, ic._normalize_base_url(self.base_url), self.model_id)
+        return (ic._norm_id(self.provider_id),
+                ic._normalize_base_url(self.base_url),
+                ic._norm_id(self.model_id))
 
     @property
     def label(self) -> str:
@@ -725,6 +819,7 @@ def routes_from_config(config, *, models=None, provider=None, variant=None) -> t
         chosen = None
     routes: list[ModelRoute] = []
     seen = set()
+    unresolved: list[str] = []
     for agent in agents:
         if isinstance(agent, AgentSpec):
             if (agent.variant or chosen) == "default":
@@ -741,12 +836,17 @@ def routes_from_config(config, *, models=None, provider=None, variant=None) -> t
             try:
                 base_url = ic._effective_base_url(config, ref.provider_id)
             except ic.IdentityError as exc:
-                raise RouteError(f"entrant {name or ref.model} has no resolved endpoint: {exc}") from exc
+                unresolved.append(
+                    f"{name or ref.model} ({ref.provider_id}/{ref.model_id})")
+                continue
             route = ModelRoute(ref.provider_id, base_url, ref.model_id,
                                ref.variant, name)
             if route.key not in seen:
                 seen.add(route.key)
                 routes.append(route)
+    if unresolved:
+        raise RouteError(
+            "entrants have no resolved endpoint: " + ", ".join(unresolved))
     return tuple(routes)
 
 
@@ -760,22 +860,47 @@ def routes_from_identities(identities) -> tuple:
     return tuple(routes)
 
 
+def _route_digest_item(route: ModelRoute) -> dict:
+    """Canonical route identity for resume digests; transport spelling stays in
+    ``route.to_dict()``.  For already-normalized routes this is byte-identical
+    to the old ``to_dict()`` digest, preserving old journal compatibility."""
+    return {
+        "provider_id": ic._norm_id(route.provider_id),
+        "base_url": ic._normalize_base_url(route.base_url),
+        "model_id": ic._norm_id(route.model_id),
+        "variant": route.variant,
+        "name": route.name,
+    }
+
+
 def _identity_family(identity) -> tuple:
-    """The model family of an Identity: provider, normalized endpoint, model."""
-    return (identity.provider_id, ic._normalize_base_url(identity.base_url),
-            identity.model_id)
+    """The model family of an Identity: provider, normalized endpoint, model.
+
+    Uses the same Identity rules as ``ModelRoute.family`` and ``Identity.key``
+    so reviewer assignment, approval and resume never disagree on case,
+    whitespace or endpoint spelling.
+    """
+    if isinstance(identity, ModelRoute):
+        return identity.family
+    if isinstance(identity, Mapping):
+        return _route_from_value(identity).family
+    return (ic._norm_id(identity.provider_id),
+            ic._normalize_base_url(identity.base_url),
+            ic._norm_id(identity.model_id))
 
 
 def _configured_model_keys(config) -> tuple:
     """Stable roster identity projection; contest state does not pin endpoints."""
     refs = (ref for agent in config.agents for ref in ic._agent_refs(agent))
-    return tuple(sorted({(ref.provider_id, ref.model_id) for ref in refs}))
+    return tuple(sorted({(ic._norm_id(ref.provider_id), ic._norm_id(ref.model_id))
+                         for ref in refs}))
 
 
 def _state_model_keys(state) -> tuple:
     """Stable state identity projection matching ``_configured_model_keys``."""
     refs = (ref for run in state.agents for ref in ic._agent_refs(run.agent))
-    return tuple(sorted({(ref.provider_id, ref.model_id) for ref in refs}))
+    return tuple(sorted({(ic._norm_id(ref.provider_id), ic._norm_id(ref.model_id))
+                         for ref in refs}))
 
 
 def _dedupe_routes(routes) -> tuple:
@@ -937,30 +1062,74 @@ def launch_snapshot(config, content=None) -> dict:
 
     Shared by the direct CLI and the workflow so both observers see the same
     effective launch routes (including ``--models``/``--provider``/``--variant``
-    after intake) without copying credentials into a journal.
+    after intake) without copying credentials into a journal.  Each required
+    route is resolved independently: a mixed roster keeps every known normalized
+    endpoint regardless of order and names each unresolved route instead of
+    discarding the whole snapshot or silently reducing coverage.
     """
     from dataclasses import asdict
+    endpoints: dict[str, str] = {}
+    unresolved: list[dict] = []
+    try:
+        providers = ic.loads_strict(content or "{}").get("provider", {})
+        if not isinstance(providers, Mapping):
+            providers = {}
+    except Exception:  # noqa: BLE001 — a malformed host overlay is no endpoint data
+        providers = {}
+    agents: list[tuple[str, Any]] = [("contestant", agent) for agent in config.agents]
     try:
         from tools.contest.cli import agents_from_models
-        providers = ic.loads_strict(content or "{}").get("provider", {})
-        endpoints = {}
-        agents = list(config.agents)
-        for models in (getattr(config, "blackbox_author_models", ()),
-                       getattr(config, "blackbox_reviewer_models", ())):
-            if models:
-                agents.extend(agents_from_models(",".join(models)))
-        for agent in agents:
-            for ref in ic._agent_refs(agent):
-                options = providers.get(ref.provider_id, {}).get("options", {})
-                raw = (options["baseURL"] if "baseURL" in options else
-                       ic._effective_base_url(config, ref.provider_id))
-                if not isinstance(raw, str) or not raw.startswith(("https://", "http://")):
+        for role, models in (("author", getattr(config, "blackbox_author_models", ())),
+                             ("reviewer", getattr(config, "blackbox_reviewer_models", ()))):
+            if not models:
+                continue
+            try:
+                for agent in agents_from_models(",".join(models)):
+                    agents.append((role, agent))
+            except Exception:  # noqa: BLE001 — record each unresolved role route
+                unresolved.append({"role": role, "provider_id": "", "model_id": "",
+                                   "name": ",".join(models), "reason": "unresolved route"})
+    except Exception:  # noqa: BLE001 — CLI helper unavailable: keep roster routes
+        pass
+
+    seen_routes = set()
+    for role, agent in agents:
+        try:
+            refs = ic._agent_refs(agent)
+        except Exception:  # noqa: BLE001 — malformed agent is an unresolved route
+            refs = ()
+        for ref in refs:
+            provider = ic._norm_id(ref.provider_id)
+            route_key = (provider, ic._norm_id(ref.model_id), getattr(agent, "name", ""))
+            if route_key in seen_routes:
+                continue
+            seen_routes.add(route_key)
+            raw = None
+            try:
+                for key, value in providers.items():
+                    if ic._norm_id(key) != provider or not isinstance(value, Mapping):
+                        continue
+                    options = value.get("options")
+                    if isinstance(options, Mapping) and isinstance(options.get("baseURL"), str):
+                        raw = options["baseURL"]
+                    break
+                if raw is None:
+                    raw = ic._effective_base_url(config, ref.provider_id)
+                if (not isinstance(raw, str)
+                        or not raw.strip().lower().startswith(("https://", "http://"))):
                     raise ValueError("unresolved endpoint")
-                endpoints[ref.provider_id] = ic._normalize_base_url(raw)
-    except (ValueError, KeyError, TypeError, AttributeError):
-        endpoints = {}
+                endpoints[provider] = ic._normalize_base_url(raw)
+            except Exception:  # noqa: BLE001 — keep every other known endpoint
+                unresolved.append({
+                    "role": role, "provider_id": str(ref.provider_id),
+                    "model_id": str(ref.model_id),
+                    "name": str(getattr(agent, "name", "") or ""),
+                    "reason": "unresolved endpoint",
+                })
+    unresolved.sort(key=lambda item: (item["role"], item["provider_id"],
+                                      item["model_id"], item["name"]))
     snapshot = {"agents": [asdict(agent) for agent in config.agents],
-                "endpoints": endpoints}
+                "endpoints": endpoints, "unresolved": unresolved}
     return json.loads(ic.canonical_json(snapshot))
 
 
@@ -1241,6 +1410,8 @@ class ObserverInputs:
     entrant_routes: Any = None
     #: Dedicated reviewer routes, separate from the author route list.
     reviewer_routes: Any = None
+    #: Route resolution failure naming each unresolved required route.
+    route_error: str = ""
     #: Explicit post-round author/review mode. It is allowed only after every
     #: entrant is terminal and never authorizes hidden probe execution.
     terminal_review_only: bool = False
@@ -1302,10 +1473,33 @@ class BlackBoxObserver:
     def _save(self):
         _write_state(self.state_dir, self._state)
 
+    def _clear_pending(self):
+        self._state.pending_model = ""
+        self._state.pending_attempt = 0
+        self._state.pending_deadline_at = 0.0
+        self._state.pending_status = ""
+        self._state.pending_pack = ""
+
+    def _mark_pending_invalid(self):
+        """Keep a received but rejected reply from being retried or approved."""
+        if (self._state.pending_model
+                and self._state.pending_status not in {"ambiguous", "retryable"}):
+            self._state.pending_status = "invalid"
+            self._state.updated_at = time.time()
+            self._save()
+
     def _set_stage(self, stage, *, reason=""):
         self._state.stage = stage
-        if stage in (STAGE_AWAITING_APPROVAL, STAGE_PACK_REVIEW_REQUIRED):
-            self._state.pending_model = ""
+        if stage == STAGE_AWAITING_APPROVAL:
+            # The pack or review record is already durable; clear the intent as
+            # part of the approval-state save.
+            self._clear_pending()
+        elif stage == STAGE_PACK_REVIEW_REQUIRED and self._state.pending_model:
+            # Preserve in-flight, retryable, invalid, and ambiguous operations for
+            # reconciliation. Clearing one would make a later resume look like
+            # fresh work and could repeat a paid call.
+            if self._state.pending_status == "in_flight":
+                self._state.pending_status = "ambiguous"
         if reason:
             self._state.reason = reason
         self._state.updated_at = time.time()
@@ -1350,23 +1544,116 @@ class BlackBoxObserver:
             raise value
         return value
 
-    def _model_call(self, role, call):
-        """Journal model intent. Retry a failed transport once, never a verdict."""
-        def ask(prompt):
-            if self._state.pending_model:
-                raise ic.PackError("interrupted model operation requires reconciliation")
-            self._state.pending_model = role
+    def _model_attempt_limit(self) -> int:
+        try:
+            return max(1, int(getattr(self.inputs, "blackbox_author_max_attempts", 3) or 3))
+        except (TypeError, ValueError):
+            return 3
+
+    def _begin_pending(self, role: str, deadline_at=None, pack_key=None) -> float:
+        """Journal the single in-flight model operation before spending tokens.
+
+        Returns the effective persisted deadline.  A legacy/old-journal pending
+        model with no status is treated as an interrupted paid operation and
+        requires reconciliation; a proven retryable outage may resume within its
+        persisted attempt and deadline limits.
+        """
+        state = self._state
+        deadline = float(deadline_at or 0.0)
+        if state.pending_model:
+            if state.pending_model != role:
+                raise ic.PackError(
+                    f"pending {state.pending_model} model operation requires "
+                    f"reconciliation before starting {role}")
+            if (pack_key and state.pending_pack
+                    and state.pending_pack != str(pack_key)):
+                raise ic.PackError(
+                    f"pending {state.pending_model} model operation for another "
+                    "pack requires reconciliation")
+            if state.pending_status == "invalid":
+                raise ic.PackError(
+                    f"{role} model returned invalid content; reconciliation required")
+            if state.pending_status == "retryable":
+                if state.pending_attempt >= self._model_attempt_limit():
+                    self._clear_pending()
+                    self._save()
+                    raise ic.PackError(
+                        f"{role} retryable provider outage exhausted "
+                        f"{self._model_attempt_limit()} persisted attempts")
+                persisted = float(state.pending_deadline_at or deadline)
+                if persisted and time.time() >= persisted:
+                    self._clear_pending()
+                    self._save()
+                    raise ic.PackError(
+                        f"{role} model call deadline exhausted after retryable outage")
+                state.pending_status = "in_flight"
+                state.pending_deadline_at = persisted
+                state.updated_at = time.time()
+                self._save()
+                return persisted
+            raise ic.PackError(
+                f"interrupted {state.pending_model} model operation requires "
+                "reconciliation; confirm the provider result before retrying")
+        if deadline and time.time() >= deadline:
+            raise ic.PackError(f"{role} model call deadline exhausted")
+        state.pending_model = role
+        state.pending_status = "in_flight"
+        state.pending_attempt = 0
+        state.pending_deadline_at = deadline
+        state.pending_pack = str(pack_key or "")
+        state.updated_at = time.time()
+        self._save()
+        return deadline
+
+    def _mark_retryable(self, role: str, deadline: float) -> None:
+        state = self._state
+        state.pending_model = role
+        state.pending_status = "retryable"
+        state.pending_attempt = max(1, state.pending_attempt + 1)
+        state.pending_deadline_at = float(deadline or state.pending_deadline_at or 0.0)
+        state.updated_at = time.time()
+        self._save()
+        limit = self._model_attempt_limit()
+        if state.pending_attempt >= limit:
+            self._clear_pending()
             self._save()
-            for attempt in range(2):
-                try:
-                    reply = call(prompt)
-                except Exception:
-                    if attempt:
-                        raise
-                    continue
-                if isinstance(reply, str) and reply.strip():
-                    return reply
-            return ""
+            raise ic.PackError(
+                f"{role} provider transport outage exhausted {limit} persisted attempts")
+        if state.pending_deadline_at and time.time() >= state.pending_deadline_at:
+            self._clear_pending()
+            self._save()
+            raise ic.PackError(f"{role} model call deadline exhausted")
+        raise _RetryableModelOutage(
+            f"{role} provider transport failure (attempt "
+            f"{state.pending_attempt}/{limit}); resume to continue")
+
+    def _model_call(self, role, call, *, deadline_at=None, pack_key=None):
+        """Journal one call; retry only a proven transport outage on resume."""
+        def ask(prompt):
+            effective_deadline = self._begin_pending(role, deadline_at, pack_key)
+            if effective_deadline and time.time() >= effective_deadline:
+                self._clear_pending()
+                self._save()
+                raise ic.PackError(f"{role} model call deadline exhausted")
+            try:
+                reply = call(prompt)
+            except Exception as exc:
+                if _is_retryable_model_failure(exc):
+                    # Persist the failure and attempt count before yielding. A
+                    # later explicit resume may make the next bounded attempt.
+                    self._mark_retryable(role, effective_deadline)
+                # Any other exception may have happened after the provider
+                # accepted the request. Keep it pending for reconciliation.
+                self._state.pending_status = "ambiguous"
+                self._state.updated_at = time.time()
+                self._save()
+                raise ic.PackError(
+                    f"{role} model call failed ambiguously; reconciliation required"
+                ) from None
+            if not isinstance(reply, str) or not reply.strip():
+                self._mark_pending_invalid()
+                raise ic.PackError(f"{role} model call returned an empty reply")
+            return reply
         return ask
 
     def _pin_round(self, state):
@@ -1452,6 +1739,14 @@ class BlackBoxObserver:
                 self._state = _read_state(self.state_dir) or self._state
                 try:
                     return self._advance(snapshot)
+                except _RetryableModelOutage as exc:
+                    # A proven transport outage is resumable, not a permanent
+                    # review hold: keep the current stage and durable pending
+                    # attempt/deadline; a later step continues within limits.
+                    self._state.reason = str(exc)[:240]
+                    self._state.updated_at = time.time()
+                    self._save()
+                    return self._state
                 except Exception as exc:
                     self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
                                     reason=(f"observer operation failed ({type(exc).__name__}): "
@@ -1672,18 +1967,28 @@ class BlackBoxObserver:
             if not self._state.pack_path:
                 raise ic.PackError("interrupted draft requires reconciliation")
             revision = Path(tempfile.mkdtemp(prefix="revision-", dir=self.state_dir))
-        draft = ic.draft_pack(
-            ticket_bytes, acceptance_ids=ids, contract=self.inputs.contract,
-            profile=self.inputs.profile, llm_call=self._model_call("author", self.inputs.author_call),
-            out=revision,
-            base_sha=self._state.base_sha,
-            ticket_sha=self._state.ticket_blob_sha256,
-            target_profile_sha256=self._state.profile_sha256,
-        )
+        try:
+            draft = ic.draft_pack(
+                ticket_bytes, acceptance_ids=ids, contract=self.inputs.contract,
+                profile=self.inputs.profile, llm_call=self._model_call("author", self.inputs.author_call),
+                out=revision,
+                base_sha=self._state.base_sha,
+                ticket_sha=self._state.ticket_blob_sha256,
+                target_profile_sha256=self._state.profile_sha256,
+            )
+        except Exception as exc:
+            if self._state.pending_status == "retryable":
+                raise _RetryableModelOutage(
+                    f"author provider transport failure (attempt "
+                    f"{self._state.pending_attempt}/{self._model_attempt_limit()}); "
+                    "resume to continue")
+            if isinstance(exc, ic.DraftPackError):
+                self._mark_pending_invalid()
+            raise
         ic.require_acceptance_ids(ic.load_pack(draft.bundle), ids)
         self._state.pack_digest = ic.pack_content_hash(draft.bundle)
         self._state.pack_path = str(draft.bundle)
-        self._state.pending_model = ""
+        self._clear_pending()
         self._state.author = (ic.author_identity(self.inputs.roster).canonical
                               if self.inputs.roster else "injected")
         self._set_stage(STAGE_REVIEWING)
@@ -1715,9 +2020,23 @@ class BlackBoxObserver:
                 acceptance_ids=self._acceptance_ids(), reviewer=reviewer,
                 out=bundle / ic.REVIEW_FILE)
         except Exception as exc:  # noqa: BLE001
+            if self._state.pending_status == "retryable":
+                raise _RetryableModelOutage(
+                    f"reviewer provider transport failure (attempt "
+                    f"{self._state.pending_attempt}/{self._model_attempt_limit()}); "
+                    "resume to continue")
             self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
                             reason=f"pack review required: {exc}")
             return
+        if self._state.pending_status == "retryable":
+            try:
+                (bundle / ic.REVIEW_FILE).unlink()
+            except OSError:
+                pass
+            raise _RetryableModelOutage(
+                f"reviewer provider transport failure (attempt "
+                f"{self._state.pending_attempt}/{self._model_attempt_limit()}); "
+                "resume to continue")
         if (review.pack_content_hash != self._state.pack_digest or review.verdict != "approve"
                 or review.findings or review.acceptance_map_sha256 != self._state.acceptance_map_sha256):
             self._set_stage(STAGE_PACK_REVIEW_REQUIRED,
@@ -2046,9 +2365,12 @@ class BlackBoxObserver:
                 return False
             routes = self._auto_routes()
             if not routes:
-                self._set_stage(
-                    STAGE_NOT_RUN,
-                    reason="automatic black-box flow has no author routes")
+                route_error = (getattr(self.inputs, "route_error", "")
+                               or getattr(self, "_route_error", ""))
+                reason = "automatic black-box flow has no author routes"
+                if route_error:
+                    reason += ": " + str(route_error)[:240]
+                self._set_stage(STAGE_NOT_RUN, reason=reason)
                 return False
             assignments = self._auto_review_assignments()
             if len(assignments) != len(routes):
@@ -2077,8 +2399,8 @@ class BlackBoxObserver:
                     raise RouteError("pack outside private observer directory")
             reviewer_routes = _dedupe_routes(self._reviewer_routes() or ())
             routes_digest = ic.sha256_bytes(ic.canonical_bytes({
-                "authors": [route.to_dict() for route in routes],
-                "reviewers": [route.to_dict() for route in reviewer_routes],
+                "authors": [_route_digest_item(route) for route in routes],
+                "reviewers": [_route_digest_item(route) for route in reviewer_routes],
             }))
             collect_digest = ic.sha256_bytes(ic.canonical_bytes(context))
             isolation_digest = _isolation_identity(self.inputs.isolation)
@@ -2311,6 +2633,9 @@ class BlackBoxObserver:
                 meta["deadline_extension_sec"] = int(granted)
                 status = getattr(result, "status", None)
                 if status != "idle":
+                    if _is_retryable_error_payload(getattr(result, "error", None)):
+                        raise _RetryableModelOutage(
+                            f"{role} session transport failure")
                     raise ic.PackError(
                         f"{role} session {meta['session_id']} ended {status!r}")
                 if not output_path.is_file():
@@ -2349,7 +2674,8 @@ class BlackBoxObserver:
                     break
                 except Exception as exc:  # noqa: BLE001 — one repair turn, then fail closed
                     if attempt:
-                        raise ic.PackError(
+                        self._mark_pending_invalid()
+                        raise _InvalidModelReply(
                             f"{role} reply remained invalid after one retry: {exc}") from exc
                     validation_error = str(exc)
                     previous_reply = reply[:32000]
@@ -2435,36 +2761,53 @@ class BlackBoxObserver:
         deadline_at = started_at + max(1.0, float(self.inputs.blackbox_author_deadline_sec))
         backend = self._backend_for(scratch)
         if backend is not None:
-            reply, meta = self._run_session(
-                route, prompt, scratch, backend=backend, role="author",
-                timeout=self._remaining_pack_seconds(deadline_at),
-                validate_reply=lambda value: ic.validate_draft_reply(
-                    value, pack_id=pack_id, base_sha=self._state.base_sha,
-                    ticket_sha=self._state.ticket_blob_sha256,
-                    target_profile_sha256=self._state.profile_sha256,
-                    # The host injects all immutable pack pins and `required`
-                    # below. Requiring the model to echo these values turns a
-                    # valid probe proposal into a schema failure for fields it
-                    # cannot author or change.
-                    require_complete=False),
-                extension_deadline_at=deadline_at)
+            self._begin_pending("author", deadline_at, key)
+            try:
+                reply, meta = self._run_session(
+                    route, prompt, scratch, backend=backend, role="author",
+                    timeout=self._remaining_pack_seconds(deadline_at),
+                    validate_reply=lambda value: ic.validate_draft_reply(
+                        value, pack_id=pack_id, base_sha=self._state.base_sha,
+                        ticket_sha=self._state.ticket_blob_sha256,
+                        target_profile_sha256=self._state.profile_sha256,
+                        # The host injects all immutable pack pins and `required`
+                        # below. Requiring the model to echo these values turns a
+                        # valid probe proposal into a schema failure for fields it
+                        # cannot author or change.
+                        require_complete=False),
+                    extension_deadline_at=deadline_at)
+            except _RetryableModelOutage:
+                if self._state.pending_status == "in_flight":
+                    self._mark_retryable(
+                        "author", self._state.pending_deadline_at or deadline_at)
+                raise
+            except Exception as exc:
+                if _is_retryable_model_failure(exc):
+                    self._mark_retryable(
+                        "author", self._state.pending_deadline_at or deadline_at)
+                raise
         else:
             if self.inputs.author_call is None:
                 raise ic.PackError("missing author callable: no pack can be drafted")
-            ask = self._model_call("author", self.inputs.author_call)
+            ask = self._model_call("author", self.inputs.author_call, deadline_at=deadline_at, pack_key=key)
             reply = ask(prompt)
             meta = {"role": "author", "route": route.to_dict(),
                     "input_digest": ic.sha256_bytes(ic.canonical_bytes(prompt)),
                     "output_digest": ic.sha256_bytes(ic.canonical_bytes(reply)),
                     "session_id": ""}
-        draft = ic.draft_pack(
-            ticket_bytes, acceptance_ids=ids, contract=contract_text, profile=profile,
-            llm_call=lambda _prompt: reply, out=bundle, pack_id=pack_id,
-            base_sha=self._state.base_sha,
-            ticket_sha=self._state.ticket_blob_sha256,
-            target_profile_sha256=self._state.profile_sha256,
-            collect_context=context)
-        ic.require_acceptance_ids(ic.load_pack(bundle), ids)
+        effective_deadline = float(self._state.pending_deadline_at or deadline_at)
+        try:
+            ic.draft_pack(
+                ticket_bytes, acceptance_ids=ids, contract=contract_text, profile=profile,
+                llm_call=lambda _prompt: reply, out=bundle, pack_id=pack_id,
+                base_sha=self._state.base_sha,
+                ticket_sha=self._state.ticket_blob_sha256,
+                target_profile_sha256=self._state.profile_sha256,
+                collect_context=context)
+            ic.require_acceptance_ids(ic.load_pack(bundle), ids)
+        except ic.DraftPackError:
+            self._mark_pending_invalid()
+            raise
         digest = ic.pack_content_hash(bundle)
         entry = {
             "route": route.to_dict(), "pack_id": pack_id, "path": str(bundle),
@@ -2473,7 +2816,7 @@ class BlackBoxObserver:
             "output_digest": meta.get("output_digest", ""),
             "status": "authored", "created_at": time.time(),
             "author_started_at": started_at,
-            "author_deadline_at": deadline_at + float(meta.get("deadline_extension_sec", 0)),
+            "author_deadline_at": effective_deadline + float(meta.get("deadline_extension_sec", 0)),
             "author_attempts": 1,
             "approved_at": "", "approval_digest": "", "reviewer": "",
             "review_digest": "",
@@ -2481,6 +2824,7 @@ class BlackBoxObserver:
         self._state.packs[key] = entry
         self._state.pack_digest = digest
         self._state.pack_path = str(bundle)
+        self._clear_pending()
         self._save()
         return entry
 
@@ -2501,7 +2845,11 @@ class BlackBoxObserver:
             raise ic.PackError(
                 f"black-box author reached {attempts} submissions; revision limit exhausted")
         deadline_at = float(entry.get("author_deadline_at") or 0)
-        if deadline_at <= time.time():
+        resuming_retry = (self._state.pending_model == "author"
+                          and self._state.pending_status == "retryable"
+                          and (not self._state.pending_pack
+                               or self._state.pending_pack == key))
+        if deadline_at <= time.time() and not resuming_retry:
             # A pack can sit at AWAITING_APPROVAL while a human reviews it.
             # That idle time must not consume the bounded author revision
             # window; each allowed submission gets one fresh, finite window.
@@ -2510,6 +2858,8 @@ class BlackBoxObserver:
             entry["author_deadline_at"] = deadline_at
             self._state.packs[key] = entry
             self._save()
+        if resuming_retry and self._state.pending_deadline_at:
+            deadline_at = float(self._state.pending_deadline_at)
         timeout = self._remaining_pack_seconds(deadline_at)
         route = _route_from_value(entry.get("route"))
         old_bundle = Path(entry["path"])
@@ -2538,39 +2888,56 @@ class BlackBoxObserver:
         scratch.mkdir(parents=True, exist_ok=True)
         backend = self._backend_for(scratch)
         if backend is not None:
-            reply, meta = self._run_session(
-                route, prompt, scratch, backend=backend, role="author", timeout=timeout,
-                validate_reply=lambda value: ic.validate_draft_reply(
-                    value, pack_id=old_pack.pack_id, base_sha=self._state.base_sha,
-                    ticket_sha=self._state.ticket_blob_sha256,
-                    target_profile_sha256=self._state.profile_sha256,
-                    # The host injects all immutable pack pins and `required`
-                    # below. Requiring the model to echo these values turns a
-                    # valid revision into a schema failure for fields it
-                    # cannot author or change.
-                    require_complete=False),
-                extension_deadline_at=deadline_at)
+            self._begin_pending("author", deadline_at, key)
+            try:
+                reply, meta = self._run_session(
+                    route, prompt, scratch, backend=backend, role="author", timeout=timeout,
+                    validate_reply=lambda value: ic.validate_draft_reply(
+                        value, pack_id=old_pack.pack_id, base_sha=self._state.base_sha,
+                        ticket_sha=self._state.ticket_blob_sha256,
+                        target_profile_sha256=self._state.profile_sha256,
+                        # The host injects all immutable pack pins and `required`
+                        # below. Requiring the model to echo these values turns a
+                        # valid revision into a schema failure for fields it
+                        # cannot author or change.
+                        require_complete=False),
+                    extension_deadline_at=deadline_at)
+            except _RetryableModelOutage:
+                if self._state.pending_status == "in_flight":
+                    self._mark_retryable(
+                        "author", self._state.pending_deadline_at or deadline_at)
+                raise
+            except Exception as exc:
+                if _is_retryable_model_failure(exc):
+                    self._mark_retryable(
+                        "author", self._state.pending_deadline_at or deadline_at)
+                raise
         else:
             if self.inputs.author_call is None:
                 raise ic.PackError("missing author callable: pack revision cannot run")
-            ask = self._model_call("author", self.inputs.author_call)
+            ask = self._model_call("author", self.inputs.author_call, deadline_at=deadline_at, pack_key=key)
             reply = ask(prompt)
             meta = {"input_digest": ic.sha256_bytes(ic.canonical_bytes(prompt)),
                     "output_digest": ic.sha256_bytes(ic.canonical_bytes(reply)),
                     "session_id": ""}
         bundle = self.state_dir / "bundles" / f"{old_pack.pack_id}-attempt-{attempts + 1}"
-        draft = ic.draft_pack(
-            ticket_bytes, acceptance_ids=ids, contract=self.inputs.contract,
-            profile=self.inputs.profile, llm_call=lambda _prompt: reply, out=bundle,
-            pack_id=old_pack.pack_id, base_sha=self._state.base_sha,
-            ticket_sha=self._state.ticket_blob_sha256,
-            target_profile_sha256=self._state.profile_sha256,
-            collect_context=context)
-        ic.require_acceptance_ids(ic.load_pack(draft.bundle), ids)
+        try:
+            draft = ic.draft_pack(
+                ticket_bytes, acceptance_ids=ids, contract=self.inputs.contract,
+                profile=self.inputs.profile, llm_call=lambda _prompt: reply, out=bundle,
+                pack_id=old_pack.pack_id, base_sha=self._state.base_sha,
+                ticket_sha=self._state.ticket_blob_sha256,
+                target_profile_sha256=self._state.profile_sha256,
+                collect_context=context)
+            ic.require_acceptance_ids(ic.load_pack(draft.bundle), ids)
+        except ic.DraftPackError:
+            self._mark_pending_invalid()
+            raise
+        effective_deadline = float(self._state.pending_deadline_at or deadline_at)
         entry.update({
             "path": str(draft.bundle), "digest": ic.pack_content_hash(draft.bundle),
             "status": "authored", "author_attempts": attempts + 1,
-            "author_deadline_at": deadline_at + float(meta.get("deadline_extension_sec", 0)),
+            "author_deadline_at": effective_deadline + float(meta.get("deadline_extension_sec", 0)),
             "author_session": meta.get("session_id", ""),
             "input_digest": meta.get("input_digest", ""),
             "output_digest": meta.get("output_digest", ""),
@@ -2582,6 +2949,7 @@ class BlackBoxObserver:
         entry.pop("approval_record_digest", None)
         self._state.pack_digest = entry["digest"]
         self._state.pack_path = str(draft.bundle)
+        self._clear_pending()
         self._save()
         return entry
 
@@ -2627,6 +2995,7 @@ class BlackBoxObserver:
         scratch = self.state_dir / "reviews" / ic.sha256_bytes(ic.canonical_bytes(assignment.key))[:24]
         scratch.mkdir(parents=True, exist_ok=True)
         backend = self._backend_for(scratch)
+        review_deadline = float(entry.get("author_deadline_at") or 0)
         if backend is not None:
             def validate_review_reply(value):
                 payload = ic.loads_strict(value)
@@ -2651,14 +3020,27 @@ class BlackBoxObserver:
                         raise ic.PackError(
                             "approval must have no findings and cover every acceptance ID")
 
-            reply, meta = self._run_session(
-                assignment.reviewer, prompt, scratch, backend=backend, role="reviewer",
-                timeout=self._remaining_pack_seconds(entry["author_deadline_at"]),
-                validate_reply=validate_review_reply)
+            self._begin_pending("reviewer", review_deadline, key)
+            try:
+                reply, meta = self._run_session(
+                    assignment.reviewer, prompt, scratch, backend=backend, role="reviewer",
+                    timeout=self._remaining_pack_seconds(review_deadline),
+                    validate_reply=validate_review_reply)
+            except _RetryableModelOutage:
+                if self._state.pending_status == "in_flight":
+                    self._mark_retryable(
+                        "reviewer", self._state.pending_deadline_at or review_deadline)
+                raise
+            except Exception as exc:
+                if _is_retryable_model_failure(exc):
+                    self._mark_retryable(
+                        "reviewer", self._state.pending_deadline_at or review_deadline)
+                raise
         else:
             if self.inputs.reviewer_call is None:
                 raise ic.PackError("missing reviewer callable: pack review required")
-            ask = self._model_call("reviewer", self.inputs.reviewer_call)
+            ask = self._model_call("reviewer", self.inputs.reviewer_call,
+                                   deadline_at=review_deadline, pack_key=key)
             reply = ask(prompt)
             meta = {"role": "reviewer", "route": assignment.reviewer.to_dict(),
                     "input_digest": ic.sha256_bytes(ic.canonical_bytes(prompt)),
@@ -2690,6 +3072,7 @@ class BlackBoxObserver:
             "reviewed_at": time.time(),
         })
         self._state.packs[key] = entry
+        self._clear_pending()
         self._save()
         return review
 
@@ -2728,6 +3111,30 @@ class BlackBoxObserver:
                 entry["author_attempts"] = max(1, int(entry.get("author_attempts", 1)))
                 self._state.packs[key] = entry
                 self._save()
+            pending_revision = (self._state.pending_model == "author"
+                                and self._state.pending_pack == key
+                                and entry.get("status") == "review-required")
+            saved_revision = None
+            if entry.get("status") == "review-required":
+                # A valid persisted rejection already decides that this pack
+                # needs a revision; do not spend another reviewer call on it.
+                try:
+                    candidate = ic.read_review(Path(entry["path"]) / ic.REVIEW_FILE)
+                    if (candidate.pack_content_hash == entry.get("digest")
+                            and candidate.review_digest == entry.get("review_digest")
+                            and candidate.acceptance_map_sha256
+                            == self._state.acceptance_map_sha256
+                            and candidate.verdict == "revise"
+                            and candidate.findings):
+                        saved_revision = candidate
+                except Exception:  # noqa: BLE001 — a lost review is redone
+                    saved_revision = None
+            if pending_revision or saved_revision is not None:
+                # A bounded author revision was interrupted/outaged after its
+                # review; resume that revision, never re-review the old pack.
+                review = saved_revision or ic.read_review(
+                    Path(entry["path"]) / ic.REVIEW_FILE)
+                entry = self._revise_pack(key, entry, review, context)
             while True:
                 review = self._review_pack(key, entry, context)
                 if review.verdict == "approve":
@@ -3510,14 +3917,16 @@ def _observer_from_args(args, *, require_author=True):
             try:
                 inputs.routes = routes_from_config(
                     roster, models=",".join(roster.blackbox_author_models))
-            except Exception:  # noqa: BLE001 — preflight records NOT RUN
+            except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
                 inputs.routes = ()
+                inputs.route_error = str(exc)
         if roster.blackbox_reviewer_models:
             try:
                 inputs.reviewer_routes = routes_from_config(
                     roster, models=",".join(roster.blackbox_reviewer_models))
-            except Exception:  # noqa: BLE001 — preflight records NOT RUN
+            except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
                 inputs.reviewer_routes = ()
+                inputs.route_error = (inputs.route_error + "; " if inputs.route_error else "") + str(exc)
     if getattr(args, "collect_dir", None):
         inputs.collect_dir = Path(args.collect_dir)
     elif getattr(args, "collect_config", None):
@@ -3555,14 +3964,16 @@ def _wire_models(inputs: ObserverInputs, config: ContestConfig) -> None:
                     config,
                     models=(",".join(config.blackbox_author_models)
                             if config.blackbox_author_models else None))
-            except Exception:  # noqa: BLE001 — preflight records NOT RUN
+            except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
                 inputs.routes = ()
+                inputs.route_error = str(exc)
         if inputs.reviewer_routes is None and config.blackbox_reviewer_models:
             try:
                 inputs.reviewer_routes = routes_from_config(
                     config, models=",".join(config.blackbox_reviewer_models))
-            except Exception:  # noqa: BLE001 — preflight records NOT RUN
+            except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
                 inputs.reviewer_routes = ()
+                inputs.route_error = (inputs.route_error + "; " if inputs.route_error else "") + str(exc)
     from tools.contest.draft import llm_call_for
     author = config.draft_llm_profile or config.gate_llm_profile
     reviewer = config.blackbox_review_llm_profile
@@ -3622,6 +4033,7 @@ def cmd_observer_start(args):
             except Exception as exc:  # noqa: BLE001 — preflight records NOT RUN
                 observer.inputs.routes = ()
                 observer._route_error = str(exc)
+                observer.inputs.route_error = str(exc)
         if config is not None and config.backend == "kilo" \
                 and observer.inputs.backend is None \
                 and observer.inputs.backend_factory is None:
@@ -3657,10 +4069,23 @@ def cmd_observer_start(args):
 
 
 def _reopen_not_run_for_resume(observer):
-    """Re-enter validation after an operator fixes a prior NOT RUN cause."""
+    """Re-enter validation after a corrected NOT RUN input without repeating paid work."""
+    if observer.state.pending_model:
+        observer._set_stage(
+            STAGE_PACK_REVIEW_REQUIRED,
+            reason=(f"interrupted {observer.state.pending_model} model operation "
+                    "requires reconciliation before resume"),
+        )
+        return
     packs = observer.state.packs
-    resume_stage = STAGE_AWAITING_APPROVAL if packs else STAGE_WAITING
-    if packs and all(entry.get("status") == "authored" for entry in packs.values()):
+    statuses = {entry.get("status") for entry in packs.values()}
+    if not packs:
+        resume_stage = STAGE_WAITING
+    elif statuses == {"reviewed"}:
+        resume_stage = STAGE_AWAITING_APPROVAL
+    elif "reviewed" in statuses:
+        resume_stage = STAGE_REVIEWING
+    else:
         resume_stage = STAGE_DRAFTING
     observer._set_stage(resume_stage, reason="resuming after a corrected preflight input")
 
@@ -3767,7 +4192,8 @@ def cmd_observer_approve(args):
             else:
                 entrants = tuple(ic.Identity(r.provider_id, r.base_url, r.model_id) for r in routes)
             if state.roster_digest:
-                keys = tuple(sorted({(i.provider_id, i.model_id) for i in entrants}))
+                keys = tuple(sorted({(ic._norm_id(i.provider_id), ic._norm_id(i.model_id))
+                                     for i in entrants}))
                 if ic.sha256_bytes(ic.canonical_bytes(keys)) != state.roster_digest:
                     raise ic.IdentityError("missing pinned contestant identities, resume observation")
             if not entrants or any(not all(i.key) for i in (*entrants, author, reviewer, approver)):

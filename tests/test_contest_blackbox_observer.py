@@ -465,9 +465,14 @@ def test_model_failure_stops_and_restart_does_not_repeat_draft(tmp_path):
         raise ValueError("provider unavailable")
 
     observer, *_ = make_observer(tmp_path, author_call=unavailable)
-    assert observer.step().stage == bo.STAGE_PACK_REVIEW_REQUIRED
-    assert bo.BlackBoxObserver(observer.inputs).step().stage == bo.STAGE_PACK_REVIEW_REQUIRED
-    assert calls == [1, 1]
+    state = observer.step()
+    assert state.stage == bo.STAGE_PACK_REVIEW_REQUIRED
+    assert state.pending_model == "author"
+    assert state.pending_status == "ambiguous"
+    resumed = bo.BlackBoxObserver(observer.inputs).step()
+    assert resumed.stage == bo.STAGE_PACK_REVIEW_REQUIRED
+    assert resumed.pending_model == "author"
+    assert calls == [1]
 
 
 def test_two_observers_share_one_draft_and_reject_pack_drift(tmp_path):
