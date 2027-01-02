@@ -112,6 +112,18 @@ LEGACY_MODE = "LEGACY_DEFAULTS"
 BUILTIN_MODE = "BUILTIN_DEFAULTS"
 READ_MODE = "PROFILE"
 
+# Black-box probes often create their own stubs and fixtures. A check must be
+# supported by what that setup can actually make observable, not just by a
+# plausible reading of the ticket or public contract.
+_PROBE_DATAFLOW_RULE = (
+    "Trace each asserted value from the probe inputs, including stub/fake "
+    "return values, through the public API to the response field. Do not "
+    "assert data the probe does not supply or the public contract does not "
+    "promise. Reject a check when its fixture cannot produce the value it "
+    "expects; for example, an empty discovery stub cannot justify expecting "
+    "discovered-file paths in an inventory."
+)
+
 
 # ---------------------------------------------------------------------------
 # Strict JSON and canonical digests
@@ -1342,7 +1354,8 @@ def build_review_prompt(ticket_text, acceptance_ids, pack, probe_sources=None,
         "coverage summaries or protocol descriptions in findings.",
         "Approve only when every referenced Acceptance ID is covered, every probe's",
         "expectation is testable public behavior, and no probe depends on private",
-        "candidate internals. A revise must name what is wrong.",
+        "candidate internals. Before approving each check, " + _PROBE_DATAFLOW_RULE,
+        "A revise must name what is wrong.",
     ])
     return "\n".join(lines)
 
@@ -1528,6 +1541,7 @@ def build_draft_prompt(ticket_text, acceptance_ids, contract_text, profile_text,
         "Use the same probe and check IDs in the manifest and result.",
         "argv is an executable plus arguments, not a shell string. Every check must "
         "state observable public behavior and the Acceptance IDs it covers. "
+        "Before writing each check, " + _PROBE_DATAFLOW_RULE + " "
         "Put any probe source the argv names under \"sources\" with its bundle-relative path.",
     ])
     return "\n".join(lines)
