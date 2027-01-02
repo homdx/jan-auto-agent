@@ -747,7 +747,15 @@ def run_profile_tests(cwd, profile: TargetProfile, *, budget_sec: float | None =
     if files is not None and not files:
         return CommandResult("NOT APPLICABLE", None, "", "", [], 0.0, "no selected tests")
     if files is None:
-        argv = expand_command(profile.full_test_command, repo or cwd, profile.roots())
+        roots = profile.roots()
+        if profile.mode != READ_MODE and profile.sha256:
+            # Synthesized defaults list every conventional root; a target need
+            # not have them all, and pytest exits 4 on a missing path.
+            roots = tuple(rel for rel in roots if (root / rel).is_dir())
+            if not roots:
+                return CommandResult("NOT RUN", None, "", "", [], 0.0,
+                                     "none of the default test roots exists")
+        argv = expand_command(profile.full_test_command, repo or cwd, roots)
         budget = budget_sec
     else:
         for file in files:

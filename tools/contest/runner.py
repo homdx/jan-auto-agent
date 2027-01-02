@@ -2786,7 +2786,7 @@ def _deadline_commit(ws: Workspace, *, reason: str, ticket=None) -> str | None:
     body = _deadline_body(reason, who, name)
     try:
         # `.collect/` is operator-supplied navigation context, never model work.
-        # Clear any staged copy first and exclude the directory on add so a
+        # Clear any staged copy first and unstage it again after the add, so a
         # provider/session error cannot turn the snapshot into a fake patch.
         # runs/ is added with the rest and removed from the index after, since git add fails on ignored paths (round 48).
         # 333-F1: bounded — a timeout is a "did not run" refusal (None), like any other failure below.
@@ -2797,15 +2797,16 @@ def _deadline_commit(ws: Workspace, *, reason: str, ticket=None) -> str | None:
                          who, unstage_collect.returncode,
                          _brief(unstage_collect.stderr or unstage_collect.stdout))
             return None
-        add = run_git(["git", "add", "-A", "--", ":!.collect"],
-                      cwd=ws.path, timeout=GIT_TIMEOUT_S)
+        # No `:!.collect` pathspec: git add exits 1 when it names an ignored path.
+        add = run_git(["git", "add", "-A"], cwd=ws.path, timeout=GIT_TIMEOUT_S)
         if add.returncode != 0:
             _log.warning("%s: git add for the deadline commit exited %d: %s",
                          who, add.returncode, _brief(add.stderr or add.stdout))
             return None
-        unstage = run_git(["git", "reset", "-q", "--", "runs"], cwd=ws.path, timeout=GIT_TIMEOUT_S)
+        unstage = run_git(["git", "reset", "-q", "--", "runs", ".collect"],
+                          cwd=ws.path, timeout=GIT_TIMEOUT_S)
         if unstage.returncode != 0:
-            _log.warning("%s: could not keep runs/ out of the deadline commit (exit %d): %s",
+            _log.warning("%s: could not keep runs/ and .collect/ out of the deadline commit (exit %d): %s",
                          who, unstage.returncode, _brief(unstage.stderr or unstage.stdout))
             return None
         # Commit with the runner's identity and --no-verify, so a hook cannot block the round's commit.

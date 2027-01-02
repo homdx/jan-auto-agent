@@ -864,6 +864,7 @@ def test_exported_key_sets_match_the_dataclass():
     assert set(CONTEST_KEYS) == set(ContestConfig.__dataclass_fields__) - {
         "agents", "gate_settings", "openrouter_settings", "draft_settings", "draft_review_settings",
         "workflow_endpoints",  # Runtime snapshot only, never configurable in contest.ini.
+        "path",  # Set by load_roster to the file it read.
     }
 
 

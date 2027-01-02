@@ -350,6 +350,16 @@ def _materialize(repo, ref, dest):
     return True, ""
 
 
+def _is_test_module(rel):
+    """Whether a changed file under a test root is something pytest should run.
+
+    Profile roots count files of any kind, so fixtures, data files, conftest.py
+    and package markers must not be renamed to `.py` and collected.
+    """
+    name = PurePosixPath(rel).name
+    return name.endswith(".py") and name not in ("conftest.py", "__init__.py")
+
+
 def _copy_pinned(entry, files, dest, label, roots, mode):
     """Copy the whole selection or reject the cell. Never write via a link."""
     from tools.contest.target_profile import pinned_bytes
@@ -360,7 +370,8 @@ def _copy_pinned(entry, files, dest, label, roots, mode):
         if Path(rel).is_absolute() or ".." in Path(rel).parts:
             raise TargetConfigError(f"unsafe selected file: {rel}")
         target = Path(dest) / rel
-        if mode != "command":
+        support = mode != "command" and not _is_test_module(rel)
+        if mode != "command" and not support:
             tag = _root_tag(root + "/")
             stem = _modname(os.path.splitext(rel[len(root) + 1:])[0])
             prefix = f"{_CROSS_NAME}{_modname(label)}_" + (f"{tag}_" if tag else "")
@@ -376,9 +387,12 @@ def _copy_pinned(entry, files, dest, label, roots, mode):
             cursor /= part
             if cursor.is_symlink():
                 raise TargetConfigError(f"unsafe destination link: {cursor}")
+        if support and target.exists():
+            continue  # never overwrite the implementation's own support file
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(pinned_bytes(entry, "HEAD", rel))
-        out.append(str(target.relative_to(dest)))
+        if not support:
+            out.append(str(target.relative_to(dest)))
     return out
 
 
@@ -880,7 +894,9 @@ def _cross_cell_profile(p_name, p_path, files, i_name, i_ref, i_repo, cell_timeo
             return {"passed": None, "total": None, "failures": [], "note": note, "status": "NOT RUN"}
         copied = _copy_tests(p_path, files, scratch, _slug(p_name),
                              roots=profile.roots(), cross_mode=profile.cross_mode)
-        if len(copied) != len(files):
+        expected = [f for f in files
+                    if profile.cross_mode == "command" or _is_test_module(f)]
+        if len(copied) != len(expected):
             raise TargetConfigError("incomplete test selection")
         artifact_before = _cross_artifact_snapshot(scratch)
         profile_runner = None
@@ -2077,7 +2093,7 @@ def _profile_for_state(state, target_repo, base):
     return profile, False
 
 
-def _materialize_entry(ws_path, commit, parent, name):
+def _materialize_entry(ws_path, commit, parent, name, *, read_only=False):
     """A disposable checkout of *commit* in *parent*, or None.
 
     The scorecard and the cross cells must not read an entrant's dirty worktree:
@@ -2087,6 +2103,16 @@ def _materialize_entry(ws_path, commit, parent, name):
     """
     target = Path(parent) / name
     try:
+        if read_only:
+            # The isolated workflow mounts source checkouts read-only. A Git
+            # worktree would write to the entrant's .git/worktrees. Use a
+            # disposable local clone with read-only object sharing instead.
+            subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout",
+                            "--", str(ws_path), str(target)],
+                           capture_output=True, timeout=120, check=True)
+            subprocess.run(["git", "-C", str(target), "checkout", "-q", "--detach",
+                            commit], capture_output=True, timeout=120, check=True)
+            return target
         r = subprocess.run(["git", "-C", str(ws_path), "worktree", "add", "-q",
                             "--detach", str(target), commit],
                            capture_output=True, text=True, timeout=120)
@@ -2246,11 +2272,13 @@ def main():
             if not ok:
                 print(f"judge: {run.agent.name}: refused — {'; '.join(reasons)}", file=sys.stderr)
                 return 1
-            materialized = _materialize_entry(ws.path, run.commit, tmp, f"entry-{len(trees)}")
+            materialized = _materialize_entry(ws.path, run.commit, tmp, f"entry-{len(trees)}",
+                                              read_only=a.workflow_cells)
             if materialized is None:
                 print(f"judge: cannot materialize {run.commit} — refused", file=sys.stderr)
                 return 1
-            atexit.register(_drop_entry, ws.path, materialized)
+            if not a.workflow_cells:
+                atexit.register(_drop_entry, ws.path, materialized)
             trees.append((run.agent.name, str(materialized)))
         if not trees:
             print("nothing to score — no workspace verified (see below)", file=sys.stderr)
@@ -2318,9 +2346,13 @@ def main():
             return 1
         checkpoints = _WorkflowCells(a.cross_out, state, target_repo, profile, remote_settings, a)
 
+    sources = ({r.agent.name: r.workspace.path for r in state.agents if r.workspace}
+               if a.workflow_cells else {})
+
     def score(n, p):
         def compute():
             return judge_worktree(n, p, base, declared, a.tests, profile=profile,
+                                  source_repo=sources.get(n),
                                   profile_pytest_runner=_profile_pytest_runner(remote_settings, n))
         return checkpoints.run(n, compute) if checkpoints else compute()
 

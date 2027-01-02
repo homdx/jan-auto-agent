@@ -1062,6 +1062,9 @@ def _stage_collect_snapshot(repo: Path, ws: Workspace) -> bool:
         with tempfile.TemporaryDirectory(dir=ws.path, prefix=".stage-collect-") as tmp:
             staged = Path(tmp) / "snapshot"
             shutil.copytree(source, staged, ignore=ignore_links)
+            # A target that does not ignore .collect/ would otherwise see the
+            # runner's own copy as the agent's uncommitted work.
+            (staged / ".gitignore").write_text("*\n", encoding="utf-8")
             if json.loads((staged / _COLLECT_MANIFEST).read_text(encoding="utf-8")) != manifest:
                 raise WorkspaceError("Collect manifest changed during staging")
             staged.rename(destination)

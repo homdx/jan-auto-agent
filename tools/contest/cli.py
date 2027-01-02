@@ -2825,7 +2825,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     planned.extend(_leg_out_dir(out_dir, n) for n in range(1, legs + 1))
                 configured = (getattr(args, "isolation_private_dir", None)
                               or os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR"))
-                if configured and Path(configured).expanduser().resolve() != direct_private:
+                # Spelled the way `_direct_observer_dir` spells it: `resolve()` on one
+                # side refused a single directory reached through a linked parent.
+                if configured and Path(os.path.abspath(
+                        Path(configured).expanduser())) != direct_private:
                     raise ValueError("observer and isolation private directories differ")
                 _ok, _reason = check_paths(direct_private, planned)
                 if _ok:
@@ -2905,7 +2908,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
             return EXIT_FAILED
         for run in resume.agents:
             ws = run.workspace
-            linked_reason = linked_worktree_reason(ws.path)
+            # A declared worktree is legitimate only for a non-isolated
+            # worktree round. Never let a forged kind waive clone checks.
+            own_worktree = (ws.kind == config.workspace_kind == "worktree"
+                            and not direct_private
+                            and not getattr(args, "isolation_private_dir", None)
+                            and not os.environ.get("CONTEST_ISOLATION_PRIVATE_DIR"))
+            linked_reason = None if own_worktree else linked_worktree_reason(ws.path)
             if linked_reason:
                 print(f"intake: --resume: isolation refusal before provider calls: "
                       f"{linked_reason}", file=sys.stderr)
@@ -4246,9 +4255,9 @@ def _normalize_blackbox_argv(argv):
 
 def main(argv=None) -> int:
     """`python3 -m tools.contest …` — subcommands, so KC-7 adds to this list only."""
-    argv = list(argv) if argv is not None else None
-    if argv is not None:
-        argv = _normalize_blackbox_argv(argv)
+    # `python3 -m tools.contest` calls `main()` with no argv: read it here, or the
+    # reordering below never applies to a real command line.
+    argv = _normalize_blackbox_argv(list(sys.argv[1:] if argv is None else argv))
     parser = _parser()
     args = parser.parse_args(argv)
     if not args.cmd:

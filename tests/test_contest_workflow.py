@@ -449,7 +449,17 @@ def _ready_round(repo, tmp_path, argv):
         agent_entry("one", clone, commit, "clone", args.base)], ticket=ticket.name)
 
 
-def test_real_judge_scores_clone_and_crosses_against_base(tmp_path):
+@pytest.mark.parametrize("isolated", [False, True])
+def test_real_judge_scores_clone_and_crosses_against_base(tmp_path, monkeypatch, isolated):
+    if isolated:
+        from tools.contest.isolation import SandboxIsolationPolicy
+        if not SandboxIsolationPolicy.discover().runtime_supported():
+            pytest.skip("requires a working bubblewrap runtime")
+        private = tmp_path / "observer"
+        private.mkdir(mode=0o700)
+        monkeypatch.setenv("CONTEST_OBSERVER_DIR", str(private))
+    else:
+        monkeypatch.delenv("CONTEST_OBSERVER_DIR", raising=False)
     repo, _ = make_target(tmp_path)
     llm, review, _ = fake_models(1, public="none")
 

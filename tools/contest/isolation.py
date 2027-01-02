@@ -1287,10 +1287,12 @@ def _stage_kilo_roster(home: Path, extra_env: dict) -> None:
         models = models if isinstance(models, dict) else {}
         selected_models = {model_id: models[model_id] for model_id in model_ids
                            if model_id in models}
+        # Built-in models may have no entry in the local model catalog.
+        selected_provider = dict(provider)
+        selected_provider.pop("models", None)
         if selected_models:
-            selected_provider = dict(provider)
             selected_provider["models"] = selected_models
-            selected[provider_id] = selected_provider
+        selected[provider_id] = selected_provider
 
     # Do not export host MCP credentials, plugins or unrelated instructions
     # to a round. Retain the host's tool and provider restrictions.

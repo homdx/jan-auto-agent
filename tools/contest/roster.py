@@ -521,6 +521,9 @@ class ContestConfig:
     blackbox_author_deadline_sec: float = 1500.0
     #: FIX-338: one per-agent rework budget, persisted in the observer journal.
     blackbox_rework_budget: int = 1
+    #: The ini this roster was read from, for resolving profile identities.
+    #: A real field so that ``dataclasses.replace`` keeps it.
+    path: str = field(default="", compare=False, repr=False, kw_only=True)
     # Workflow-only runtime binding. Never read credentials from round state.
     workflow_endpoints: dict | None = None
     #: Character budget for each collect map in the draft prompt; an operator setting (KC-79).
@@ -1126,8 +1129,4 @@ def load_roster(path, *, overlay=None, backend=None) -> ContestConfig:
                     parser.add_section("contest")
                 parser.set("contest", "harvest_parallel_slots", value)
 
-    config = _build(parser, backend)
-    # WORKFLOW-2: keep the roster path on the config so profile identities can
-    # be resolved through the shared resolver without a new dataclass field.
-    object.__setattr__(config, "path", str(roster))
-    return config
+    return replace(_build(parser, backend), path=str(roster))

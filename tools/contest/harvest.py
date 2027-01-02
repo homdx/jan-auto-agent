@@ -701,6 +701,12 @@ def harvest(ws: Workspace, ticket_path: Path, *, run_tests: bool = False,
                             facts["tests_run"] = summary
                             if "budget✗" in summary:
                                 reasons.append(_tests_slow_reason(budget, tail))
+                            elif summary == "NOT RUN":
+                                # The sandbox refused: say why, not "no tests".
+                                reasons.append(Reason(
+                                    "tests_failed",
+                                    "the tests could not run\n" + "\n".join(tail),
+                                ))
                             elif "✗" in summary:
                                 reasons.append(Reason(
                                     "tests_failed",

@@ -570,7 +570,9 @@ def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None,
     if os.path.isfile(os.path.join(cwd, TIER_CHECK)) and not any(t.endswith("budget✗") for t in out):
         # AUDIT3-17: bounded — it runs inside the round-wide test lock.
         try:
-            r = subprocess.run([sys.executable, TIER_CHECK, "--check"],
+            # The script is the contestant's own code: same boundary as pytest.
+            r = subprocess.run([*(sandbox_argv or []), sys.executable, TIER_CHECK,
+                                "--check"],
                                cwd=cwd, capture_output=True, text=True, errors="replace",
                                timeout=TIER_CHECK_TIMEOUT_S)
         except subprocess.TimeoutExpired:
@@ -597,7 +599,7 @@ def _on_ticket(f: str, declared) -> bool:
 
 
 def judge_worktree(name, path, base, declared, want_tests, profile=None,
-                   profile_pytest_runner=None):
+                   profile_pytest_runner=None, *, source_repo=None):
     """The mechanical scorecard row for one agent worktree — facts only.
 
     *name* is the agent label, *path* its checkout, *base* the ref every agent
@@ -635,7 +637,10 @@ def judge_worktree(name, path, base, declared, want_tests, profile=None,
     if not commits:
         row["pushed"] = "no"
     else:
-        remotes = git(path, "branch", "-r", "--contains", "HEAD")
+        # A disposable clone sees its source as a new remote. Only the
+        # original entrant checkout has the actual round remote refs.
+        pinned = git(path, "rev-parse", "HEAD") if source_repo else "HEAD"
+        remotes = git(source_repo or path, "branch", "-r", "--contains", pinned)
         row["pushed"] = "yes" if remotes.strip() else "no"
 
     # Renames are off in the diff, so a rename is a delete plus an add under real paths (KC-5).

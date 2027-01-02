@@ -308,6 +308,10 @@ def execute_profile_pytest(
     args = [str(part) for part in argv]
     if not settings.enabled or not invokes_pytest(args):
         return None
+    # The executor has its own, narrower detector and raises for what it does not
+    # recognise (`coverage run -m pytest`, `tox exec pytest`): run those locally.
+    if not is_pytest_command(shlex.join(args)):
+        return None
 
     worktree = Path(cwd)
     command = shlex.join(args)

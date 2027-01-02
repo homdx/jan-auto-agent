@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
+import io
 import json
 import math
 import os
@@ -70,7 +71,8 @@ __all__ = [
 PROTOCOL_VERSION = 1
 
 #: The runner's own version, part of every resume key and every manifest.
-RUNNER_VERSION = "interface-check-2"
+# Object-backed materialization changes which bytes and modes reach probes.
+RUNNER_VERSION = "interface-check-3"
 
 #: Statuses a cell may carry.  NOT RUN is a refusal to execute (empty pack,
 #: no eligible candidate, absent selected behavior); ERROR is a failed execution
@@ -1419,6 +1421,8 @@ def _looks_like_source(item, sources=None):
         return False
     if sources and item in sources:
         return True
+    if re.match(r"^https?://", item, re.IGNORECASE):
+        return False
     return "/" in item or Path(item).suffix in _SOURCE_EXTENSIONS
 
 
@@ -2173,6 +2177,10 @@ def validate_result(payload, probe_id, expected_checks=None):
             raise ResultError(f"result check {check_id!r} status {status!r} is not PASS/FAIL")
         if not isinstance(item["detail"], str):
             raise ResultError(f"result check {check_id!r} detail must be a string")
+        try:
+            item["detail"].encode("utf-8")
+        except UnicodeEncodeError:
+            raise ResultError(f"result check {check_id!r} detail is not valid Unicode") from None
         checks.append({"id": check_id, "status": status, "detail": item["detail"]})
     if expected_checks is not None:
         expected = list(expected_checks)
@@ -2486,6 +2494,8 @@ def _safe_extract(archive, destination):
                 raise PackError(f"unsafe archive entry {key}: unreadable regular file")
             with target.open("wb") as stream:
                 shutil.copyfileobj(extracted, stream)
+            if member.mode & 0o111:
+                target.chmod(target.stat().st_mode | 0o111)
             continue
         if member.issym():
             link, _target_text = symlinks[key]
@@ -2495,35 +2505,127 @@ def _safe_extract(archive, destination):
             target.symlink_to(link)
 
 
+class _ObjectReader:
+    """Stored, hash-verified git objects from one repository.
+
+    A candidate controls its clone's config, attributes, replace refs and object
+    files.  ``git archive`` honors all of them (and runs smudge filters in this
+    process), so the tree is read with ``cat-file --batch``, which applies no
+    conversion, and every object is re-hashed against the id that named it.
+    """
+
+    def __init__(self, repo):
+        self.repo = repo
+        env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+        try:
+            self._proc = subprocess.Popen(
+                ["git", "-C", str(repo), "cat-file", "--batch"], env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            raise PackError(f"git cannot run in {repo}: {exc}") from exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass
+        self._proc.stdout.close()
+        self._proc.wait()
+
+    def read(self, oid, kind):
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", oid):
+            raise PackError(f"invalid {kind} object id")
+        try:
+            self._proc.stdin.write(oid.encode() + b"\n")
+            self._proc.stdin.flush()
+            header = self._proc.stdout.readline().split()
+            if len(header) != 3 or header[:2] != [oid.encode(), kind.encode()]:
+                raise PackError(f"cannot read {kind} {oid[:12]} from {self.repo}")
+            data = self._proc.stdout.read(int(header[2]))
+            if self._proc.stdout.read(1) != b"\n":
+                raise PackError(f"incomplete {kind} object")
+        except (OSError, ValueError) as exc:
+            raise PackError(f"cannot read {kind} {oid[:12]} from {self.repo}: {exc}") from exc
+        algorithm = hashlib.sha1 if len(oid) == 40 else hashlib.sha256
+        if algorithm(b"%s %d\0" % (kind.encode(), len(data)) + data).hexdigest() != oid:
+            raise PackError(f"{kind} {oid[:12]} in {self.repo} does not match its id")
+        return data
+
+
+def _tree_entries(data, id_bytes):
+    """Parse a raw tree object, refusing names that could leave the tree."""
+    offset = 0
+    while offset < len(data):
+        try:
+            space = data.index(b" ", offset)
+            nul = data.index(b"\0", space)
+        except ValueError as exc:
+            raise PackError("malformed tree object") from exc
+        mode, name = data[offset:space], data[space + 1:nul]
+        offset = nul + 1 + id_bytes
+        if offset > len(data) or mode not in (b"40000", b"100644", b"100755", b"120000", b"160000"):
+            raise PackError("invalid tree entry")
+        if name in (b"", b".", b"..") or b"/" in name or name.lower() == b".git":
+            raise PackError(f"unsafe tree entry name {name!r}")
+        yield mode, os.fsdecode(name), data[nul + 1:offset].hex()
+
+
+def _write_tar(reader, commit, archive):
+    """Add the commit's tree to *archive*, straight from its verified objects."""
+    head = reader.read(commit, "commit").split(b"\n", 1)[0].split()
+    if len(head) != 2 or head[0] != b"tree":
+        raise PackError(f"commit {commit[:12]} has no tree")
+    pending = [(head[1].decode("ascii", "replace"), "")]
+    while pending:
+        tree_id, prefix = pending.pop()
+        for mode, name, oid in _tree_entries(reader.read(tree_id, "tree"), len(commit) // 2):
+            info = tarfile.TarInfo(prefix + name)
+            data = None
+            if mode == b"40000":
+                info.type = tarfile.DIRTYPE
+                pending.append((oid, info.name + "/"))
+            elif mode == b"160000":
+                info.type = tarfile.DIRTYPE  # a submodule is an empty directory
+            elif mode == b"120000":
+                info.type = tarfile.SYMTYPE
+                info.linkname = os.fsdecode(reader.read(oid, "blob"))
+            else:
+                data = reader.read(oid, "blob")
+                info.size = len(data)
+                info.mode = 0o755 if mode == b"100755" else 0o644
+            archive.addfile(info, None if data is None else io.BytesIO(data))
+
+
 def materialize_commit(repo, commit, destination):
     """Materialize *commit* from *repo*'s object store into a fresh tree.
 
     The base is read from the target and each candidate from its own verified
     object store, so a commit absent from the target still runs.  Dirty files,
-    replayed patches and candidate profile edits do not enter the tree.
+    replayed patches and candidate profile edits do not enter the tree, and the
+    bytes are the committed ones: no filter or export attribute is applied.
     """
-    repo = Path(repo)
     destination = Path(destination)
-    if destination.exists():
-        shutil.rmtree(destination)
-    destination.mkdir(parents=True)
-    # git archive writes a tar; materializing from a seekable file keeps
-    # tarfile's member random-access simple (a pipe is not seekable).
-    tar_path = destination.parent / (destination.name + ".tar")
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", commit):
+        commit = _git_out(repo, "--no-replace-objects", "rev-parse", "--verify",
+                          "--end-of-options", f"{commit}^{{commit}}")
+        if not commit:
+            raise PackError("unknown commit")
     try:
-        with tar_path.open("wb") as stream:
-            proc = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", commit],
-                                  stdout=stream, stderr=subprocess.PIPE)
-        if proc.returncode != 0:
-            raise PackError(f"cannot materialize {commit[:12]} from {repo}: "
-                            f"{_decode(proc.stderr).strip()[:300]}")
-        with tarfile.open(tar_path, mode="r:") as archive:
-            _safe_extract(archive, destination)
-    finally:
-        try:
-            tar_path.unlink()
-        except OSError:
-            pass
+        # Keep the archive private and never overwrite a sibling .tar file.
+        with tempfile.TemporaryFile() as stream:
+            with _ObjectReader(Path(repo)) as reader, tarfile.open(fileobj=stream, mode="w") as archive:
+                _write_tar(reader, commit, archive)
+            stream.seek(0)
+            if destination.exists():
+                shutil.rmtree(destination)
+            destination.mkdir(parents=True)
+            with tarfile.open(fileobj=stream, mode="r:") as archive:
+                _safe_extract(archive, destination)
+    except (OSError, tarfile.TarError, PackError) as exc:
+        raise PackError(f"cannot materialize {commit[:12]} from {repo}: {exc}") from exc
     return destination
 
 
@@ -2907,13 +3009,19 @@ def build_comparison(round_no, leg, target, base_sha, pack, pack_hash,
                   "unchanged pass": 0, "blocked": 0}
         candidate_status = "PASS"
         infrastructure = False
+        observed_failure = False
         for probe in pack.probes:
             cand_probe = result.get("probes", {}).get(probe.id, {})
             base_probe = base_results.get(f"base::{probe.id}", {})
             probe_infrastructure = bool(cand_probe.get("infrastructure")
                                         or base_probe.get("infrastructure"))
             infrastructure = infrastructure or probe_infrastructure
-            mapped = compare_cells(base_probe, cand_probe)
+            mapped = compare_cells(base_probe, cand_probe,
+                                   [{"id": check.id} for check in probe.checks])
+            if not probe_infrastructure and cand_probe.get("status") != "ERROR" and any(
+                    m in ("regression", "baseline difference")
+                    for m in mapped["mappings"].values()):
+                observed_failure = True
             per_probe.append({"probe_id": probe.id,
                               "infrastructure": probe_infrastructure, **mapped})
             if probe_infrastructure or cand_probe.get("status") == "ERROR":
@@ -2946,7 +3054,7 @@ def build_comparison(round_no, leg, target, base_sha, pack, pack_hash,
         candidates.append({
             "name": name,
             "commit": entry["commit"],
-            "status": candidate_status,
+            "status": "FAIL" if observed_failure else candidate_status,
             "infrastructure": infrastructure,
             "improvements": counts["improvement"],
             "regressions": counts["regression"],
@@ -3540,18 +3648,22 @@ def _run_blackbox_impl(state, pack, *, target, output=None, approval_path=None,
                 raise ApprovalError("missing or stale candidate evidence")
             # The base is read from the target; a candidate commit that the
             # target does not carry is read from its own verified object store.
-            if _git_ok(target_path, "cat-file", "-e", f"{entry['commit']}^{{commit}}"):
-                candidate_tree = materialize_commit(target_path, entry["commit"],
+            source = (target_path if _git_ok(target_path, "cat-file", "-e",
+                                            f"{entry['commit']}^{{commit}}")
+                      else Path(entry["workspace"]["path"]))
+            try:
+                candidate_tree = materialize_commit(source, entry["commit"],
                                                    scratch_root / f"tree-{name}")
+            except PackError as exc:
+                record = _error_record(probe.id, "ERROR", str(exc), {})
             else:
-                candidate_tree = materialize_commit(Path(entry["workspace"]["path"]),
-                                                   entry["commit"], scratch_root / f"tree-{name}")
-            record = run_probe(probe, candidate_tree, pack_dir=bundle, expected_pack_hash=pack_hash,
-                              scratch_root=scratch_root / f"scratch-{name}",
-                              timeout_sec=probe.timeout_sec * timeout_scale,
-                              runner_version=runner_version,
-                              extra_env={"CANDIDATE_SHA": entry["commit"]},
-                              sandbox_policy=sandbox_policy)
+                record = run_probe(probe, candidate_tree, pack_dir=bundle,
+                                  expected_pack_hash=pack_hash,
+                                  scratch_root=scratch_root / f"scratch-{name}",
+                                  timeout_sec=probe.timeout_sec * timeout_scale,
+                                  runner_version=runner_version,
+                                  extra_env={"CANDIDATE_SHA": entry["commit"]},
+                                  sandbox_policy=sandbox_policy)
             record.update({
                 "artifact_id": cand_id, "input_digest": cand_digest,
                 "candidate": name, "candidate_sha": entry["commit"],
@@ -4080,6 +4192,17 @@ def cmd_blackbox_run(args):
     if state_path.is_dir():
         state_path = state_path / "state.json"
     state = _resolve_state(state_path)
+    if args.digest:
+        bundle = _bundle(args)
+        if bundle.is_file():
+            bundle = bundle.parent
+        pinned = {pack_content_hash(bundle)}
+        approval_file = Path(args.approval) if args.approval else bundle / APPROVAL_FILE
+        if approval_file.is_file():
+            approval = read_approval(approval_file)
+            pinned.update({approval.pinned_digest(), approval.review_digest})
+        if args.digest not in pinned:
+            raise PackError("--digest matches no pinned digest")
     summary = run_blackbox(
         state_path, args.pack, target=target, output=args.out,
         approval_path=args.approval, review_path=args.review, roster=roster,

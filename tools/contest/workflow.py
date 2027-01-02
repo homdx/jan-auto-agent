@@ -2428,6 +2428,27 @@ def _after_dispatch(self, state):
     return self._mechanical(state)
 
 
+def _judge_sandbox(driver, state, current, directory) -> list[str]:
+    """The prefix that hides the observer directory from the judge's children.
+
+    The judge runs contestant code (suites, cross cells, tier check) after the
+    private pack exists, so the whole process goes inside the boundary. Raises
+    `BlackboxIsolationError` when the boundary cannot be proven.
+    """
+    private = _observer_root(driver, state)
+    if not private.exists():
+        return []  # nothing private to protect
+    from tools.contest.isolation import SandboxIsolationPolicy
+
+    visible = [driver.host_root, driver.target, directory]
+    visible += [run.workspace.path for run in current.agents
+                if getattr(run, "workspace", None)]
+    visible = list(dict.fromkeys(Path(p).resolve() for p in visible))
+    prefix, _proof = SandboxIsolationPolicy.discover().prepare_prefix(
+        private, visible, [directory], cwd=driver.host_root)
+    return prefix
+
+
 def _judge(driver, state, current, directory, candidates):
     """Run the pinned judge on eligible SHAs only, reusing an intact result."""
     missing = {"status": "NOT RUN", "reason": "missing judge evidence"}
@@ -2445,8 +2466,14 @@ def _judge(driver, state, current, directory, candidates):
     _atomic_write_json(snapshot_path, snapshot)
     card.unlink(missing_ok=True)
     matrix.unlink(missing_ok=True)
+    from tools.contest.isolation import BlackboxIsolationError
+    try:
+        prefix = _judge_sandbox(driver, state, current, directory)
+    except BlackboxIsolationError as exc:
+        refused = {"status": "NOT RUN", "reason": f"judge isolation refused: {exc}"}
+        return refused, refused
     with (directory / "judge.log").open("w") as log:
-        result = subprocess.run(argv, cwd=driver.host_root, stdout=log,
+        result = subprocess.run([*prefix, *argv], cwd=driver.host_root, stdout=log,
                                 stderr=subprocess.STDOUT, timeout=driver._int(
                                     "contest", "workflow_judge_timeout_sec", 3600))
     if result.returncode not in (0, 2) or not card.is_file() or not matrix.is_file():
