@@ -18,6 +18,25 @@ from tools.arena import cli, output
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _has_repo_git() -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True)
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    try:
+        return Path(proc.stdout.strip()).resolve() == REPO_ROOT.resolve()
+    except OSError:
+        return False
+
+
+requires_repo_git = pytest.mark.skipif(
+    not _has_repo_git(), reason="requires the checkout's .git metadata")
+
+
 def test_help_lists_objects_and_object_help_exits_zero(capsys):
     assert cli.main(["--help"]) == 0
     out = capsys.readouterr().out
@@ -206,6 +225,7 @@ def test_scrub_leaves_an_at_sign_after_the_host_alone():
     assert output.scrub("mailto:a@b.c") == "mailto:a@b.c"
 
 
+@requires_repo_git
 def test_launcher_is_executable_and_runs_from_another_cwd(tmp_path):
     launcher = REPO_ROOT / "arena"
     assert launcher.stat().st_mode & stat.S_IXUSR

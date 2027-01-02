@@ -449,6 +449,8 @@ def _read_reservations(target: Path) -> dict:
         raise WorkflowError("unreadable workflow reservations") from exc
     if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("reservations"), list):
         raise WorkflowError("invalid workflow reservations")
+    if any(not isinstance(item, Mapping) for item in data["reservations"]):
+        raise WorkflowError("invalid workflow reservation entry")
     return data
 
 
@@ -488,6 +490,27 @@ def _plan_key(record):
         [record["plan_sha256"], record["task_id"]])) if record else ""
 
 
+def _relative_ticket_path(target: Path, ticket_path) -> Path:
+    """*ticket_path* normalised to a target-relative path; refuses escapes.
+
+    Relative and absolute spellings of the same file inside *target* yield the
+    same ``Path``, so a repeated reservation after restart compares equal
+    regardless of the form the caller used.
+    """
+    target = Path(target).resolve()
+    path = Path(ticket_path)
+    if path.is_absolute():
+        try:
+            return path.resolve().relative_to(target)
+        except (OSError, ValueError) as exc:
+            raise WorkflowError(f"ticket {ticket_path} is outside {target}") from exc
+    resolved = (target / path).resolve()
+    try:
+        return resolved.relative_to(target)
+    except (OSError, ValueError) as exc:
+        raise WorkflowError(f"ticket {ticket_path} is outside {target}") from exc
+
+
 def allocate_number(target: Path | str, *, workflow_id: str, number: Optional[int] = None,
                     ticket_path: Optional[str] = None, plan_key: str = "",
                     tasks_dir: Optional[Path | str] = None) -> tuple[int, str]:
@@ -505,22 +528,28 @@ def allocate_number(target: Path | str, *, workflow_id: str, number: Optional[in
     with _locked(lock):
         data = _read_reservations(target)
         reservations = data.setdefault("reservations", [])
-        own = next((r for r in reservations if r.get("workflow_id") == workflow_id), None)
+        own = next((r for r in reservations
+                    if isinstance(r, Mapping) and r.get("workflow_id") == workflow_id), None)
         if own is not None:
             if plan_key and own.get("plan_key", "") != plan_key:
                 raise WorkflowError("workflow id is already reserved for another plan")
             if ticket_path is not None:
-                requested = Path(ticket_path)
-                if requested.is_absolute():
-                    try:
-                        requested = requested.resolve().relative_to(target.resolve())
-                    except ValueError as exc:
-                        raise WorkflowError(
-                            f"ticket {ticket_path} is outside {target}") from exc
-                if requested.as_posix() != str(own.get("ticket_path", "")):
+                requested = _relative_ticket_path(target, ticket_path)
+                stored = own.get("ticket_path", "")
+                try:
+                    stored_rel = _relative_ticket_path(target, stored)
+                except WorkflowError as exc:
+                    raise WorkflowError(
+                        f"reservation for {workflow_id} names a ticket outside "
+                        f"{target}") from exc
+                if requested != stored_rel:
                     raise WorkflowError("workflow id is already reserved for another ticket")
             try:
-                return int(own["number"]), str(own["ticket_path"])
+                stored = own["ticket_path"]
+                if not isinstance(stored, str) or not stored:
+                    raise ValueError("missing ticket path")
+                stored_rel = _relative_ticket_path(target, stored)
+                return int(own["number"]), stored_rel.as_posix()
             except (KeyError, TypeError, ValueError) as exc:
                 raise WorkflowError("invalid reservation for this workflow") from exc
         if plan_key and any(r.get("plan_key") == plan_key for r in reservations):
@@ -528,14 +557,8 @@ def allocate_number(target: Path | str, *, workflow_id: str, number: Optional[in
         reserved_numbers = {int(item.get("number")) for item in reservations
                             if isinstance(item, Mapping) and str(item.get("number", "")).isdigit()}
         if ticket_path is not None:
-            path = Path(ticket_path)
-            if path.is_absolute():
-                try:
-                    path = target / path.resolve().relative_to(target)
-                except ValueError as exc:
-                    raise WorkflowError(f"ticket {ticket_path} is outside {target}") from exc
-            else:
-                path = (target / path).resolve()
+            relative = _relative_ticket_path(target, ticket_path)
+            path = target / relative
             match = _TICKET_NAME_RE.match(path.name)
             if match is None:
                 raise WorkflowError(f"{ticket_path} is not an epic-tasks ticket file")
@@ -546,17 +569,17 @@ def allocate_number(target: Path | str, *, workflow_id: str, number: Optional[in
                 existing = _ticket_number_files(tasks, number)
                 # A --ticket reservation is the existing path; anything else with
                 # the same number is foreign and refused.
-                if len(existing) != 1 or path not in {item.resolve() for item in existing}:
+                if len(existing) != 1 or path.resolve() not in {item.resolve() for item in existing}:
                     raise WorkflowError(
                         f"ticket number {number} is used by another file: "
                         + ", ".join(item.name for item in existing))
             reservations.append({
                 "number": number, "workflow_id": workflow_id,
-                "ticket_path": str(path), "created_at": now_utc(),
-                "kind": "existing",
+                "ticket_path": relative.as_posix(), "created_at": now_utc(),
+                "kind": "existing", "plan_key": plan_key,
             })
             _write_reservations(target, data)
-            return number, str(path)
+            return number, relative.as_posix()
         if number is not None:
             if not _NUMBER_RE.match(str(number)):
                 raise WorkflowError(f"invalid ticket number {number!r}")

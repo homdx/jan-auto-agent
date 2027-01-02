@@ -26,9 +26,10 @@ Fail-open throughout, exactly as the rest of the contest: an absent plan, a
 malformed config key, a missing or stale collect cache and a broken artifact all
 degrade to "no collect data" and never raise into a run.  Nothing here writes to
 the target: the plan, the emission marker, ``progress.json``, the collect
-artifacts and the backlog are all read-only.  The source is checked through a
-disposable ``git archive`` export of the exact source commit, so the target's
-working tree is never consulted for existence and never modified.
+artifacts and the backlog are all read-only. The source is checked through a
+disposable export built from verified Git objects at the exact source commit,
+so checkout filters, export attributes, replace refs and the target's working
+tree cannot change the evidence.
 
 The saved plan alone cannot establish the historical source SHA or prove an
 earlier model verdict, so the evidence record records the source SHA, the plan
@@ -40,7 +41,6 @@ from __future__ import annotations
 
 import configparser
 import hashlib
-import io
 import json
 import logging
 import shutil
@@ -288,15 +288,8 @@ def _is_git_repo(repo: Path) -> bool:
 
 def _resolve_commit(repo: Path, source_commit: str) -> str:
     """*source_commit* as a full SHA in *repo*, or ``""`` when it does not resolve."""
-    return _git_out(repo, "rev-parse", "--verify", f"{source_commit}^{{commit}}")
-
-
-def _plan_sha256(plan_path: Path) -> str:
-    """SHA-256 of the plan file bytes, or ``""`` when it cannot be read."""
-    try:
-        return sha256_text(plan_path.read_bytes().decode("utf-8", errors="replace"))
-    except OSError:
-        return ""
+    return _git_out(repo, "--no-replace-objects", "rev-parse", "--verify",
+                    f"{source_commit}^{{commit}}")
 
 
 def _parse_no_duplicates(text: str):
@@ -329,11 +322,64 @@ def _parse_no_duplicates(text: str):
 
 # ── Snapshot validation ────────────────────────────────────────────────────
 
+def _validate_line_range(loc: dict, where: str) -> list:
+    """Problems with one cited location's ``line_start``/``line_end`` fields."""
+    problems: list = []
+    bounds = {}
+    for key in ("line_start", "line_end"):
+        if key not in loc or loc[key] is None:
+            continue
+        value = loc[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            problems.append(f"{where}: {key} {value!r} is not a positive integer")
+            continue
+        bounds[key] = value
+    if "line_start" in bounds and "line_end" in bounds \
+            and bounds["line_end"] < bounds["line_start"]:
+        problems.append(
+            f"{where}: line_end {bounds['line_end']} is before line_start "
+            f"{bounds['line_start']}")
+    return problems
+
+
+def _dependency_cycle(graph: dict) -> list:
+    """One dependency cycle in *graph* as a node list, or ``[]`` when acyclic."""
+    state: dict = {}
+    stack: list = []
+
+    def visit(node):
+        state[node] = 1
+        stack.append(node)
+        for dep in graph.get(node, []):
+            if dep not in graph:
+                continue
+            if state.get(dep) == 1:
+                start = stack.index(dep)
+                return stack[start:] + [dep]
+            if state.get(dep) is None:
+                found = visit(dep)
+                if found:
+                    return found
+        stack.pop()
+        state[node] = 2
+        return []
+
+    for node in graph:
+        if state.get(node) is None:
+            found = visit(node)
+            if found:
+                return found
+    return []
+
+
 def _validate_snapshot(payload, plan_path: Path) -> "list[str]":
     """The problems with a parsed plan snapshot, one string each.
 
     Checks the top-level shape, the task list, the task schema, duplicate task
-    ids and path escapes.  ``[]`` means the snapshot is a usable plan.
+    ids, path escapes, citation line ranges and dependency shape (list of
+    non-empty unique string ids, no self-dependency, no cycle).  Unknown and
+    unfinished dependency ids stay a selection/listing concern so a selected
+    task keeps its actionable refusal.  ``[]`` means the snapshot is usable.
     """
     problems: list = []
     if not isinstance(payload, dict):
@@ -345,6 +391,8 @@ def _validate_snapshot(payload, plan_path: Path) -> "list[str]":
         return problems
 
     seen: set = set()
+    known_ids: set = set()
+    by_id: dict = {}
     for idx, task in enumerate(tasks):
         if not isinstance(task, dict):
             problems.append(f"task #{idx} is not an object")
@@ -366,6 +414,14 @@ def _validate_snapshot(payload, plan_path: Path) -> "list[str]":
                 problems.append(f"duplicate task id {tid!r}")
             else:
                 seen.add(tid)
+                known_ids.add(tid)
+                by_id[tid] = task
+
+    graph: dict = {}
+    for idx, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            continue
+        tid = task.get("id")
         targets = task.get("target_files")
         if not isinstance(targets, list):
             problems.append(
@@ -375,15 +431,55 @@ def _validate_snapshot(payload, plan_path: Path) -> "list[str]":
                 if not _safe_rel(rel):
                     problems.append(
                         f"task #{idx} ({tid}): target path {rel!r} escapes the repo")
-        for loc in task.get("cited_locations") or []:
+        cited = task.get("cited_locations")
+        if cited is not None and not isinstance(cited, list):
+            problems.append(
+                f"task #{idx} ({tid}): 'cited_locations' must be a list")
+            cited = []
+        for loc in cited or []:
             if not isinstance(loc, dict):
                 problems.append(
                     f"task #{idx} ({tid}): cited location is not an object")
                 continue
             rel = loc.get("file", "")
-            if rel and not _safe_rel(rel):
+            if rel is not None and not isinstance(rel, str):
+                problems.append(
+                    f"task #{idx} ({tid}): cited path {rel!r} is not a string")
+            elif rel and not _safe_rel(rel):
                 problems.append(
                     f"task #{idx} ({tid}): cited path {rel!r} escapes the repo")
+            problems.extend(_validate_line_range(
+                loc, f"task #{idx} ({tid}) cited location {rel!r}"))
+        deps = task.get("dependencies")
+        if deps is None:
+            deps = []
+        if not isinstance(deps, list):
+            problems.append(
+                f"task #{idx} ({tid}): 'dependencies' must be a list")
+            continue
+        seen_deps: set = set()
+        edges: list = []
+        for dep in deps:
+            if not isinstance(dep, str) or not dep.strip():
+                problems.append(
+                    f"task #{idx} ({tid}): dependency {dep!r} is not a "
+                    f"non-empty string")
+                continue
+            if dep in seen_deps:
+                problems.append(
+                    f"task #{idx} ({tid}): duplicate dependency {dep!r}")
+                continue
+            seen_deps.add(dep)
+            if isinstance(tid, str) and dep == tid:
+                problems.append(
+                    f"task #{idx} ({tid}): task depends on itself")
+                continue
+            edges.append(dep)
+        if isinstance(tid, str) and tid in known_ids:
+            graph[tid] = edges
+    cycle = _dependency_cycle(graph)
+    if cycle:
+        problems.append("dependency cycle: " + " -> ".join(cycle))
     return problems
 
 
@@ -397,7 +493,7 @@ def _emission_state(plan_path: Path) -> str:
     marker = plan_path.parent / "plan.emitted"
     try:
         text = marker.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return ""
     if text in (_EMISSION_COMPLETE, _EMISSION_STARTED):
         return text
@@ -406,31 +502,52 @@ def _emission_state(plan_path: Path) -> str:
 
 # ── Disposable export ──────────────────────────────────────────────────────
 
+#: Prefix of every temp dir :func:`_export_commit` creates.  Cleanup removes
+#: only a directory carrying it (under the system temp dir), so a caller-owned
+#: input is never deleted.
+_EXPORT_PREFIX = "plan-input-export-"
+
+
+def _owned_export(path) -> bool:
+    """Whether *path* is a temp dir this module created for an export."""
+    try:
+        candidate = Path(path).resolve()
+        return (candidate.name.startswith(_EXPORT_PREFIX)
+                and candidate.parent == Path(tempfile.gettempdir()).resolve())
+    except OSError:
+        return False
+
+
 def _export_commit(repo: Path, sha: str) -> Path:
     """A fresh temp directory holding the exact tree of *sha*.
 
-    ``git archive`` streams the commit's tree into a ``tar`` and extracts it
-    into a temp dir, so the source is read at exactly *sha* without touching
-    the working tree, the index or the branch.  Raises ``RuntimeError`` with a
-    readable message when the commit cannot be exported.
+    Read and hash-check the commit's stored Git objects directly. This ignores
+    replace refs, checkout filters, and ``export-ignore``/``export-subst``
+    attributes. Only regular files and directories are materialized; links and
+    special entries are excluded before the verifier can read them. Raises
+    ``RuntimeError`` with a readable message when the commit cannot be exported.
     """
+    from tools.contest import interface_check as interface
+
+    tmp = Path(tempfile.mkdtemp(prefix=_EXPORT_PREFIX))
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo), "archive", "--format=tar", sha],
-            capture_output=True,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"cannot export {sha}: {exc}") from exc
-    if proc.returncode:
-        raise RuntimeError(
-            f"cannot export {sha}: {(proc.stderr or b'').decode('utf-8', 'replace').strip()}")
-    tmp = Path(tempfile.mkdtemp(prefix="plan-input-export-"))
-    try:
-        with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tar:
-            tar.extractall(tmp)  # noqa: S202 — the archive is the repo's own tree
-    except (tarfile.TarError, OSError) as exc:
+        # interface_check's object reader verifies each object id and disables
+        # replacements and lazy fetches. Its archive writer is reused here so
+        # verification sees the exact committed files, including export-ignored
+        # files. Filter links before extraction: citation evidence is read only
+        # from regular blobs below, and the verifier never follows links either.
+        with tempfile.TemporaryFile() as stream:
+            with interface._ObjectReader(repo) as reader, tarfile.open(
+                    fileobj=stream, mode="w") as archive:
+                interface._write_tar(reader, sha, archive)
+            stream.seek(0)
+            with tarfile.open(fileobj=stream, mode="r:") as archive:
+                archive.members = [member for member in archive.getmembers()
+                                   if member.isdir() or member.isreg()]
+                interface._safe_extract(archive, tmp)
+    except (interface.PackError, OSError, tarfile.TarError, ValueError) as exc:
         shutil.rmtree(tmp, ignore_errors=True)
-        raise RuntimeError(f"cannot extract {sha}: {exc}") from exc
+        raise RuntimeError(f"cannot export {sha}: {exc}") from exc
     return tmp
 
 
@@ -439,81 +556,178 @@ def _export_commit(repo: Path, sha: str) -> Path:
 def _cited_paths(task: dict) -> list:
     """The distinct repo-relative paths the task cites, in order."""
     out: list = []
-    for loc in task.get("cited_locations") or []:
+    cited = task.get("cited_locations")
+    for loc in cited if isinstance(cited, list) else []:
         if isinstance(loc, dict):
             rel = loc.get("file", "")
-            if rel and rel not in out:
+            if isinstance(rel, str) and rel and rel not in out:
                 out.append(rel)
-    for rel in task.get("target_files") or []:
-        if rel and rel not in out:
+    targets = task.get("target_files")
+    for rel in targets if isinstance(targets, list) else []:
+        if isinstance(rel, str) and rel and rel not in out:
             out.append(rel)
     return out
 
 
+def _git_bytes(repo: Path, *args: str) -> tuple[int, bytes]:
+    """``git <args>`` raw stdout bytes — never raises."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), *args], capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        return 1, b""
+    return proc.returncode, proc.stdout or b""
+
+
+def _regular_blob(repo: Path, sha: str, rel: str) -> str:
+    """The blob id of *rel* at *sha* when it is a regular file, else ``""``.
+
+    Uses ``ls-tree`` so a symlink (mode ``120000``), a gitlink or a path under
+    a symlinked ancestor is never mistaken for a regular file.
+    """
+    if not _safe_rel(rel):
+        return ""
+    code, out, _err = _git(repo, "--no-replace-objects", "ls-tree", "-z",
+                           sha, "--", ":(literal)" + rel)
+    if code != 0:
+        return ""
+    for entry in out.split("\0"):
+        if not entry:
+            continue
+        meta, tab, path = entry.partition("\t")
+        if not tab:
+            continue
+        fields = meta.split()
+        if len(fields) != 3 or path != rel:
+            continue
+        mode, kind, oid = fields
+        if kind == "blob" and mode in ("100644", "100755"):
+            return oid
+    return ""
+
+
+def _blob_text(repo: Path, sha: str, rel: str) -> tuple[str, str]:
+    """``(blob_id, text)`` of *rel*'s regular blob at *sha*, or ``("", "")``.
+
+    Reads the exact bytes of the pinned blob object, never the working tree or
+    a link referent, so the excerpt and its recorded Git object are the same
+    bytes.
+    """
+    oid = _regular_blob(repo, sha, rel)
+    if not oid:
+        return "", ""
+    code, data = _git_bytes(repo, "--no-replace-objects", "cat-file", "blob", oid)
+    if code != 0:
+        return "", ""
+    return oid, data.decode("utf-8", errors="replace")
+
+
 def _blob_id(repo: Path, sha: str, rel: str) -> str:
-    """The Git blob SHA of *rel* at *sha*, or ``""`` when absent."""
-    return _git_out(repo, "rev-parse", f"{sha}:{rel}")
+    """The Git blob SHA of regular *rel* at *sha*, or ``""`` when absent."""
+    return _regular_blob(repo, sha, rel)
 
 
 def _excerpts(task: dict, export: Path, repo: Path, sha: str) -> list:
     """The bounded source excerpts for every cited path, with line numbers.
 
-    A cited line range is honoured; without one a bounded window around the
-    first matching line of the cited symbol (or the top of the file) is used,
-    cut to ``EXCERPT_BUDGET`` characters.  A file missing from the export is
-    recorded with an empty excerpt and no blob id, never silently dropped.
+    Evidence is read only from the regular blob at the pinned commit, so a
+    symlink's referent is never read and the recorded blob id is the object the
+    bytes came from.  A cited line range is honoured only when it overlaps the
+    file; an invalid, empty or out-of-range range yields an explicit absence
+    (``line_start == line_end == 0``) rather than a reversed range.  Without a
+    range a bounded window around the cited symbol (or the top) is used, cut to
+    ``EXCERPT_BUDGET`` characters.  A missing file is recorded with an empty
+    excerpt and no blob id, never silently dropped.
     """
     out: list = []
-    locs = {loc.get("file"): loc for loc in (task.get("cited_locations") or [])
-            if isinstance(loc, dict)}
+    cited = task.get("cited_locations")
+    locations: dict[str, list[dict]] = {}
+    for location in cited if isinstance(cited, list) else []:
+        if isinstance(location, dict) and isinstance(location.get("file"), str):
+            locations.setdefault(location["file"], []).append(location)
     for rel in _cited_paths(task):
-        file_path = export / rel
-        text = ""
-        try:
-            text = file_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        loc = locs.get(rel, {})
-        line_start = loc.get("line_start")
-        line_end = loc.get("line_end")
-        lines = text.splitlines()
-        excerpt_lines: list = []
-        truncated = False
-        if isinstance(line_start, int) and isinstance(line_end, int) and line_end >= line_start:
-            start = max(1, line_start)
-            end = min(len(lines), line_end)
-            excerpt_lines = lines[start - 1:end]
-            actual_start = start
-        else:
-            # No usable range: a bounded window around the symbol's first match.
-            symbol = loc.get("symbol") or ""
-            start_line = 1
-            if symbol:
-                for i, line in enumerate(lines, 1):
-                    if symbol in line:
-                        start_line = max(1, i - EXCERPT_CONTEXT_LINES // 2)
-                        break
-            end_line = min(len(lines), start_line + EXCERPT_CONTEXT_LINES - 1)
-            excerpt_lines = lines[start_line - 1:end_line]
-            actual_start = start_line
-        body = "\n".join(excerpt_lines)
-        if len(body) > EXCERPT_BUDGET:
-            body = body[:EXCERPT_BUDGET]
-            truncated = True
-        out.append(SourceExcerpt(
-            path=rel,
-            line_start=actual_start,
-            line_end=actual_start + len(excerpt_lines) - 1,
-            text=body,
-            truncated=truncated,
-            blob_id=_blob_id(repo, sha, rel),
-        ))
+        oid, text = _blob_text(repo, sha, rel)
+        for loc in locations.get(rel) or [{}]:
+            line_start = loc.get("line_start")
+            line_end = loc.get("line_end")
+            lines = text.splitlines()
+            excerpt_lines: list = []
+            truncated = False
+            actual_start = 0
+            actual_end = 0
+            valid_range = (
+                isinstance(line_start, int) and not isinstance(line_start, bool)
+                and isinstance(line_end, int) and not isinstance(line_end, bool)
+                and line_start >= 1 and line_end >= line_start
+            )
+            if valid_range:
+                if lines and line_start <= len(lines):
+                    start = max(1, line_start)
+                    end = min(len(lines), line_end)
+                    if start <= end:
+                        excerpt_lines = lines[start - 1:end]
+                        actual_start, actual_end = start, end
+            else:
+                # No usable range: a bounded window around the symbol's first match.
+                symbol = loc.get("symbol") or ""
+                start_line = 1
+                if symbol:
+                    for i, line in enumerate(lines, 1):
+                        if symbol in line:
+                            start_line = max(1, i - EXCERPT_CONTEXT_LINES // 2)
+                            break
+                end_line = min(len(lines), start_line + EXCERPT_CONTEXT_LINES - 1)
+                if lines and start_line <= end_line:
+                    excerpt_lines = lines[start_line - 1:end_line]
+                    actual_start, actual_end = start_line, end_line
+            body = "\n".join(excerpt_lines)
+            if len(body) > EXCERPT_BUDGET:
+                body = body[:EXCERPT_BUDGET]
+                truncated = True
+                if excerpt_lines:
+                    actual_end = actual_start + body.count("\n")
+            out.append(SourceExcerpt(
+                path=rel,
+                line_start=actual_start,
+                line_end=actual_end,
+                text=body,
+                truncated=truncated,
+                blob_id=oid,
+            ))
     return out
 
 
 # ── Default Gate 1 verification ────────────────────────────────────────────
 
-def _default_verify(config, config_path: Optional[str], task_mode: str):
+
+def _copy_collect(target: Path, export: Path, config, sha: str) -> None:
+    """Copy only a fresh, base-pinned collect artifact into the disposable export."""
+    try:
+        from tools.collect.cli import resolve_collect_dir
+
+        source = resolve_collect_dir(target, config)
+        destination = resolve_collect_dir(export, config)
+        destination.resolve().relative_to(Path(export).resolve())
+        if source.is_symlink() or destination.exists() or destination.is_symlink():
+            return
+        artifact = source / "artifact.json"
+        manifest_path = source / "collect_manifest.json"
+        if any(path.is_symlink() or not path.is_file() for path in
+               (artifact, manifest_path)):
+            return
+        manifest = json.loads(manifest_path.read_bytes())
+        if (not isinstance(manifest, dict) or manifest.get("git_sha") != sha
+                or manifest.get("dirty") is not False):
+            return
+        destination.mkdir(parents=True)
+        shutil.copyfile(artifact, destination / artifact.name)
+        shutil.copyfile(manifest_path, destination / manifest_path.name)
+    except Exception as exc:  # noqa: BLE001 — missing or stale facts are no facts
+        logger.warning("plan_input: fresh collect data not copied: %s", exc)
+
+
+def _default_verify(config, config_path: Optional[str], task_mode: str,
+                    target: Optional[Path] = None, sha: str = ""):
     """The real verification callable: Gate 1 over the single candidate.
 
     Builds one collect bridge against the target (fresh matching facts only),
@@ -524,12 +738,14 @@ def _default_verify(config, config_path: Optional[str], task_mode: str):
     """
     from tools.auto.collect_bridge import make_collect_bridge
     from tools.auto.gate1_filter import (
-        _is_technical_failure, filter_candidates,
+        UNKNOWN_PRESENCE_REASON, _is_technical_failure, filter_candidates,
     )
     from tools.auto.plan_validator import _presence_check_skip_reason
 
     def verify(candidate: CandidateTask, base_dir: Path, config_obj) -> Gate1Outcome:
         skip_reason = _presence_check_skip_reason(config_obj, task_mode)
+        if target is not None:
+            _copy_collect(target, base_dir, config_obj, sha)
         bridge = None
         collect_status = "absent"
         try:
@@ -544,17 +760,26 @@ def _default_verify(config, config_path: Optional[str], task_mode: str):
                 collect_status = "absent"
         collect_used = bool(getattr(bridge, "usable", False))
         collect_fresh = collect_status == "fresh" and collect_used
+        counters: dict = {}
         try:
             accepted, rejected = filter_candidates(
                 [candidate], base_dir, config_obj,
                 cluster_files=None, task_mode=task_mode,
-                collect_bridge=bridge,
+                collect_bridge=bridge, counters=counters,
             )
         except Exception as exc:  # noqa: BLE001 — provider failure is inconclusive
             logger.warning("plan_input: Gate 1 failed for %s: %s", candidate.title, exc)
             return Gate1Outcome(
                 accepted=False, stage="presence", reason=f"LLM call failed: {exc}",
                 technical=True, presence_skipped=bool(skip_reason),
+                presence_skip_reason=skip_reason, collect_used=collect_used,
+                collect_fresh=collect_fresh, collect_status=collect_status,
+            )
+        if not rejected and (not accepted or counters.get("presence_unknown")):
+            return Gate1Outcome(
+                accepted=False, stage="presence",
+                reason="presence check gave no verdict", technical=True,
+                presence_skipped=bool(skip_reason),
                 presence_skip_reason=skip_reason, collect_used=collect_used,
                 collect_fresh=collect_fresh, collect_status=collect_status,
             )
@@ -569,7 +794,8 @@ def _default_verify(config, config_path: Optional[str], task_mode: str):
         result = rejected[0]
         return Gate1Outcome(
             accepted=False, stage=result.stage, reason=result.reason,
-            technical=_is_technical_failure(result.reason),
+            technical=(_is_technical_failure(result.reason)
+                       or result.reason.startswith(UNKNOWN_PRESENCE_REASON)),
             presence_skipped=bool(skip_reason), presence_skip_reason=skip_reason,
             collect_used=collect_used, collect_fresh=collect_fresh,
             collect_status=collect_status,
@@ -601,7 +827,7 @@ def list_eligible_tasks(
         return []
     try:
         text = plan_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return []
     payload, error = _parse_no_duplicates(text)
     if error or not isinstance(payload, dict):
@@ -619,15 +845,34 @@ def list_eligible_tasks(
                 return []
         except OSError:
             return []
-    by_id = {t["id"]: t for t in payload.get("tasks", []) if isinstance(t, dict)}
+    by_id = {t["id"]: t for t in payload.get("tasks", [])
+             if isinstance(t, dict) and isinstance(t.get("id"), str)}
     eligible: list = []
     for task in payload.get("tasks", []):
         if not isinstance(task, dict) or task.get("status") != "todo":
             continue
-        deps = task.get("dependencies") or []
-        if all(by_id.get(d, {}).get("status") == "done" for d in deps):
+        if _dependencies_done(by_id, task.get("dependencies")):
             eligible.append(task["id"])
     return eligible
+
+
+def _dependencies_done(by_id: dict, deps) -> bool:
+    """Whether every dependency in *deps* names a known ``done`` task.
+
+    Shared by listing and selection so both agree; malformed entries and
+    unhashable objects are simply not eligible, never a ``TypeError``.
+    """
+    if deps is None:
+        return True
+    if not isinstance(deps, list):
+        return False
+    for dep in deps:
+        if not isinstance(dep, str) or not dep.strip():
+            return False
+        dep_task = by_id.get(dep)
+        if not isinstance(dep_task, dict) or dep_task.get("status") != "done":
+            return False
+    return True
 
 
 # ── The preflight ──────────────────────────────────────────────────────────
@@ -709,10 +954,12 @@ def prepare_plan_task(
             f"a plan with the operator's goal, then list eligible ids"))
 
     try:
-        plan_text = plan_path.read_text(encoding="utf-8")
-    except OSError as exc:
+        plan_bytes = plan_path.read_bytes()
+        plan_text = plan_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         return PlanTaskResult(False, refusal=Refusal(
             "malformed_plan", f"cannot read {plan_path}: {exc}"))
+    plan_digest = hashlib.sha256(plan_bytes).hexdigest()
 
     payload, error = _parse_no_duplicates(plan_text)
     if error:
@@ -741,16 +988,17 @@ def prepare_plan_task(
                 f"{plan_path} records base_dir {recorded_target!r}, not this "
                 f"target {canonical_target!r} — the plan belongs to another repo"))
 
+    if not isinstance(task_id, str) or not task_id.strip():
+        return PlanTaskResult(False, refusal=Refusal(
+            "invalid_input", "task id must be a non-empty string"))
     tasks = payload.get("tasks", [])
-    by_id = {t["id"]: t for t in tasks if isinstance(t, dict)}
+    by_id = {t["id"]: t for t in tasks
+             if isinstance(t, dict) and isinstance(t.get("id"), str)}
     task = by_id.get(task_id)
     if task is None:
         return PlanTaskResult(False, refusal=Refusal(
             "task_not_eligible",
             f"task {task_id!r} is not in {plan_path} — it cannot be imported"))
-    if not isinstance(task_id, str) or not task_id.strip():
-        return PlanTaskResult(False, refusal=Refusal(
-            "invalid_input", "task id must be a non-empty string"))
 
     status = task.get("status")
     if status == "done":
@@ -769,9 +1017,13 @@ def prepare_plan_task(
     # Dependencies must all be present and done.
     missing_deps = []
     pending_deps = []
-    for dep in task.get("dependencies") or []:
+    raw_deps = task.get("dependencies")
+    for dep in raw_deps if isinstance(raw_deps, list) else []:
+        if not isinstance(dep, str) or not dep.strip():
+            return PlanTaskResult(False, refusal=Refusal(
+                "malformed_plan", f"task {task_id!r} has a malformed dependency"))
         dep_task = by_id.get(dep)
-        if dep_task is None:
+        if not isinstance(dep_task, dict):
             missing_deps.append(dep)
         elif dep_task.get("status") != "done":
             pending_deps.append(dep)
@@ -809,100 +1061,132 @@ def prepare_plan_task(
     # Disposable export of the exact source commit; never the working tree.
     export = None
     try:
-        export = _export_commit(target, sha)
-    except RuntimeError as exc:
-        return PlanTaskResult(False, refusal=Refusal(
-            "invalid_input", str(exc)))
+        try:
+            export = _export_commit(target, sha)
+        except RuntimeError as exc:
+            return PlanTaskResult(False, refusal=Refusal(
+                "invalid_input", str(exc)))
 
-    # The snapshot must not change while we validate it — including during the
-    # export.  A plan rewritten mid-validation is refused, never silently used.
-    try:
-        plan_text_after = plan_path.read_text(encoding="utf-8")
-    except OSError:
-        plan_text_after = plan_text
-    if plan_text_after != plan_text:
-        return PlanTaskResult(False, refusal=Refusal(
-            "snapshot_changed",
-            f"{plan_path} changed while it was being validated — re-run"))
+        # The snapshot must not change while we validate it — including during
+        # the export.  A plan rewritten mid-validation is refused, never used.
+        try:
+            plan_bytes_after = plan_path.read_bytes()
+        except OSError:
+            plan_bytes_after = None
+        if plan_bytes_after != plan_bytes:
+            return PlanTaskResult(False, refusal=Refusal(
+                "snapshot_changed",
+                f"{plan_path} changed while it was being validated — re-run"))
 
-    try:
         task_mode = "code"
         if config is not None:
             raw_mode = config.get("auto", "task_mode", fallback="code")
             from tools.auto.utils import normalize_task_mode
             task_mode, _warning = normalize_task_mode(raw_mode)
 
-        candidate = _task_to_candidate(task)
-        if verify is None:
-            verify = _default_verify(config, config_path, task_mode)
-        outcome = verify(candidate, export, config or configparser.ConfigParser())
-    except Exception as exc:  # noqa: BLE001 — a broken verifier is inconclusive
-        logger.warning("plan_input: verification failed for %s: %s", task_id, exc)
-        outcome = Gate1Outcome(
-            accepted=False, stage="presence", reason=f"verification failed: {exc}",
-            technical=True,
+        # A conversion failure is a structured refusal, never a raise or an
+        # evidence record built from an unassigned candidate.
+        try:
+            candidate = _task_to_candidate(task)
+        except Exception as exc:  # noqa: BLE001 — malformed task object
+            logger.warning("plan_input: cannot convert %s: %s", task_id, exc)
+            return PlanTaskResult(False, refusal=Refusal(
+                "malformed_plan",
+                f"task {task_id!r} cannot be converted for verification: {exc}"))
+
+        try:
+            verify_fn = (verify if verify is not None
+                         else _default_verify(config, config_path, task_mode,
+                                              target=target, sha=sha))
+            outcome = verify_fn(candidate, export,
+                                config or configparser.ConfigParser())
+        except Exception as exc:  # noqa: BLE001 — a broken verifier is inconclusive
+            logger.warning("plan_input: verification failed for %s: %s", task_id, exc)
+            outcome = Gate1Outcome(
+                accepted=False, stage="presence", reason=f"verification failed: {exc}",
+                technical=True,
+            )
+
+        # A plan can be edited while Gate 1 is running. Never stamp those new
+        # bytes with the verdict for the old task snapshot.
+        try:
+            plan_bytes_after_verify = plan_path.read_bytes()
+        except OSError:
+            plan_bytes_after_verify = None
+        if plan_bytes_after_verify != plan_bytes:
+            return PlanTaskResult(False, refusal=Refusal(
+                "snapshot_changed",
+                f"{plan_path} changed while it was being validated — re-run"))
+
+        # Gate 1 outcome → a distinct disposition.
+        new_file = bool(getattr(candidate.cited_location, "new_file", False))
+        if outcome.technical:
+            disposition = "inconclusive"
+        elif not outcome.accepted:
+            disposition = "rejected"
+        elif new_file:
+            disposition = "confirmed"
+        elif outcome.presence_skipped:
+            disposition = "skipped"
+        else:
+            disposition = "confirmed"
+
+        exemption_note = ""
+        if new_file and disposition == "confirmed":
+            exemption_note = (
+                "new-file request with no existing defect to confirm — proceeded "
+                "with explicit structural evidence (the cited file does not exist "
+                "at the source commit yet); presence was not checked"
+            )
+
+        deps_list = raw_deps if isinstance(raw_deps, list) else []
+        dependency_snapshot = {}
+        for dep in deps_list:
+            if isinstance(dep, str):
+                dep_task = by_id.get(dep)
+                dependency_snapshot[dep] = (
+                    dep_task.get("status", "missing")
+                    if isinstance(dep_task, dict) else "missing")
+        excerpts = _excerpts(task, export, target, sha)
+        blob_ids = tuple(dict.fromkeys(e.blob_id for e in excerpts if e.blob_id))
+        cited_locations = tuple(task.get("cited_locations") or [])
+
+        evidence = PlanTaskEvidence(
+            canonical_target=canonical_target,
+            common_dir=common_dir,
+            source_sha=sha,
+            plan_sha256=plan_digest,
+            plan_path=str(plan_path),
+            task_id=task_id,
+            task_digest=sha256_text(canonical_json(task)),
+            goal=str(payload.get("goal", "")),
+            title=str(task.get("title", "")),
+            instruction=str(task.get("instruction", "")),
+            target_files=tuple(str(f) for f in (task.get("target_files") or [])),
+            cited_locations=cited_locations,
+            dependencies=tuple(str(d) for d in deps_list),
+            dependency_snapshot=dependency_snapshot,
+            acceptance_check=str(task.get("acceptance_check", "")),
+            gate1_outcome=disposition,
+            gate1_stage=outcome.stage,
+            gate1_reason=outcome.reason,
+            presence_skipped=outcome.presence_skipped,
+            presence_skip_reason=outcome.presence_skip_reason,
+            collect_used=outcome.collect_used,
+            collect_fresh=outcome.collect_fresh,
+            collect_status=outcome.collect_status,
+            blob_ids=blob_ids,
+            excerpts=tuple(excerpts),
+            new_file_exemption=new_file and disposition == "confirmed",
+            exemption_note=exemption_note,
         )
-
-    # Gate 1 outcome → a distinct disposition.
-    new_file = bool(getattr(candidate.cited_location, "new_file", False))
-    if outcome.technical:
-        disposition = "inconclusive"
-    elif not outcome.accepted:
-        disposition = "rejected"
-    elif new_file:
-        disposition = "confirmed"
-    elif outcome.presence_skipped:
-        disposition = "skipped"
-    else:
-        disposition = "confirmed"
-
-    exemption_note = ""
-    if new_file and disposition == "confirmed":
-        exemption_note = (
-            "new-file request with no existing defect to confirm — proceeded "
-            "with explicit structural evidence (the cited file does not exist "
-            "at the source commit yet); presence was not checked"
-        )
-
-    dependency_snapshot = {d: by_id.get(d, {}).get("status", "missing")
-                           for d in (task.get("dependencies") or [])}
-    excerpts = _excerpts(task, export, target, sha)
-    blob_ids = tuple(e.blob_id for e in excerpts if e.blob_id)
-    cited_locations = tuple(task.get("cited_locations") or [])
-
-    evidence = PlanTaskEvidence(
-        canonical_target=canonical_target,
-        common_dir=common_dir,
-        source_sha=sha,
-        plan_sha256=_plan_sha256(plan_path),
-        plan_path=str(plan_path),
-        task_id=task_id,
-        task_digest=sha256_text(canonical_json(task)),
-        goal=str(payload.get("goal", "")),
-        title=str(task.get("title", "")),
-        instruction=str(task.get("instruction", "")),
-        target_files=tuple(str(f) for f in (task.get("target_files") or [])),
-        cited_locations=cited_locations,
-        dependencies=tuple(str(d) for d in (task.get("dependencies") or [])),
-        dependency_snapshot=dependency_snapshot,
-        acceptance_check=str(task.get("acceptance_check", "")),
-        gate1_outcome=disposition,
-        gate1_stage=outcome.stage,
-        gate1_reason=outcome.reason,
-        presence_skipped=outcome.presence_skipped,
-        presence_skip_reason=outcome.presence_skip_reason,
-        collect_used=outcome.collect_used,
-        collect_fresh=outcome.collect_fresh,
-        collect_status=outcome.collect_status,
-        blob_ids=blob_ids,
-        excerpts=tuple(excerpts),
-        new_file_exemption=new_file and disposition == "confirmed",
-        exemption_note=exemption_note,
-    )
-    # `ok` means "this task is verified and eligible".  A rejected, inconclusive
-    # or presence-skipped task still returns its evidence record (it is the
-    # diagnostics a reviewer needs) but is not importable.
-    return PlanTaskResult(disposition == "confirmed", evidence=evidence)
+        # `ok` means "this task is verified and eligible".  A rejected,
+        # inconclusive or presence-skipped task still returns its evidence
+        # record (the diagnostics a reviewer needs) but is not importable.
+        return PlanTaskResult(disposition == "confirmed", evidence=evidence)
+    finally:
+        if export is not None and _owned_export(export):
+            shutil.rmtree(export, ignore_errors=True)
 
 
 def _task_to_candidate(task: dict) -> CandidateTask:

@@ -550,6 +550,57 @@ def _clone_needs_object_copies(repo: Path, destination_root: Path) -> bool:
         return True
 
 
+def _discard_staging(staging: Path) -> None:
+    """Remove a staging directory this module created; never follows a link."""
+    try:
+        if staging.is_symlink():
+            staging.unlink()
+        elif staging.is_dir():
+            shutil.rmtree(staging, ignore_errors=True)
+        elif staging.exists():
+            staging.unlink()
+    except OSError:
+        pass
+
+
+def _clone_to_staging(repo_path: Path, path: Path, *, hardlinks: bool) -> None:
+    """Clone *repo_path* into an owned staging dir, then rename it to *path*.
+
+    A failed clone before its origin is written leaves nothing at *path*: the
+    partial staging directory is ours and removed, while a pre-existing
+    directory or symlink at *path* is never deleted or replaced.
+    """
+    parent = path.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise WorkspaceError(f"cannot create {parent}: {exc}") from exc
+    staging = Path(tempfile.mkdtemp(prefix=f".{path.name}.clone-", dir=str(parent)))
+    try:
+        staging.rmdir()
+    except OSError as exc:
+        _discard_staging(staging)
+        raise WorkspaceError(f"cannot prepare clone staging for {path}: {exc}") from exc
+    args = ["clone", "--local", "--no-checkout", "-q"]
+    if not hardlinks:
+        args.insert(2, "--no-hardlinks")
+    args += [str(repo_path), str(staging)]
+    try:
+        _git(repo_path, args)
+    except BaseException:
+        _discard_staging(staging)
+        raise
+    if path.exists() or path.is_symlink():
+        _discard_staging(staging)
+        raise WorkspaceError(
+            f"{path} appeared while cloning — refusing to replace an unverified path")
+    try:
+        os.replace(staging, path)
+    except OSError as exc:
+        _discard_staging(staging)
+        raise WorkspaceError(f"cannot move clone into {path}: {exc}") from exc
+
+
 def _remove_failed_clone(path: Path, repo: Path) -> None:
     """Remove only a partial clone that identifies *repo* as its origin."""
     if not path.exists():
@@ -605,16 +656,21 @@ def reset_clone(repo, rounds_dir, round_no: int, agent: str, base_sha: str,
     path = _workspace_path(root, round_no, agent)
     branch = _branch_name(round_no, agent)
 
+    if path.is_symlink():
+        raise WorkspaceError(
+            f"{path} is a symlink — refusing to delete or replace a link this "
+            f"module did not create"
+        )
     if path.exists():
         origin = _clone_origin(path)
         if origin is None:
-            # An empty folder a crashed clone left is replaced; anything else is refused, not deleted.
-            if any(path.iterdir()):
-                raise WorkspaceError(
-                    f"{path} exists but is not a git clone — refusing to delete a "
-                    f"folder this module did not create"
-                )
-            shutil.rmtree(path)
+            # Never delete an unverified pre-existing directory: a failed clone
+            # is built in an owned staging dir and renamed only on success, so
+            # anything left at the destination was not created by us.
+            raise WorkspaceError(
+                f"{path} exists but is not a git clone — refusing to delete a "
+                f"folder this module did not create"
+            )
         else:
             try:
                 ours = Path(origin).resolve() == repo_path
@@ -644,31 +700,25 @@ def reset_clone(repo, rounds_dir, round_no: int, agent: str, base_sha: str,
             # --fresh drops the edits; without -f a checkout refuses on a conflicting file.
             _git(path, ["checkout", *(["-f"] if force else []), "-B", branch, base_sha])
     if not path.exists():
-        clone_args = ["clone", "--local", "--no-checkout", "-q", str(repo_path), str(path)]
         needs_copies = _clone_needs_object_copies(repo_path, root)
-        if needs_copies:
-            clone_args.insert(2, "--no-hardlinks")
-        try:
-            _git(repo_path, clone_args)
-        except WorkspaceError as local_error:
-            if needs_copies:
-                raise
-            # A same-device check can miss an alternate object store or a mount
-            # change between stat and clone. Retry once with copies, without
-            # matching Git's localized stderr or depending on one error string.
-            _remove_failed_clone(path, repo_path)
-            _log.warning("local clone for %s failed; retrying with copied Git objects: %s",
-                         path, local_error)
-            copy_args = ["clone", "--local", "--no-hardlinks", "--no-checkout", "-q",
-                         str(repo_path), str(path)]
+        if not needs_copies:
             try:
-                _git(repo_path, copy_args)
-            except WorkspaceError as copy_error:
-                _remove_failed_clone(path, repo_path)
-                raise WorkspaceError(
-                    f"local clone failed ({local_error}); retry with copied Git objects "
-                    f"also failed ({copy_error})"
-                ) from copy_error
+                _clone_to_staging(repo_path, path, hardlinks=True)
+            except WorkspaceError as local_error:
+                # A same-device check can miss an alternate object store or a
+                # mount change between stat and clone. Retry once with copies,
+                # without matching Git's localized stderr or one error string.
+                _log.warning("local clone for %s failed; retrying with copied Git objects: %s",
+                             path, local_error)
+                try:
+                    _clone_to_staging(repo_path, path, hardlinks=False)
+                except WorkspaceError as copy_error:
+                    raise WorkspaceError(
+                        f"local clone failed ({local_error}); retry with copied Git objects "
+                        f"also failed ({copy_error})"
+                    ) from copy_error
+        else:
+            _clone_to_staging(repo_path, path, hardlinks=False)
         _git(path, ["checkout", "-q", "-B", branch, base_sha])
 
     _disable_push(path)

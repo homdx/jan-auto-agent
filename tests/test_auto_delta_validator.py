@@ -33,6 +33,25 @@ from tools.auto.delta_validator import DeltaValidator, DeltaVerdict, make_delta_
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HELLO_WORLD_DIR = REPO_ROOT / "examples" / "hello-world"
 
+
+def _has_repo_git() -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True)
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    try:
+        return Path(proc.stdout.strip()).resolve() == REPO_ROOT.resolve()
+    except OSError:
+        return False
+
+
+requires_repo_git = pytest.mark.skipif(
+    not _has_repo_git(), reason="requires the checkout's .git metadata")
+
 #: The committed file every verdict test below diffs against.
 CHANGELOG = "# Changelog\n\n### The first entry\n\nSomething happened.\n"
 ROOT_README = "root README\n"
@@ -441,6 +460,7 @@ class TestCheckRealRepo:
         verdict = validator.check(CHANGELOG, tmp_path, rel_path="CHANGELOG.md")
         assert verdict == DeltaVerdict(approved=True, reason="no prior version to compare")
 
+    @requires_repo_git
     def test_the_shipped_hello_world_fixture_is_a_noop(self, validator):
         """The historical production failure, replayed against the fixture this
         repo ships: the coder returned the committed CHANGELOG unchanged."""

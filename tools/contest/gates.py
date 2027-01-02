@@ -506,6 +506,8 @@ def run_tests_detail(cwd, budget_sec: float = 0.0, pytest_runner=None,
             out.append("SPAWN_ERROR")
         elif result.status == "NOT RUN":
             out.append("NOT RUN")
+        elif result.status == "NOT APPLICABLE":
+            out.append("NOT APPLICABLE")
         elif result.status == "PASS":
             out.append("PASS")
         else:

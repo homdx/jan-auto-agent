@@ -32,6 +32,25 @@ CHECKER = REPO_ROOT / "scripts" / "check_runbook.py"
 RUNNER = REPO_ROOT / "scripts" / "run_flows.sh"
 BASELINE = REPO_ROOT / "examples" / "hello-world"
 
+
+def _has_repo_git() -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True)
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    try:
+        return Path(proc.stdout.strip()).resolve() == REPO_ROOT.resolve()
+    except OSError:
+        return False
+
+
+requires_repo_git = pytest.mark.skipif(
+    not _has_repo_git(), reason="requires the checkout's .git metadata")
+
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 
@@ -154,6 +173,7 @@ def test_unmodified_readme_is_detected(tmp_path):
     assert _check(2, sandbox)["README.md was modified"].ok is False
 
 
+@requires_repo_git
 def test_modified_readme_with_usage_passes(tmp_path):
     sandbox = _make_sandbox(tmp_path, 2, plan_targets=["README.md"])
     (sandbox / "README.md").write_text(
@@ -235,6 +255,7 @@ def test_dropped_seed_entry_is_detected(tmp_path):
     assert _check(3, sandbox)["seed entry preserved"].ok is False
 
 
+@requires_repo_git
 def test_seed_entry_rewritten_in_place_is_detected(tmp_path):
     """Observed live (test-other-router run, task 3 and task 4 both): the
     architect's 'support' cluster call — the one that shows it
@@ -257,6 +278,7 @@ def test_seed_entry_rewritten_in_place_is_detected(tmp_path):
     assert finding.ok is False
 
 
+@requires_repo_git
 def test_untouched_seed_entry_passes_the_text_check(tmp_path):
     sandbox = _make_sandbox(tmp_path, 3, plan_targets=["CHANGELOG.md"])
     _changelog(sandbox, _GOOD_CHANGELOG)

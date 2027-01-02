@@ -38,6 +38,25 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 HELLO_WORLD_DIR = REPO_ROOT / "examples" / "hello-world"
 
 
+def _has_repo_git() -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True)
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    try:
+        return Path(proc.stdout.strip()).resolve() == REPO_ROOT.resolve()
+    except OSError:
+        return False
+
+
+requires_repo_git = pytest.mark.skipif(
+    not _has_repo_git(), reason="requires the checkout's .git metadata")
+
+
 def _git(*args: str, cwd: Path) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
@@ -73,6 +92,7 @@ def test_byte_identical_content_is_rejected(validator, repo):
     assert verdict.rel_path == "CHANGELOG.md"
 
 
+@requires_repo_git
 def test_real_hello_world_no_op_reproduction():
     """The exact historical bug, replayed against the real
     examples/hello-world fixture this repo ships (confirmed identical to

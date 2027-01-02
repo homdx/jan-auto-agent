@@ -20,6 +20,19 @@ from tools.contest import cli as contest_cli
 from tools.contest.workflow import (EXIT_FAILED, EXIT_OK, WorkflowDriver,
                                    WorkflowError, sha256_text)
 
+
+def _sandbox_supported() -> bool:
+    try:
+        from tools.contest.isolation import SandboxIsolationPolicy
+        return SandboxIsolationPolicy.discover().runtime_supported()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# The approval round trip below runs real black-box probes, which need bwrap.
+requires_sandbox = pytest.mark.skipif(
+    not _sandbox_supported(), reason="requires a working bubblewrap runtime")
+
 PROFILE = {
     "version": 1,
     "test_roots": ["tests"],
@@ -605,6 +618,7 @@ def test_rejects_duplicate_committed_ticket_number(tmp_path):
         WorkflowDriver(target=repo).start(ticket="epic-tasks/01-first.md")
 
 
+@requires_sandbox
 @pytest.mark.parametrize("role_override", [False, True])
 def test_workflow_private_approval_round_trip_without_provider_environment(
         tmp_path, monkeypatch, role_override):

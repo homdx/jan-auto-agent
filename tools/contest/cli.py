@@ -2778,13 +2778,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         # BUILTIN_DEFAULTS while a genuinely external target is external. A
         # standalone `run` with no --target keeps the historical CWD-is-the-target
         # default; the workflow always passes --target and its trusted host.
-        from tools.contest.workflow import _host_root as _running_host_root
-        if args.target:
-            _host_root = _running_host_root()
-            _external = repo != _host_root
-        else:
-            _host_root = repo
-            _external = False
+        _host_root, _external = _target_host_and_external(repo, args)
         target_profile = load_target_profile(
             repo, pinned_base, host_repo=_host_root, external=_external,
             warn=lambda message: print(f"intake: {message}", file=sys.stderr))
@@ -3570,7 +3564,8 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
         if collect["status"] != "fresh":
             print(f"  python3 main.py {common} --collect --check\n"
                   f"  python3 main.py {common} --collect --no-llm", file=sys.stderr)
-        print("Planning can write and commit the plan even in dry-run mode.\n"
+        print("Dry-run planning can call models and write planning artifacts; "
+              "it does not execute tasks or commit.\n"
               f'  python3 main.py {common} --auto "YOUR GOAL" --dry-run\n'
               f"  python3 -m tools.contest plan-check --target {_sh(target)} "
               f"--config {_sh(Path(config_path))}", file=sys.stderr)
@@ -3590,7 +3585,9 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
                         f"plan-check: recovery: preserve {plan_path} and its marker; "
                         f"re-generate the plan with "
                         f"`python3 main.py --base {_sh(target)} --config "
-                        f"{_sh(Path(config_path))} --auto \"YOUR GOAL\" --dry-run`",
+                        f"{_sh(Path(config_path))} --auto \"YOUR GOAL\" --dry-run` "
+                        f"(dry-run can call models and write planning artifacts; "
+                        f"it does not execute tasks or commit)",
                         file=sys.stderr,
                     )
                 return EXIT_FAILED if refusal.invalid_input else EXIT_NO_READY
@@ -3641,7 +3638,7 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
     # No task id: inspect readiness locally and list eligible ids, zero model calls.
     try:
         plan_text = plan_path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         print(f"plan-check: cannot read {plan_path}: {exc}", file=sys.stderr)
         return EXIT_FAILED
     payload, error = plan_input._parse_no_duplicates(plan_text)
@@ -3702,8 +3699,10 @@ def cmd_plan_check(args: argparse.Namespace) -> int:
     if not eligible:
         print(
             f"plan-check: no eligible todo task with all dependencies done in "
-            f"{plan_path} — list a plan with `--auto \"YOUR GOAL\" --dry-run`, "
-            f"or import a specific id with `plan-check --task ID`",
+            f"{plan_path} — list a plan with `--auto \"YOUR GOAL\" --dry-run` "
+            f"(dry-run can call models and write planning artifacts; it does not "
+            f"execute tasks or commit), or import a specific id with "
+            f"`plan-check --task ID`",
             file=sys.stderr,
         )
         return EXIT_NO_READY
@@ -3806,6 +3805,23 @@ def cmd_workflow_resume(args: argparse.Namespace) -> int:
         return EXIT_FAILED
 
 
+def _target_host_and_external(repo: Path, args: argparse.Namespace) -> tuple[Path, bool]:
+    """The resolved host checkout and whether *repo* is external to it.
+
+    Shared by `run` and by both profile reads of `draft` (before and after the
+    commit), so a `draft --target HOST --run` resolves the same profile the run
+    will check and never drifts between the draft's reviewed hash and intake's.
+    Without an explicit `--target` the historical CWD-is-the-target default
+    applies and the repo is the host (not external).
+    """
+    from tools.contest.workflow import _host_root as _running_host_root
+    resolved = Path(repo).resolve()
+    if getattr(args, "target", None):
+        host_root = _running_host_root()
+        return host_root, resolved != host_root
+    return resolved, False
+
+
 def cmd_draft(args: argparse.Namespace) -> int:
     """`draft --target REPO "brief" [--round NN] [--out FILE] [--run] [--no-review]`.
 
@@ -3893,8 +3909,9 @@ def cmd_draft(args: argparse.Namespace) -> int:
     # WORKFLOW-1: load the target's contract before any draft/review model call. A
     # malformed external profile refuses the draft; the host keeps its built-ins.
     try:
+        draft_host, draft_external = _target_host_and_external(repo, args)
         draft_profile = load_target_profile(
-            repo, "HEAD", external=bool(args.target),
+            repo, "HEAD", host_repo=draft_host, external=draft_external,
             warn=lambda message: print(f"draft: {message}", file=sys.stderr))
     except TargetConfigError as exc:
         print(f"draft: target profile refused: {exc}", file=sys.stderr)
@@ -3929,7 +3946,9 @@ def cmd_draft(args: argparse.Namespace) -> int:
     # WORKFLOW-1: the draft may have switched branches and committed. Re-read the profile
     # from the new HEAD; a draft that changed the contract is refused, not judged.
     try:
-        after = load_target_profile(repo, "HEAD", external=bool(args.target))
+        after_host, after_external = _target_host_and_external(repo, args)
+        after = load_target_profile(
+            repo, "HEAD", host_repo=after_host, external=after_external)
     except TargetConfigError as exc:
         print(f"draft: target profile refused after the commit: {exc}", file=sys.stderr)
         return EXIT_FAILED
@@ -3947,7 +3966,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
     if getattr(args, "no_review", False):
         print("draft: --no-review: the gate model's review was skipped", file=sys.stderr)
     print(f"ticket {result.number} ready: {result.path} — check it, then: "
-          f"python3 -m tools.contest run --ticket {result.number} --target {repo}")
+          f"python3 -m tools.contest run --ticket {result.number} --target {shlex.quote(str(repo))}")
     if getattr(args, "run", False):
         chained = copy.copy(args)
         chained._draft_profile_sha256 = draft_profile.sha256

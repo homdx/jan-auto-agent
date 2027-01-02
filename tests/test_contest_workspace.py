@@ -925,8 +925,8 @@ def test_prepare_round_resets_a_clone_from_a_previous_base(repo, clone_config):
 
 
 def test_prepare_round_refuses_a_clone_it_does_not_own(repo, clone_config):
-    """A folder at the checkout path that is not ours is refused and left
-    untouched, and an empty folder a crashed clone left behind is replaced."""
+    """A folder or symlink at the checkout path that is not ours is refused and
+    left untouched — an empty pre-existing directory is never deleted either."""
     base = _base_sha(repo)
     foreign = Path(clone_config.rounds_dir) / "40-laguna"
     foreign.mkdir(parents=True)
@@ -936,12 +936,21 @@ def test_prepare_round_refuses_a_clone_it_does_not_own(repo, clone_config):
         prepare_round(repo, clone_config, 40, base)
     assert foreign.joinpath("i-was-here.txt").exists()
 
-    # the empty-folder half, straight on reset_clone: the folder goes, the clone comes back
+    # the empty-folder half, straight on reset_clone: refused, still there
     shutil.rmtree(foreign)
     foreign.mkdir()
-    ws = reset_clone(repo, clone_config.rounds_dir, 40, "laguna", base)
-    assert ws.kind == "clone"
-    assert _git(ws.path, "rev-parse", "HEAD").strip() == base
+    with pytest.raises(WorkspaceError, match="not a git clone"):
+        reset_clone(repo, clone_config.rounds_dir, 40, "laguna", base)
+    assert foreign.is_dir()
+
+    # a pre-existing symlink is refused and never followed or deleted
+    shutil.rmtree(foreign)
+    target = Path(clone_config.rounds_dir) / "real-dir"
+    target.mkdir()
+    foreign.symlink_to(target, target_is_directory=True)
+    with pytest.raises(WorkspaceError, match="symlink"):
+        reset_clone(repo, clone_config.rounds_dir, 40, "laguna", base)
+    assert foreign.is_symlink() and target.is_dir()
 
 
 def test_remove_round_removes_the_rounds_clones(repo, clone_config):

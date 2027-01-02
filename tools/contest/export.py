@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shlex
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -141,18 +143,62 @@ def _has_claims_heading(text: str) -> bool:
     return _judge_claims_section(text) is not None
 
 
-def ticket_has_claims(out_dir, ticket, repo=None):
+def ticket_has_claims(out_dir, ticket, repo=None, base_sha=None):
     """Whether the round's ticket carries a `## Claims` section — `False` when it has none.
 
     `write_summary` adds `--claims` to the printed judge line only when the answer is true, so the
-    command the round ends with is the one that runs the claims phase. The ticket is looked up as
-    *out_dir* + `epic-tasks/` + its name, then beside *out_dir*, then in *out_dir* itself, because
-    a round's out folder sits anywhere relative to the ticket folder. Fail-open: a ticket that is
-    missing, unreadable or empty is no claims section, and a summary never fails over a claims line.
+    command the round ends with is the one that runs the claims phase. With *base_sha* and a repo,
+    the pinned commit's copy of the ticket is authoritative (a dirty working tree cannot add or
+    remove claims); otherwise the ticket is looked up as *out_dir* + `epic-tasks/` + its name, then
+    beside *out_dir*, then in *out_dir* itself. Fail-open: a ticket that is missing, unreadable or
+    empty is no claims section, and a summary never fails over a claims line.
     """
     if not isinstance(ticket, str) or not ticket.strip():
         return False
     root = _repo_root(out_dir, repo)
+    if base_sha and repo is not None:
+        try:
+            resolved = subprocess.run(
+                ["git", "-C", str(root), "--no-replace-objects", "rev-parse",
+                 "--verify", f"{base_sha}^{{commit}}"],
+                capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            resolved = None
+        if resolved is not None and resolved.returncode == 0:
+            # ``state.ticket`` is normally a basename, but callers may persist an
+            # absolute path. Convert either spelling to the pinned tree path
+            # before asking Git; interpolating an absolute path after
+            # ``epic-tasks/`` makes ``git show`` fail and can accidentally fall
+            # back to dirty working-tree contents, changing whether the judge
+            # command includes ``--claims``.
+            raw_ticket = Path(ticket)
+            if raw_ticket.is_absolute():
+                try:
+                    ticket_rel = Path(os.path.abspath(raw_ticket)).relative_to(
+                        Path(root).resolve())
+                except (OSError, ValueError):
+                    return False
+            else:
+                ticket_rel = raw_ticket
+                if not ticket_rel.parts or ticket_rel.parts[0] != TASKS_DIR:
+                    ticket_rel = Path(TASKS_DIR) / ticket_rel
+            ticket_spec = ticket_rel.as_posix()
+            if (not ticket_spec.startswith(TASKS_DIR + "/")
+                    or ".." in ticket_rel.parts or ticket_rel.is_absolute()):
+                return False
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(root), "--no-replace-objects", "show",
+                     f"{resolved.stdout.strip()}:{ticket_spec}"],
+                    capture_output=True, text=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                proc = None
+            if proc is not None and proc.returncode == 0:
+                return _has_claims_heading(proc.stdout or "")
+            # A real pinned lookup is authoritative. Never let a missing or
+            # unreadable pinned ticket be replaced by an unpinned working-tree
+            # copy.
+            return False
     out = Path(out_dir)
     for path in (root / TASKS_DIR / ticket, out.parent / TASKS_DIR / ticket,
                  out / ticket, out.parent / ticket):
@@ -644,6 +690,9 @@ def _external_next_commands(out_dir, state, base_sha, paths, repo, profile,
              "--cross-out", str(Path(cross_out).resolve())]
     for name, path in paths:
         judge += ["--worktree", f"{name}={Path(path).resolve()}"]
+    ticket = getattr(state, "ticket", "") or ""
+    if ticket_has_claims(out, ticket, repo, base_sha=base_sha):
+        judge.append("--claims")
     setup = [sys.executable, str(setup_script), str(entrants),
              "--repo", str(Path(repo).resolve()), "--wt", str(wt)]
     return [" ".join(shlex.quote(part) for part in setup),
@@ -726,14 +775,16 @@ def write_summary(out_dir, state, base_sha, paths, *, repo=None, gate="",
     else:
         judge_parts = [f"{_JUDGE} --round {round_no}", f"--base {base_sha or '-'}"]
         for name, path in worktrees:
-            judge_parts.append(f"--worktree {name}={path}")
+            judge_parts.append(f"--worktree {shlex.quote(f'{name}={path}')}")
         # The claims phase is the question the round ends with, so it is named only when the ticket
         # carries the section: a ticket without it would print a flag the phase would judge nothing.
-        if ticket_has_claims(out, ticket, repo):
+        if ticket_has_claims(out, ticket, repo, base_sha=base_sha):
             judge_parts.append("--claims")
         next_part = ["## Next", "", "```bash"]
         if paths:
-            next_part.append(f"{_SETUP_WORKTREES} {entrants} --wt {_display_of(out, root)}/wt")
+            next_part.append(
+                f"{_SETUP_WORKTREES} {shlex.quote(entrants)} "
+                f"--wt {shlex.quote(_display_of(out, root) + '/wt')}")
         next_part += [" ".join(judge_parts), "```", ""]
 
     out.mkdir(parents=True, exist_ok=True)

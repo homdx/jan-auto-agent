@@ -41,6 +41,25 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _has_repo_git() -> bool:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True)
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    try:
+        return Path(proc.stdout.strip()).resolve() == REPO_ROOT.resolve()
+    except OSError:
+        return False
+
+
+requires_repo_git = pytest.mark.skipif(
+    not _has_repo_git(), reason="requires the checkout's .git metadata")
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -648,6 +667,7 @@ def test_gate_defaults_answer_in_json():
     assert roster.DEFAULTS_GATE.api_format == "openai"
 
 
+@requires_repo_git
 def test_gate_profile_reads_the_committed_section(gate_key, tmp_path):
     # Read the committed section from HEAD, with no local override, so the test asserts what is committed.
     committed = subprocess.run(
